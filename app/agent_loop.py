@@ -417,6 +417,33 @@ def _placeholder_arguments_result(name: str, arguments: dict) -> dict | None:
             "stdout": "", "stderr": msg, "truncated": False, "error": msg}
 
 
+# 工具名 → 配置 key。执行侧再看一道「本轮有效挂载」，防止模型从历史里
+# 照抄已关闭的工具名绕开 schema 过滤（服务端总开关 / 本会话开关都算）。
+_TOOL_CFG_KEY = {
+    "run_bash": "bash", "run_code": "code", "run_tasks": "run_tasks",
+    "websearch": "websearch", "webfetch": "webfetch", "load_skill": "load_skill",
+}
+
+
+def _disabled_tool_result(name: str, bash_cfg: dict | None) -> dict | None:
+    """工具本轮未启用时返回拒绝结果；启用或旧调用方未注入映射时返回 None。
+
+    ``bash_cfg["_tool_enabled"]`` 由 server 在装配本轮 schema 时注入，是
+    「服务端总开关 && 前端本会话开关」的结果。只在模型幻觉调已关闭工具时
+    触发，正常路径不产生任何额外消息，不碰 tools schema / 前缀缓存。
+    """
+    eff = (bash_cfg or {}).get("_tool_enabled")
+    if not isinstance(eff, dict):
+        return None
+    key = _TOOL_CFG_KEY.get(name)
+    if key is None or eff.get(key) is not False:
+        return None
+    msg = (f"工具 {name} 本轮未启用（服务端总开关或本会话开关已关闭），已拒绝执行。"
+           "请改用当前可用的工具，或直接基于已有信息回答用户。")
+    return {"ok": False, "env": get_shell_label(), "exit_code": None,
+            "stdout": "", "stderr": msg, "truncated": False, "error": msg}
+
+
 def _truthy(v: Any, default: bool = True) -> bool:
     """把工具参数宽松地转成布尔：缺省/None 用默认；布尔原样；
     字符串 "false"/"0"/"no"/"off"/""（忽略大小写）算 False，其余算 True
@@ -1255,9 +1282,10 @@ def run_agent_loop(
         def _exec_one(tc, arguments, command, call_id, task_index=None) -> dict:
             started = time.monotonic()
             bad = (_parse_error_result(arguments)
-                   or _placeholder_arguments_result(tc["name"], arguments))
+                   or _placeholder_arguments_result(tc["name"], arguments)
+                   or _disabled_tool_result(tc["name"], bash_cfg))
             if bad is not None:
-                # 参数 JSON 不合法 / 抄了历史占位符：如实告知模型错在哪，
+                # 参数 JSON 不合法 / 抄了历史占位符 / 工具本轮未启用：如实告知模型错在哪，
                 # 别静默丢成空命令（那只会得到「关键词为空」并连错好几轮）。
                 # 必须补发 tool_result，否则前端 tool_call 卡片永远停在「执行中」。
                 _log_tool_done(sse, tool_log.get(call_id), request_id, loop_id, _round + 1,
@@ -1333,9 +1361,10 @@ def run_agent_loop(
         for tc, arguments, _command, call_id in rt_calls:
             started = time.monotonic()
             bad = (_parse_error_result(arguments)
-                   or _placeholder_arguments_result(tc["name"], arguments))
+                   or _placeholder_arguments_result(tc["name"], arguments)
+                   or _disabled_tool_result(tc["name"], bash_cfg))
             if bad is not None:
-                # 参数 JSON 不合法 / 抄了历史占位符：别拿去拆任务，
+                # 参数 JSON 不合法 / 抄了历史占位符 / 工具本轮未启用：别拿去拆任务，
                 # 直接把具体原因告知模型
                 rt_result = bad
             elif rt_executed:

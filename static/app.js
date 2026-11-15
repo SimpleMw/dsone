@@ -225,10 +225,25 @@ function loadAgentToolStates() {
 function saveAgentToolStates() {
   localStorage.setItem(AGENT_TOOLS_KEY, JSON.stringify(agentToolStates));
 }
-// 是否走 Agent 工具调用循环：任一“驱动 agent”的工具在本会话启用即进入 agent 模式
-// （服务端仍会对每个工具二次校验 enabled；全部关闭则回到普通流式对话）
+// 是否走 Agent 工具调用循环：只看 TOOL_META 里标记 drivesAgent 的**内置工具**。
+// 旧实现遍历整张 agentToolStates 表，把 mcp / skills 这类非工具项也算进去，
+// 且 run_tasks 默认开 —— 结果关掉任意一个工具，agent 模式照样进，
+// 开关看起来完全不起作用。
 function getUseTools() {
-  return Object.keys(agentToolStates).some(k => agentToolStates[k] === true);
+  return Object.keys(TOOL_META).some(
+    k => TOOL_META[k].drivesAgent && agentToolStates[k] === true);
+}
+// 逐工具本会话状态，随 /api/chat 发给服务端。服务端据此与 config.json 的
+// 总开关做 AND，真正决定本轮挂哪些 schema（旧版前端根本没传，卡片开关只是装饰）。
+function getToolStates() {
+  const out = {};
+  Object.keys(TOOL_META).forEach(k => { out[k] = agentToolStates[k] === true; });
+  return out;
+}
+// 徽标不只说「本会话：开」，还要说清最终是否真的生效。
+function toolChipText(key, srvOn) {
+  if (agentToolStates[key] !== true) return "本会话：关";
+  return srvOn ? "本会话：开 · 生效中" : "本会话：开 · 未生效（服务端关）";
 }
 
 // ===================== 目录：动态 Agent 工具配置区 =====================
@@ -279,7 +294,10 @@ function buildToolCfgCard(key, tcfg, meta, platformInfo) {
   const serverChip = el("span", "cfg-card-chip server" + (srvOn ? "" : " off"),
                         srvOn ? "服务端：开" : "服务端：关");
   const chip = el("span", "cfg-card-chip" + (agentToolStates[key] === true ? "" : " off"),
-                  agentToolStates[key] === true ? "本会话：开" : "本会话：关");
+                  toolChipText(key, srvOn));
+  chip.title = srvOn
+    ? "服务端总开关已开；本会话开关打开后，本轮会把该工具挂载给模型"
+    : "服务端 config.json 里该工具的总开关未开；本会话开关打开也不会生效";
   const status = el("span", "tool-cfg-status");
   const saveBtn = el("button", "btn primary tool-cfg-save", "保存");
   head.appendChild(serverChip);
@@ -313,17 +331,23 @@ function buildToolCfgCard(key, tcfg, meta, platformInfo) {
   scb.addEventListener("change", () => {
     agentToolStates[key] = scb.checked;
     saveAgentToolStates();
-    chip.textContent = scb.checked ? "本会话：开" : "本会话：关";
+    chip.textContent = toolChipText(key, srvOn);
     chip.className = "cfg-card-chip" + (scb.checked ? "" : " off");
+    chip.title = !srvOn ? "服务端 config.json 总开关未开，本会话开关打开也不会生效"
+      : scb.checked ? "本轮会把该工具挂载给模型"
+      : "本轮不会把该工具挂载给模型";
     if (meta.drivesAgent) {
-      toast(scb.checked ? "已在本会话启用「" + meta.label + "」（需服务端同时开启）"
-                       : "已关闭「" + meta.label + "」");
+      toast(scb.checked
+        ? (srvOn ? "已在本会话启用「" + meta.label + "」，下轮对话生效"
+                 : "已在本会话启用「" + meta.label + "」，但服务端总开关未开，仍不会生效")
+        : "已在本会话关闭「" + meta.label + "」，下轮不再挂载该工具");
     } else {
       toast("已" + (scb.checked ? "启用" : "关闭") + "「" + meta.label + "」（本会话）");
     }
   });
   srow.appendChild(scb);
-  srow.appendChild(el("span", null, "本会话启用（仅当前浏览器，下次打开记忆；服务端未开启时无效）"));
+  srow.appendChild(el("span", null,
+    "本会话启用（仅当前浏览器，下次打开记忆；关闭后本轮不再把该工具挂载给模型，需服务端总开关同时开启）"));
   body.appendChild(srow);
 
   // 服务端配置：可编辑输入框，点「保存」写入 config.json
@@ -2024,6 +2048,9 @@ async function send() {
         // 驱动；服务端 config.json 的 tools.*.enabled / mcp.enabled /
         // skills.enabled 还要至少一个为 true（双保险，本轮真实挂载哪些工具由服务端决定）
         use_tools: getUseTools(),
+        // 逐工具本会话状态：服务端与 tools.*.enabled 做 AND 后决定本轮挂载。
+        // 缺字段时服务端视为全开，兼容旧版前端 / 直接调 API。
+        tool_states: getToolStates(),
         // MCP / Skills 各自的本会话独立开关：显式关掉时不挂对应工具（未设置 = 开）
         use_mcp: agentToolStates.mcp !== false,
         use_skills: agentToolStates.skills !== false,
@@ -2735,10 +2762,31 @@ function addToolCallCard(bubble, obj) {
   addToolCallCardIn(bubble.parentElement, obj);
 }
 
-// ===================== 越界授权（Claude Code 风格 manual / acceptEdits） =====================
-// 服务端在 run_bash 执行前发现写目标超出工作空间边界，会推 approval_required
-// 并阻塞在那条命令上等决定；这里把用户的选择 POST /api/approval 唤醒 Agent 线程。
+// ===================== 按需授权（按 ask_reasons 分类渲染） =====================
+// 服务端在 run_bash 执行前发现需要确认，会推 approval_required 并阻塞在那条
+// 命令上等决定；这里把用户的选择 POST /api/approval 唤醒 Agent 线程。
+// 旧版把标题 / 路径行 / 按钮全写死成「写目标超出工作空间 / 永久允许该目录」，
+// 于是不透明命令、内网访问、只读越界的弹窗文案全错，且「永久允许」记不住东西。
 // 父消息传 bubble.parentElement，子任务传对应分栏列，两处复用同一套渲染。
+const APPROVAL_REASONS = {
+  outside:      { title: "需要授权：写目标超出工作空间", label: "越界路径", always: "永久允许该目录" },
+  opaque:       { title: "需要授权：含不透明命令", label: "涉及命令", always: "永久允许该命令" },
+  network:      { title: "需要授权：访问内网 / 本机地址", label: "目标主机", always: "永久允许该主机" },
+  read_outside: { title: "需要授权：只读目标超出可读范围", label: "只读路径", always: "永久允许读取该目录" },
+  rule_ask:     { title: "需要授权：命中 ask 规则", label: "相关路径", always: "" },
+  manual:       { title: "需要授权：写操作需确认", label: "写入路径", always: "" },
+};
+function approvalDetail(obj, kind) {
+  const vs = obj.violations || [];
+  if (kind === "outside") return vs.filter(v => v.kind === "outside").map(v => v.path).filter(Boolean);
+  if (kind === "opaque") return obj.opaque_hits || [];
+  if (kind === "network") {
+    return (obj.network_hosts || []).length ? obj.network_hosts
+      : vs.filter(v => v.kind === "network").map(v => v.path).filter(Boolean);
+  }
+  if (kind === "read_outside") return obj.out_of_scope_reads || [];
+  return (obj.write_targets || vs.map(v => v.path) || []).filter(Boolean);
+}
 function showApprovalIn(root, obj) {
   if (!root) return;
   let card = null;
@@ -2752,14 +2800,30 @@ function showApprovalIn(root, obj) {
   if (box) box.remove();
   box = el("div", "approval-box");
   box.dataset.token = obj.token || "";
-  box.appendChild(el("div", "approval-title",
-    obj.mode === "manual" ? "需要授权：写操作需确认" : "需要授权：写目标超出工作空间"));
+  // 兼容旧服务端没有 ask_reasons 的 payload：退回按 violations 猜一次。
+  let reasons = (obj.ask_reasons || []).filter(r => APPROVAL_REASONS[r]);
+  if (!reasons.length) {
+    const vs = obj.violations || [];
+    reasons = [vs.some(v => v.kind === "network") ? "network"
+      : vs.some(v => v.kind === "outside") ? "outside"
+      : obj.mode === "manual" ? "manual" : "outside"];
+  }
+  const primary = APPROVAL_REASONS[reasons[0]];
+  const title = primary.title + (reasons.length > 1 ? "（另有 " + (reasons.length - 1) + " 项原因）" : "");
+  box.appendChild(el("div", "approval-title", title));
   box.appendChild(el("div", "approval-reason", String(obj.reason || "")));
-  const paths = (obj.violations || []).map(v => v.path).filter(Boolean);
-  if (paths.length) box.appendChild(el("div", "approval-paths", "越界路径：" + paths.join("、")));
+  const paths = approvalDetail(obj, reasons[0]);
+  if (paths.length) {
+    box.appendChild(el("div", "approval-paths", primary.label + "：" + paths.join("、")));
+  }
+  const alwaysBits = reasons.map(r => APPROVAL_REASONS[r].always).filter(Boolean);
+  const alwaysLabel = alwaysBits.length === 0 ? ""
+    : alwaysBits.length === 1 ? alwaysBits[0] : "永久允许（记住本次全部对象）";
   const row = el("div", "approval-actions");
-  [["allow_once", "允许本次"], ["allow_always", "永久允许该目录"], ["deny", "拒绝"]]
-    .forEach(([action, label]) => {
+  const actions = [["allow_once", "允许本次"]];
+  if (alwaysLabel) actions.push(["allow_always", alwaysLabel]);
+  actions.push(["deny", "拒绝"]);
+  actions.forEach(([action, label]) => {
       const b = el("button", "btn " + (action === "deny" ? "" : "primary"), label);
       b.type = "button";
       b.addEventListener("click", async (e) => {
@@ -2779,7 +2843,12 @@ function showApprovalIn(root, obj) {
             row.querySelectorAll("button").forEach(x => { x.disabled = false; });
           } else {
             const hint = box.querySelector(".approval-hint");
-            if (hint) hint.textContent = action === "deny" ? "已拒绝本次执行" : "已授权，命令继续执行";
+            const msg = String(data.message || "");
+            // /api/approval 的 message 里带「永久允许记住了什么」；
+            // 持久化失败时服务端不带这段，就只说本次已授权，不谎称已永久保存。
+            if (hint) hint.textContent = action === "deny" ? "已拒绝本次执行"
+              : action === "allow_always" ? (msg || "已授权，命令继续执行")
+              : "已授权，命令继续执行";
           }
         } catch (err) {
           b.textContent = "提交失败";
@@ -2790,8 +2859,12 @@ function showApprovalIn(root, obj) {
       row.appendChild(b);
     });
   box.appendChild(row);
-  box.appendChild(el("div", "approval-hint",
-    "等待选择…（" + (obj.timeout_seconds || 60) + " 秒后自动拒绝）"));
+  const hintText = alwaysLabel
+    ? "「" + alwaysLabel + "」会写入配置并立即对本轮后续命令生效；"
+      + "「允许本次」只放行这一条。等待选择…（" + (obj.timeout_seconds || 60) + " 秒后自动拒绝）"
+    : "该原因没有可永久记住的对象（来自权限规则 / 权限模式），请到「设置 → 目录权限」调整。"
+      + "等待选择…（" + (obj.timeout_seconds || 60) + " 秒后自动拒绝）";
+  box.appendChild(el("div", "approval-hint", hintText));
   host.appendChild(box);
   if (card) {
     const st = card.querySelector(".tool-state");
@@ -2804,7 +2877,17 @@ function showApprovalIn(root, obj) {
 function resolveApprovalIn(root, obj) {
   if (!root) return;
   root.querySelectorAll(".approval-box").forEach(b => {
-    if (b.dataset.token === (obj.token || "")) b.remove();
+    if (b.dataset.token !== (obj.token || "")) return;
+    const remembered = String(obj.remembered || "");
+    if (remembered) {
+      // 留一小会儿让用户看见「到底记住了什么」，这是排查「为什么还弹窗」的关键。
+      const hint = b.querySelector(".approval-hint");
+      if (hint) hint.textContent = remembered;
+      b.classList.add("approval-remembered");
+      setTimeout(() => b.remove(), 6000);
+    } else {
+      b.remove();
+    }
   });
   for (const c of root.querySelectorAll(".tool-card")) {
     if (c.dataset.call !== (obj.call_id || "")) continue;

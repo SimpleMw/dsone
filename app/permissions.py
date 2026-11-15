@@ -220,6 +220,11 @@ class Decision:
     read_paths: list[str] = field(default_factory=list)
     opaque_hits: list[str] = field(default_factory=list)
     out_of_scope_reads: list[str] = field(default_factory=list)
+    # 这次弹窗到底因为什么（outside / opaque / network / read_outside /
+    # rule_ask / manual）。前端按钮文案与「永久允许」该记住什么全靠它分类，
+    # 不能再让前端按一句 reason 猜。可由多条原因同时触发。
+    ask_reasons: list[str] = field(default_factory=list)
+    network_hosts: list[str] = field(default_factory=list)
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -229,6 +234,8 @@ class Decision:
             "read_paths": list(self.read_paths),
             "opaque_hits": list(self.opaque_hits),
             "out_of_scope_reads": list(self.out_of_scope_reads),
+            "ask_reasons": list(self.ask_reasons),
+            "network_hosts": list(self.network_hosts),
         }
 
 
@@ -634,6 +641,21 @@ def evaluate(command: str, *, cwd: str | None, workspace_root: str | None = None
 
     dec.action = "ask"
     dec.rule = rule_ask or ""
+    # 原因分类：前端据此决定按钮文案，审批回调据此决定「永久允许」持久化什么。
+    # 旧实现把所有 ask 都当成「写目标超出工作空间」，导致不透明命令 / 网络 /
+    # 只读越界的审批里「永久允许该目录」实际什么也没保存，下次继续弹。
+    if out_of_scope:
+        dec.ask_reasons.append("outside")
+    if opaque_ask:
+        dec.ask_reasons.append("opaque")
+    if read_ask:
+        dec.ask_reasons.append("read_outside")
+    if rule_ask:
+        dec.ask_reasons.append("rule_ask")
+    if mode == "manual" and writes and not rule_allow:
+        dec.ask_reasons.append("manual")
+    if not dec.ask_reasons:
+        dec.ask_reasons.append("manual")
     reasons: list[str] = []
     if out_of_scope:
         paths = "、".join(v["path"] for v in out_of_scope[:3])
@@ -700,27 +722,34 @@ class ApprovalBroker:
         if not rec:
             return False, "授权请求已结束或不存在"
         payload = rec["payload"]
+        # 「永久允许」必须落在 wake 之前：回调会 mutate 本轮 perm_cfg / bash_cfg，
+        # 让同一轮后续工具调用立刻生效，而不是等到下一次 /api/chat 才读到新配置。
+        remembered = ""
+        if action == "allow_always" and rec["on_allow_always"]:
+            try:
+                remembered = str(rec["on_allow_always"](payload) or "")
+            except Exception:  # noqa: BLE001  持久化失败不影响本次授权
+                remembered = ""
         decision = {
             "action": "allow" if action != "deny" else "deny",
             "allow_always": action == "allow_always",
             "reason": ("用户已授权本次执行" if action != "deny"
                        else "用户拒绝了本次执行"),
+            "remembered": remembered,
         }
         rec["decision"] = decision
         try:
             rec["sse"]({"type": "approval_resolved", "token": token,
                         "call_id": payload.get("call_id") or "",
                         "task_index": payload.get("task_index"),
-                        "action": action})
+                        "action": action,
+                        "remembered": remembered})
         except Exception:      # noqa: BLE001  SSE 断开不能影响授权结果
             pass
-        if action == "allow_always" and rec["on_allow_always"]:
-            try:
-                rec["on_allow_always"](payload)
-            except Exception:  # noqa: BLE001  持久化失败不影响本次授权
-                pass
         rec["event"].set()
-        return True, decision["reason"]
+        # /api/approval 的 message 也带回「记住了什么」：前端 fetch 响应可能
+        # 比 approval_resolved SSE 晚到，两处都能显示，避免互相覆盖成空文案。
+        return True, (decision["reason"] + ("；" + remembered if remembered else ""))
 
     def cancel_all(self) -> None:
         """服务关闭 / 请求取消时叫醒所有等待者。"""

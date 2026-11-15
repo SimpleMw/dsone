@@ -967,6 +967,8 @@ def _request_approval(cfg: dict, command: str, dec: perms.Decision) -> tuple[boo
         "write_targets": dec.write_targets,
         "opaque_hits": dec.opaque_hits,
         "out_of_scope_reads": dec.out_of_scope_reads[:10],
+        "ask_reasons": dec.ask_reasons,
+        "network_hosts": dec.network_hosts,
         "workspace_root": cfg.get("_workspace_root") or "",
     }
     if cfg.get("_task_index") is not None:
@@ -1025,7 +1027,9 @@ def check_command_safety(command: str, cfg: dict | None = None,
                 mode=str((cfg.get("_permissions") or {}).get("defaultMode")
                          or perms.DEFAULT_MODE),
                 violations=[{"path": v["host"], "kind": "network",
-                             "detail": v["kind"]} for v in net["violations"]])
+                             "detail": v["kind"]} for v in net["violations"]],
+                ask_reasons=["network"],
+                network_hosts=[str(v["host"]) for v in net["violations"]])
             ok, why = _request_approval(cfg, command, net_dec)
             if not ok:
                 return False, why

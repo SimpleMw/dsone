@@ -151,6 +151,9 @@ body {
 .cfg-card-chip {
   font-size: 11px; padding: 1px 7px; border-radius: 10px; white-space: nowrap;
   background: rgba(37, 99, 235, .12); color: #2563eb;
+  /* 徽标现在还带「· 生效中 / 未生效（服务端关）」，窄屏靠省略号收住，
+     完整说明放在 title 里，别把整行头部撑破。 */
+  max-width: 16em; overflow: hidden; text-overflow: ellipsis;
 }
 /* 服务端总开关用绿色与本会话蓝徽标区分；.off 在其后定义，关闭时统一置灰 */
 .cfg-card-chip.server { background: rgba(22, 128, 60, .12); color: #16803c; }
@@ -1026,6 +1029,11 @@ select.tool-param-input { cursor: pointer; }
 .approval-actions .btn { padding: 5px 12px; font-size: 12px; }
 .approval-actions .btn:disabled { opacity: .55; cursor: default; }
 .approval-hint { font-size: 11px; color: var(--muted); }
+/* 「永久允许」成功后短暂保留卡片，回显服务端到底记住了什么 */
+.approval-box.approval-remembered {
+  border-color: rgba(22,128,60,.5); background: #f0fdf4; color: #166534;
+}
+.approval-box.approval-remembered .approval-hint { color: #166534; font-weight: 600; }
 .tool-state.waiting { color: #b45309; background: rgba(217,119,6,.14); }
 .perm-field { margin: 8px 0 12px; }
 .perm-field .hint { margin-bottom: 4px; }

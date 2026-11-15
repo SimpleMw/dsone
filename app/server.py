@@ -1577,6 +1577,15 @@ class Handler(BaseHTTPRequestHandler):
         #   * MCP：工具数 <= inline_limit 时仍可全量直挂，超过则只挂 1 个元工具；
         #   * 两者的使用指南都不再追加到 system，改由工具 description 承载。
         want_agent = bool(payload.get("use_tools"))
+        # 前端「本会话启用」逐工具状态：旧实现只把 use_mcp / use_skills 传过来，
+        # 内置工具的开关根本没到服务端，所以关掉某工具后模型照样拿得到它的
+        # schema 并调用 —— 卡片上的开关只是个装饰。缺省（旧前端 / 新工具）视为开。
+        raw_tool_states = payload.get("tool_states")
+        tool_states = raw_tool_states if isinstance(raw_tool_states, dict) else {}
+
+        def _session_on(name: str) -> bool:
+            return tool_states.get(name, True) is not False
+
         skills_cfg = get_skills_config()
         skills_include_global = skills_cfg.get("include_global", True) is not False
         use_skills = payload.get("use_skills", True) is not False
@@ -1606,7 +1615,8 @@ class Handler(BaseHTTPRequestHandler):
         # 工具名顺序属于身份：内置工具按 _TOOL_ORDER，MCP 工具按其稳定排序追加在末尾。
         prof = _current_profile(config.get("api_base", ""), config.get("model_id", ""))
         active_tool_names = [name for name in _TOOL_ORDER
-                             if (TOOLS_CONFIG.get(name) or {}).get("enabled")]
+                             if (TOOLS_CONFIG.get(name) or {}).get("enabled")
+                             and _session_on(name)]
         if skills_ctx:
             active_tool_names.append("load_skill")   # 固定追加在内置工具末尾
         if mcp_schemas:
@@ -1664,6 +1674,9 @@ class Handler(BaseHTTPRequestHandler):
         )
         # runtime_blocks 是给 L3 用的内部文本，不下发前端；其余策略信息照常推送
         public_ctx = {k: v for k, v in ctx_info.items() if k != "runtime_blocks"}
+        # 诊断：本轮真正生效的工具名（已按服务端总开关 + 本会话开关过滤），
+        # 排查「开关不起作用」时可直接看这个值。
+        public_ctx["tools_active"] = list(active_tool_names)
         # 诊断：本轮 MCP 实际注入了几个 schema（1 = 按需发现元工具）
         public_ctx["mcp_context"] = {
             "mode": mcp_mode, "tool_count": len(mcp_schemas),
@@ -1712,21 +1725,110 @@ class Handler(BaseHTTPRequestHandler):
         approval_timeout = int(perm_cfg.get("approval_timeout_seconds") or 60)
 
         def _approval_cb(payload: dict) -> dict:
-            """越界时推 SSE 等用户决定；「永久允许」把目录写回工作空间设置。"""
-            def _persist_always(p: dict) -> None:
-                targets = [v.get("path") for v in (p.get("violations") or [])
-                           if v.get("kind") == "outside" and v.get("path")]
-                if not targets:
-                    return
-                roots = [t if os.path.isdir(t) else os.path.dirname(t)
-                         for t in targets]
-                cur = load_workspace_settings(ws_root)
-                saved = list(cur.get("additionalDirectories") or [])
-                saved += list(cur.get("allowed_roots") or [])
-                for r in roots:
-                    if r and r not in saved:
-                        saved.append(r)
-                save_workspace_settings(ws_root, {"additionalDirectories": saved})
+            """推 SSE 等用户决定；「永久允许」按 ask_reasons 分类持久化。
+
+            旧实现只认 violations 里的 outside 路径，于是「含不透明命令 javac」、
+            「访问内网地址」这类审批点「永久允许」什么也没存，下次照样弹。
+            现在四类各自记住对应对象，并且**同时 mutate 本轮快照**：
+            perm_cfg / bash_cfg 是请求开始时复制的，光写盘要等下一次 /api/chat
+            才生效，同一轮里的后续工具调用仍会重复弹窗。
+            """
+            def _dirs_of(paths: list) -> list[str]:
+                out: list[str] = []
+                for t in paths:
+                    p = str(t or "").strip()
+                    if not p:
+                        continue
+                    d = p if os.path.isdir(p) else os.path.dirname(p)
+                    if d and d not in out:
+                        out.append(d)
+                return out
+
+            def _persist_always(p: dict) -> str:
+                reasons = [str(x) for x in (p.get("ask_reasons") or [])]
+                # 兼容老 payload（没有分类字段）：按越界写处理。
+                if not reasons and any(v.get("kind") == "outside"
+                                       for v in (p.get("violations") or [])):
+                    reasons = ["outside"]
+                remembered: list[str] = []
+
+                # 1) 越界写目录 → 工作空间 settings.json
+                if "outside" in reasons:
+                    targets = [v.get("path") for v in (p.get("violations") or [])
+                               if v.get("kind") == "outside" and v.get("path")]
+                    roots = _dirs_of(targets)
+                    if roots:
+                        cur = load_workspace_settings(ws_root)
+                        saved = (list(cur.get("additionalDirectories") or [])
+                                 + list(cur.get("allowed_roots") or []))
+                        for r in roots:
+                            if r not in saved:
+                                saved.append(r)
+                        try:
+                            save_workspace_settings(
+                                ws_root, {"additionalDirectories": saved})
+                            label = "已永久允许目录"
+                        except Exception:      # noqa: BLE001  写盘失败仍本轮生效
+                            label = "本轮已放行目录（写盘失败，未永久保存）"
+                        perm_cfg["additionalDirectories"] = perms.dedupe_roots(
+                            list(perm_cfg.get("additionalDirectories") or []) + roots)
+                        remembered.append(label + " " + "、".join(roots[:3]))
+
+                # 2) 不透明命令 → permissions.opaqueCommands.exempt（按首词记忆）
+                if "opaque" in reasons:
+                    cmds = [str(x).strip() for x in (p.get("opaque_hits") or [])
+                            if str(x).strip()]
+                    if cmds:
+                        cur_opq = dict(perm_cfg.get("opaqueCommands") or {})
+                        exempt = list(cur_opq.get("exempt") or [])
+                        for c in cmds:
+                            if c not in exempt:
+                                exempt.append(c)
+                        ok, err = save_permissions_config(
+                            {"opaqueCommands": {"exempt": exempt}})
+                        cur_opq["exempt"] = exempt
+                        perm_cfg["opaqueCommands"] = cur_opq
+                        remembered.append(
+                            ("已永久允许命令 " if ok else "本轮已放行命令（保存失败：" +
+                             str(err) + "）") + "、".join(cmds))
+
+                # 3) 网络目标 → tools.bash.network_allow_hosts
+                if "network" in reasons:
+                    hosts = [str(x).strip() for x in (p.get("network_hosts") or [])
+                             if str(x).strip()]
+                    if not hosts:
+                        hosts = [str(v.get("path")) for v in (p.get("violations") or [])
+                                 if v.get("kind") == "network" and v.get("path")]
+                    if hosts:
+                        cur_hosts = [str(x) for x in (bash_cfg.get("network_allow_hosts") or [])]
+                        for h in hosts:
+                            if h not in cur_hosts:
+                                cur_hosts.append(h)
+                        ok, err = save_tools_config(
+                            {"bash": {"network_allow_hosts": cur_hosts}})
+                        bash_cfg["network_allow_hosts"] = cur_hosts
+                        remembered.append(
+                            ("已永久允许主机 " if ok else "本轮已放行主机（保存失败：" +
+                             str(err) + "）") + "、".join(hosts[:3]))
+
+                # 4) 只读越界 → permissions.filesystem.readRoots
+                if "read_outside" in reasons:
+                    roots = _dirs_of(list(p.get("out_of_scope_reads") or []))
+                    if roots:
+                        cur_fs = dict(perm_cfg.get("filesystem") or {})
+                        rroots = list(cur_fs.get("readRoots") or [])
+                        for r in roots:
+                            if r not in rroots:
+                                rroots.append(r)
+                        ok, err = save_permissions_config(
+                            {"filesystem": {"readRoots": rroots}})
+                        cur_fs["readRoots"] = rroots
+                        perm_cfg["filesystem"] = cur_fs
+                        remembered.append(
+                            ("已永久允许读取目录 " if ok else "本轮已放行读取（保存失败：" +
+                             str(err) + "）") + "、".join(roots[:3]))
+
+                return "；".join(remembered)
 
             return perms.broker.request(
                 payload, sse=sse_guarded, timeout=approval_timeout,
@@ -1761,9 +1863,19 @@ class Handler(BaseHTTPRequestHandler):
                        "run_tasks": rt_cfg, "websearch": ws_cfg,
                        "webfetch": wf_cfg,
                        "load_skill": {"enabled": bool(skills_ctx)}}
+        # 有效挂载 = 服务端 config.json 总开关 && 前端本会话开关。
+        # 两层都开才把 schema 交给模型；顺序仍严格按 _TOOL_ORDER，
+        # 不因开关变化而重排（compute_identity 的计算身份需要稳定）。
+        effective_tools = {
+            name: bool(cfg_by_name[name].get("enabled")) and _session_on(name)
+            for name in _TOOL_ORDER
+        }
+        # 执行侧二次校验用：模型若从历史里照抄已关闭的工具名，agent_loop
+        # 会在真正分发前拦掉，而不是「schema 没挂但仍能执行」。
+        bash_cfg["_tool_enabled"] = dict(effective_tools)
         agent_tools: list[dict] = [
             schema_by_name[name]() for name in _TOOL_ORDER
-            if cfg_by_name[name].get("enabled")
+            if effective_tools[name]
         ]
         if mcp_schemas:
             # 工具多时只注入 1 个固定元工具，上下文不再随 MCP 接口数量增长
@@ -1795,13 +1907,12 @@ class Handler(BaseHTTPRequestHandler):
                           "webfetch": "webfetch_tool_prompt"}
             guide = "".join(str(prompts.get(guide_keys[n]) or "")
                             for n in _TOOL_ORDER
-                            if n in guide_keys and cfg_by_name[n].get("enabled"))
+                            if n in guide_keys and effective_tools[n])
             if guide.strip():
                 runtime_blocks.append(guide.strip())
             # 执行环境清单：必须让模型在写第一条命令之前看到。启动期判定的
             # 平台剖面 + 已登记运行时 id，按进程缓存、冻结在 L0 system 末尾。
-            if ((cfg_by_name.get("bash") or {}).get("enabled")
-                    or (cfg_by_name.get("code") or {}).get("enabled")):
+            if effective_tools.get("bash") or effective_tools.get("code"):
                 runtime_blocks.append(describe_shell_env(
                     bash_path=bash_cfg.get("bash_path"),
                     powershell_path=bash_cfg.get("powershell_path"),

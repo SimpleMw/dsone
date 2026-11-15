@@ -109,7 +109,7 @@ python scripts/demo_chat.py
     面板顶部有可折叠的「后端缓存能力档案」，展示识别到的后端、匹配语义、上下文窗口与推荐策略）。
   - **Agent → Agent 工具**（动态：随服务端 `config.json` 的 `tools.*` 自动列出每个工具 —— 当前含
     `bash` / `code` / `run_tasks` / `websearch` / `webfetch`，新语言运行时在 `code.runtimes` 加记录即可；每张卡显示
-    「服务端：开/关」+「本会话：开/关」两个徽标、本会话启用开关、可编辑的服务端参数与「保存」按钮）、
+    「服务端：开/关」+「本会话：开 · 生效中 / 未生效（服务端关）/ 关」两个徽标、本会话启用开关、可编辑的服务端参数与「保存」按钮）、
     **MCP 服务器**（增删 / 编辑 / 测试外部 MCP 服务器，展示连接状态与已发现的工具名）、
     **Skills**（技能清单 / 安装 zip 或粘贴 SKILL.md / 启停 / 查看编辑，文件落 `.dsone/skills/`；
     每次切进该页按当前工作空间重新拉取）、
@@ -134,9 +134,11 @@ python scripts/demo_chat.py
 - 窄屏（≤760px）下侧边栏自动变为可滑出的抽屉（点「☰ 会话」展开）。
 - **「Agent 工具」面板**（⚙ 设置 → Agent → Agent 工具，默认关闭）：逐一列出服务端 `config.json`
   的 `tools.*` 中各工具（当前 `bash` / `code` / `run_tasks` / `websearch` / `webfetch`），每张卡可勾选
-  「本会话启用」（状态存浏览器 localStorage），打开后大模型可在对话中调用对应工具
+  「本会话启用」（状态存浏览器 localStorage），随 `/api/chat` 以 `tool_states` 发给服务端；
+  **只有服务端总开关与本会话开关同时打开**，本轮才会把该工具的 schema 挂给模型
   （如 `run_bash` 执行统一 shell 命令、`run_code` 执行代码、`websearch` 联网查资料、
-  `webfetch` 打开具体网址读正文）。卡片内的服务端参数
+  `webfetch` 打开具体网址读正文）。执行侧还有一道校验：模型即便从历史里照抄已关闭的
+  工具名，也会在分发前被拦下并收到明确的「本轮未启用」提示。卡片内的服务端参数
   （超时 / 输出截断 / 黑名单 / 白名单 / 根目录 / 搜索结果数 / 搜索接口 / 抓取体积与跳转等）**可直接编辑保存**，
   经 `POST /api/config` 按白名单校验后写回 `config.json` 并热重载；参数最终解释权仍在服务端。
   执行过程以 **工具调用卡片**形式实时展示在助手气泡上方（命令或搜索关键词、
@@ -612,10 +614,13 @@ Maven / Gradle 工程构建仍走 `run_bash`。
 > `bash` / `code` / `run_tasks` / `websearch` / `webfetch`，未知工具走通用标签兜底。需要新的
 > 语言运行时时在 `code.runtimes` 加记录即可，不必新增工具、也不必改前端。
 
-任一工具的本会话开关打开，`/api/chat` 就会走工具调用循环；服务端再按 `tools.*.enabled`
-组装本轮真正挂载的 schema，并只给内置工具追加使用指南
+任一标记 `drivesAgent` 的内置工具的本会话开关打开，`/api/chat` 就会带
+`use_tools: true` 走工具调用循环（MCP / Skills 的独立开关不参与这个判定）；服务端按
+**`tools.*.enabled` AND `tool_states[name]`** 计算 `effective_tools`，再组装本轮真正挂载的
+schema、计算身份指纹，并只给**本轮生效**的内置工具追加使用指南
 （`BASH_TOOL_PROMPT` / `CODE_TOOL_PROMPT` / `TASK_TOOL_PROMPT` /
 `WEBSEARCH_TOOL_PROMPT` / `WEBFETCH_TOOL_PROMPT`，可在「提示词」面板覆写）。
+`context` SSE 的 `tools_active` 会列出本轮真正生效的工具名，排查开关问题时可直接看它。
 **MCP 与 Skills 的使用指南不再注入 system**，改由工具 description 承载，避免上下文膨胀
 和前缀漂移。全部关闭则回到普通流式对话。
 `run_tasks` 拆出的子任务也继承已开启的 `bash`、`websearch`、`webfetch` 与 MCP 工具（`_build_sub_tools`），
@@ -701,7 +706,7 @@ HTTP 状态、类型不支持、重定向过多、请求超时、HTTPS 证书链
 | 读写分离 | `permissions.filesystem.{allowWrite,denyWrite,denyRead,allowRead}` | **只校验写目标**，只读引用（JDK / Maven / cp 的源）默认放行；`allowRead` 可重新放开 `denyRead` 区域 |
 | 规则 | `permissions.{deny,ask,allow}` | Claude 风格 `Bash(git status:*)` / `Read(./.env)` / `Write(src/**)`，优先级 **deny > ask > allow** |
 | 模式 | `permissions.defaultMode` | `acceptEdits`（默认：工作空间内自动放行、越界询问）/ `manual`（所有写都询问）/ `dontAsk`（需询问的一律拒绝）/ `bypassPermissions`（除 deny 外全放行） |
-| 审批 | `permissions.approval_timeout_seconds`（默认 60） | 越界时推 SSE `approval_required` 并阻塞该命令，用户在 bash 卡片点「允许本次 / 永久允许该目录 / 拒绝」；决定经 `POST /api/approval` 回传，超时自动拒绝 |
+| 审批 | `permissions.approval_timeout_seconds`（默认 60） | 需要确认时推 SSE `approval_required`（带 `ask_reasons` 分类）并阻塞该命令，前端按原因显示对应标题与「允许本次 / 永久允许该对象 / 拒绝」；决定经 `POST /api/approval` 回传，超时自动拒绝 |
 
 `config.json` 示例：
 
@@ -721,9 +726,23 @@ HTTP 状态、类型不支持、重定向过多、请求超时、HTTPS 证书链
 > 路径（`python -c "open(...)"`、变量展开、glob）无法静态解析，需要强隔离时请配合
 > 低权限进程 / WSL2 / 容器，并用现有红绿 diff 做事后审计。
 >
-> 「永久允许该目录」会把越界目标所在的目录追加进本工作空间的
-> `additionalDirectories`；全局配置与工作空间配置取并集，工作空间级不能放宽全局
-> `deny` 规则。权限配置由 `POST /api/permissions` 白名单校验后原子写 + 热重载。
+> **「永久允许」按 `ask_reasons` 分类记住对应对象**（2026-11-15 修正）：
+>
+> | 原因 | 记住什么 | 写到哪里 |
+> |---|---|---|
+> | `outside` | 越界写目标所在目录 | 工作空间 `.dsone/settings.json` 的 `additionalDirectories` |
+> | `opaque` | 命中的命令首词（如 `javac` / `java`） | `permissions.opaqueCommands.exempt` |
+> | `network` | 目标主机名 | `tools.bash.network_allow_hosts` |
+> | `read_outside` | 越界只读路径所在目录 | `permissions.filesystem.readRoots` |
+> | `rule_ask` / `manual` | 无可持久化对象 | 前端隐藏「永久允许」按钮，请改规则 / 权限模式 |
+>
+> 旧实现只认 `violations.kind=outside` 的路径，于是「含不透明命令 javac」这类弹窗
+> 点「永久允许该目录」什么也没存，下次照弹；且 `perm_cfg` / `bash_cfg` 是每轮请求的
+> 快照，光写盘要等下一次 `/api/chat` 才生效。现在**写盘的同时原地更新本轮快照**，
+> 同一轮里后续工具调用立即不再弹。`approval_resolved` SSE 与 `POST /api/approval`
+> 的 message 都会回显「记住了什么」，卡片短暂保留这条提示便于核对。
+> 全局配置与工作空间配置取并集，工作空间级不能放宽全局 `deny` 规则；
+> 权限配置由 `POST /api/permissions` 白名单校验后原子写 + 热重载。
 
 **边界加固（2026-11-15）**：
 
@@ -1121,7 +1140,7 @@ python scripts/test_llm_log_e2e.py
 | POST | `/api/context` | 写入/清空对话上下文（messages 含逐条 `include_in_context` 标记） |
 | POST | `/api/context/archive` | 归档当前上下文为 `context-history-<时间戳>.json` 并新建空上下文 |
 | POST | `/api/save_product` | 保存文件产物 |
-| POST | `/api/chat` | SSE 流式对话（带 `use_tools:true` 且服务端有工具开启时走 Agent 工具调用循环：bash / code / run_tasks / websearch / webfetch / load_skill / MCP；`use_mcp` / `use_skills` 分别控制本会话是否挂对应工具） |
+| POST | `/api/chat` | SSE 流式对话（带 `use_tools:true` 且服务端有工具开启时走 Agent 工具调用循环：bash / code / run_tasks / websearch / webfetch / load_skill / MCP；`tool_states` 逐工具本会话状态与服务端总开关做 AND 后决定本轮挂载，`use_mcp` / `use_skills` 分别控制 MCP / Skills） |
 | POST | `/api/cancel` | 中断当前生成（对话或任务执行通用，可带 `task_index` 只停某一子任务） |
 | POST | `/api/bash/stop` | 按 `call_id` 终止某条 bash 命令（含 `nohup &` 后台化的常驻服务） |
 | GET  | `/api/bash/orphans` | 列出服务重启后遗留的 bash 进程登记（只列不杀，附 `alive` 判定） |
@@ -1134,7 +1153,7 @@ python scripts/test_llm_log_e2e.py
 | POST | `/api/websearch/test` | `{"query":"..."}` → 用当前 websearch 配置真实搜一次，返回命中结果 / `provider` / 逐源失败原因（不写配置、不进会话） |
 | POST | `/api/webfetch/test` | `{"url":"https://..."}` → 用当前 webfetch 配置真实抓一次，返回 `stdout` 正文 / 标题 / 字符数 / 失败原因（不写配置、不进会话） |
 | POST | `/api/permissions` | 保存顶层 `permissions` 段（字段白名单 + 原子写 + 热重载） |
-| POST | `/api/approval` | 越界授权回传 `{token, action}`，action = `allow_once` / `allow_always` / `deny`；唤醒等待中的 Agent 线程 |
+| POST | `/api/approval` | 授权回传 `{token, action}`，action = `allow_once` / `allow_always` / `deny`；`allow_always` 按 `ask_reasons` 分类持久化并立即更新本轮快照，返回值带「记住了什么」，唤醒等待中的 Agent 线程 |
 | GET  | `/api/mcp` | MCP 配置（含标准 `mcpServers`）+ 服务器连接状态 + 已发现工具名（只读，不握手） |
 | POST | `/api/mcp` | 保存 `mcp` 整段配置（JSON / 对象 / 数组三种来源，统一 `mcpServers` 落盘 + 原子写 + 热重载） |
 | POST | `/api/mcp/parse` | 解析粘贴的市面 MCP JSON，不改配置 |
