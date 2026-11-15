@@ -29,6 +29,7 @@ diff 数据永远不进这里的 content。
 from __future__ import annotations
 
 import json
+import re
 from typing import Any
 
 # ----------------------- 默认配置 -----------------------
@@ -37,8 +38,9 @@ DEFAULT_TOOL_HISTORY_CONFIG: dict[str, Any] = {
     "enabled": True,
     # 落盘时单条 tool 结果正文上限（字符）。超出则保留首尾 + 省略标记。
     "max_result_chars": 2000,
-    # 落盘时单条 tool_calls.arguments 上限；超出则换成合法 JSON 占位对象
-    # （chat template 会解析 arguments，不能截成半截非法 JSON）。
+    # 落盘时单条 tool_calls.arguments 上限；超出则裁短过长的字符串值，
+    # 保持合法 JSON 与真实字段名（旧实现整体换成 {"_note":...} 占位对象，
+    # 会被模型当成参数模板照抄，见 compact_arguments 的说明）。
     "max_arguments_chars": 1000,
     # 只保留最近 N 轮完整结果，更早的占位化；0 = 不衰减（只做 1 的截断）
     "keep_recent_rounds": 2,
@@ -51,9 +53,10 @@ DEFAULT_TOOL_HISTORY_CONFIG: dict[str, Any] = {
 RESULT_PLACEHOLDER_PREFIX = "【历史工具输出已略去"
 RESULT_NOTE = "完整输出见本会话 agent-history.json 中对应 call_id 的记录；本轮如需引用请重新执行工具"
 CLIP_MARK = "…【中间省略 {n} 字符；完整输出见 agent-history.json】…"
-# arguments 必须整体换成合法 JSON（不能截半截）。文案里直接写清「去哪取回」，
-# 因为完整参数现在确实落进了 agent-history.json 的 tools[].arguments /
-# .arguments_raw —— 模型看到占位符就能按同轮 role=tool 的 _history.file 去读。
+# 旧版占位对象：**只用于兼容已落盘的旧会话 + 检测模型照抄**，新代码不再生成。
+# 实测两次（会话 22-24-47 / 22-51-37）：旧轮 assistant(tool_calls).arguments 被换成
+# 一个没有任何真实字段的 {"_note": ...}，模型下一轮会把它当参数模板原样输出，
+# 于是第一条工具调用直接失败、白费一轮。现在参数改为「裁短但保留真实字段名」。
 ARGUMENTS_PLACEHOLDER = json.dumps(
     {"_note": "历史工具调用参数已略去；完整参数见同轮 role=tool 的 _history.file"
               "（agent-history.json）中该 call_id 的 arguments / arguments_raw"},
@@ -98,7 +101,8 @@ def is_arguments_placeholder(value: Any) -> bool:
 #   · call_id —— 在 agent-history.json 里精确定位那一次 run_bash；
 #   · msg_id  —— by_message 的键（= 本轮最终 assistant 的 id）；
 #   · file    —— agent-history.json 的绝对路径，模型可直接用 run_bash 读；
-#   · command —— 当时的命令。arguments 被占位化后模型仍知道该重跑什么。
+#   · command —— 当时的命令。工具输出即使被占位化，模型仍知道该重跑什么；
+#                 旧版 _note 参数占位也靠它还原成带真实字段名的参数。
 # 全部字段在落盘时即固定，不含时间戳 / 随机数，逐 token 稳定、不破坏前缀缓存。
 HISTORY_KEY = "_history"
 DEFAULT_HISTORY_FILE = "agent-history.json"
@@ -288,15 +292,37 @@ def compact_result(content: str, limit: int, head_ratio: float = 0.6) -> str:
 
 
 def compact_arguments(arguments: str, limit: int) -> tuple[str, bool]:
-    """tool_calls.function.arguments 超长时换成合法 JSON 占位对象。
+    """tool_calls.function.arguments 超长时裁短字符串值，保持合法 JSON 与真实字段名。
 
-    返回 (新的 arguments, 是否被替换)。保留 name / id，配对不破。
+    返回 (新的 arguments, 是否被裁短)。保留 name / id / 全部参数键，配对不破。
+    旧实现整体换成 ``{"_note": ...}`` 占位对象，模型在后续轮次会把它当参数模板
+    原样输出（没有任何真实字段 → 第一条工具调用直接失败）。工具调用参数通常
+    只有一条命令，体积远小于 stdout，没必要整体丢掉；这里只裁掉过长字符串值的
+    中段，让历史里始终是可读、可解析的正常调用形态。
     """
     if not isinstance(arguments, str):
         arguments = json.dumps(arguments, ensure_ascii=False)
     if limit <= 0 or len(arguments) <= limit:
         return arguments, False
-    return ARGUMENTS_PLACEHOLDER, True
+    try:
+        obj = json.loads(arguments)
+    except (TypeError, ValueError):
+        return clip_text(arguments, limit), True
+    if not isinstance(obj, dict):
+        return clip_text(arguments, limit), True
+    long_keys = [k for k, v in obj.items() if isinstance(v, str) and len(v) > 120]
+    if not long_keys:
+        return clip_text(arguments, limit), True
+    base = len(json.dumps({k: v for k, v in obj.items() if k not in long_keys},
+                          ensure_ascii=False))
+    budget = max(200, limit - base - 64)
+    total = sum(len(obj[k]) for k in long_keys) or 1
+    for k in long_keys:
+        share = max(120, int(budget * len(obj[k]) / total))
+        if len(obj[k]) > share:
+            obj[k] = clip_text(obj[k], share)
+    out = json.dumps(obj, ensure_ascii=False)
+    return (out if len(out) <= limit * 1.5 else clip_text(out, limit)), True
 
 
 # ----------------------- 本轮轨迹 → 可落盘消息 -----------------------
@@ -408,40 +434,107 @@ def tool_rounds(messages: list[dict]) -> list[dict[str, Any]]:
     return rounds
 
 
+# 旧版衰减生成的占位正文不是 JSON（extract_history 取不到），但用固定句式
+# 「当时命令：…；本轮如需引用」保留了命令，用它把 _note 参数还原成真实形态。
+_PLACEHOLDER_COMMAND_RE = re.compile(r"当时命令：(.*?)；本轮如需引用", re.S)
+# 还原时按工具名填首要字段名；目的只是消除「没有任何真实字段」的畸形模板，
+# 不承诺历史调用可以直接重放（模型本就不该照抄历史参数）。
+_ARGUMENT_RESTORE_KEY = {
+    "run_bash": "command", "run_code": "code", "run_tasks": "tasks",
+    "websearch": "query", "webfetch": "url", "load_skill": "name",
+    "mcp_tools": "action",
+}
+# 有一类轮次取不到命令：模型照抄占位符后被服务端拦截，同轮 tool 结果是纯错误
+# JSON（没有 _history.command，也没有「当时命令：…」）。宁可给一个字段名正确、
+# 值明确标注历史的无害参数，也不把没有任何真实字段的 {"_note": ...} 留成模板。
+_ARGUMENT_RESTORE_FALLBACK = {
+    "run_bash": "echo '（历史工具调用参数已略去；本轮请填写真实命令）'",
+}
+_ARGUMENT_RESTORE_FALLBACK_TEXT = "（历史参数已略去；本轮请重新填写）"
+
+
+def _history_command(tool_message: dict) -> str:
+    """从一条 role=tool 消息取回当时命令（JSON _history 或旧版占位正文）。"""
+    t = tool_message if isinstance(tool_message, dict) else {}
+    content = str(t.get("content") or "")
+    cmd = str(extract_history(content).get("command") or "").strip()
+    if not cmd:
+        m = _PLACEHOLDER_COMMAND_RE.search(content)
+        cmd = m.group(1).strip() if m else ""
+    # 截断过的命令重放会失败，宁可保留占位让兜底拦截提示重填。
+    if "已截断" in cmd or cmd.endswith("…"):
+        return ""
+    return cmd
+
+
+def restore_legacy_argument_placeholders(messages: list[dict]) -> tuple[list[dict], int]:
+    """把旧版 ``{"_note": ...}`` 参数占位还原成带真实字段名的 JSON，幂等。
+
+    衰减是永久写盘的：生成逻辑改了，旧会话磁盘里的占位仍在，模型照样会照抄。
+    同轮 role=tool 正文里存着当时的真实命令，用它构造 ``{"command": ...}``
+    之类的正常参数对象，畸形模板就不存在了。取不到完整命令时保留原样，
+    由 agent_loop._placeholder_arguments_result 继续兜底。
+    """
+    out = list(messages)
+    changed = 0
+    for i, m in enumerate(out):
+        if not isinstance(m, dict) or m.get("role") != "assistant":
+            continue
+        calls = m.get("tool_calls")
+        if not isinstance(calls, list) or not any(
+                is_arguments_placeholder((tc.get("function") or {}).get("arguments"))
+                for tc in calls if isinstance(tc, dict)):
+            continue
+        cmd = ""
+        for nxt in out[i + 1:]:
+            if not isinstance(nxt, dict) or nxt.get("role") != "tool":
+                break
+            cmd = _history_command(nxt)
+            if cmd:
+                break
+        new_calls = []
+        dirty = False
+        for tc in calls:
+            t = dict(tc) if isinstance(tc, dict) else {}
+            fn = dict(t.get("function") or {})
+            if is_arguments_placeholder(fn.get("arguments")):
+                name = str(fn.get("name") or "")
+                key = _ARGUMENT_RESTORE_KEY.get(name, "command")
+                value = (cmd or _ARGUMENT_RESTORE_FALLBACK.get(name)
+                         or _ARGUMENT_RESTORE_FALLBACK_TEXT)
+                fn["arguments"] = json.dumps({key: value}, ensure_ascii=False)
+                dirty = True
+            t["function"] = fn
+            new_calls.append(t)
+        if dirty:
+            m = dict(m)
+            m["tool_calls"] = new_calls
+            out[i] = m
+            changed += 1
+    return out, changed
+
+
 def decay_old_tool_results(messages: list[dict], *,
                            cfg: dict[str, Any] | None = None) -> tuple[list[dict], int]:
     """把跌出窗口的旧工具结果永久占位化（原地替换列表元素，不修改原 dict）。
 
-    返回 (新列表, 被占位化的消息数)。已经是占位符的消息会跳过 —— 衰减只发生
+    返回 (新列表, 被改写的消息数)。已经是占位符的消息会跳过 —— 衰减只发生
     一次，写回磁盘后形态永久稳定，不会每轮反复重写前缀。
+
+    **只占位化 role=tool 的结果，不再动 assistant(tool_calls).arguments**：
+    旧实现把它换成 {"_note": ...}，模型下一轮照抄成没有任何真实字段的调用
+    （会话 22-24-47 / 22-51-37 实测两次）。参数体积远小于 stdout，保留真实
+    字段名几乎不增加上下文，却省掉一整轮纠错。
     """
     conf = effective_config(cfg)
     keep = int(conf["keep_recent_rounds"])
-    rounds = tool_rounds(messages)
+    # 旧会话磁盘里的 _note 参数先还原（幂等）。放在 enabled / keep 判断之前：
+    # 即便本轮不衰减，也不能让畸形参数模板继续出现在发给模型的历史里。
+    out, changed = restore_legacy_argument_placeholders(messages)
+    rounds = tool_rounds(out)
     if not conf["enabled"] or keep <= 0 or len(rounds) <= keep:
-        return messages, 0
-    out = list(messages)
-    changed = 0
+        return out, changed
     for r in rounds[:-keep]:
-        # assistant(tool_calls)：参数占位（保留 id / name，配对不破）
-        a = out[r["start"]]
-        if isinstance(a, dict) and isinstance(a.get("tool_calls"), list):
-            calls = []
-            dirty = False
-            for tc in a["tool_calls"]:
-                t = dict(tc) if isinstance(tc, dict) else {}
-                fn = dict(t.get("function") or {})
-                args = str(fn.get("arguments") or "")
-                if args and args not in ARGUMENTS_PLACEHOLDERS:
-                    fn["arguments"] = ARGUMENTS_PLACEHOLDER
-                    dirty = True
-                t["function"] = fn
-                calls.append(t)
-            if dirty:
-                a = dict(a)
-                a["tool_calls"] = calls
-                out[r["start"]] = a
-                changed += 1
         for idx in r["tool_idx"]:
             t = out[idx]
             if not isinstance(t, dict):

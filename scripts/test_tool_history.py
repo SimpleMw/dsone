@@ -117,7 +117,9 @@ def main():
 
     before_roles = [m["role"] for m in history]
     decayed, changed = th.decay_old_tool_results(history, cfg=cfg)
-    ok(changed == 4, "前 2 轮的 assistant + tool 共 4 条被占位化", changed)
+    # 2026-11-15：衰减只占位化 role=tool 结果，不再动 assistant 的参数
+    # （旧版把参数换成 {"_note":...}，会被模型当参数模板照抄）。
+    ok(changed == 2, "前 2 轮只占位化 2 条结果，参数不变", changed)
     ok([m["role"] for m in decayed] == before_roles, "角色序列完全不变")
     ok(len(decayed) == len(history), "消息数量完全不变")
     ids_before = [[history[i].get("tool_call_id") for i in r["tool_idx"]]
@@ -129,9 +131,9 @@ def main():
     ok(not decayed[r3["tool_idx"][0]]["content"].startswith(th.RESULT_PLACEHOLDER_PREFIX),
        "最近 2 轮结果保留完整")
     ok(json.loads(decayed[r0["start"]]["tool_calls"][0]["function"]["arguments"]),
-       "占位后的 arguments 仍是合法 JSON")
-    ok("已略去" in decayed[r0["start"]]["tool_calls"][0]["function"]["arguments"],
-       "占位 arguments 带说明")
+       "旧轮 arguments 仍是合法 JSON")
+    ok("_note" not in decayed[r0["start"]]["tool_calls"][0]["function"]["arguments"],
+       "旧轮 arguments 保留真实字段，不再换成 _note 占位")
     again, changed2 = th.decay_old_tool_results(decayed, cfg=cfg)
     ok(changed2 == 0, "衰减幂等：第二次不再改动（不会每轮重写前缀）")
     ok(again[r0["tool_idx"][0]]["content"] == decayed[r0["tool_idx"][0]]["content"],
@@ -277,8 +279,10 @@ def main():
            "入口衰减逐字幂等（发给模型的前缀稳定）")
 
     # ---------------- 9. 模型照抄历史占位符的防护 ----------------
-    # 背景：衰减后的 arguments 占位符是合法 JSON，小模型会把它当参数模板
-    # 原样输出，得到「搜索关键词为空」却不自知，往往连错两轮。
+    # 背景：旧版衰减落盘的 {"_note":...} 参数占位没有任何真实字段，模型会
+    # 把它当参数模板原样输出（会话 22-24-47 / 22-51-37 实测）。现在新会话
+    # 不再生成、旧会话磁盘会被幂等还原，但执行侧仍保留这道兜底，防止模型
+    # 从其它渠道抄到同类占位对象。
     print("[9] 占位参数拦截 / 完整参数落盘 / 空 query 纠正")
     real_case = ('{"_note":"历史工具调用参数已略去；完整参数见同轮 role=tool 的 '
                  '_history.file（agent-history.json）中该 call_id 的 '

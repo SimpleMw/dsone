@@ -327,8 +327,8 @@ Agent 循环内 `assistant(tool_calls)` / `role=tool` 本来就是标准协议�
 
 | 手段 | 配置 | 说明 |
 |---|---|---|
-| 紧凑化 | `max_result_chars`（2000）/ `max_arguments_chars`（1000）/ `head_ratio`（0.6） | 结果保首尾 + 固定省略标记，JSON 结构保持合法；全文仍在 `agent-history.json`（context offloading）。**只作用于历史副本，本轮回喂模型仍用完整结果** |
-| 旧结果占位 | `keep_recent_rounds`（2，0=关闭） | 只留最近 N 轮完整结果，更早的换成固定占位符。**保留消息数量、角色序列与 `tool_call_id` 配对**，不删除消息；占位化写回磁盘后永久稳定，每轮最多分叉一次 |
+| 紧凑化 | `max_result_chars`（2000）/ `max_arguments_chars`（1000）/ `head_ratio`（0.6） | 结果保首尾 + 固定省略标记，JSON 结构保持合法；**参数超长只裁短字符串值、保留真实字段名**（旧实现整体换成 `{"_note": ...}`，会被模型当参数模板照抄）。全文仍在 `agent-history.json`（context offloading）。**只作用于历史副本，本轮回喂模型仍用完整结果** |
+| 旧结果占位 | `keep_recent_rounds`（2，0=关闭） | 只留最近 N 轮完整结果，更早的换成固定占位符，**只占位化 `role=tool` 正文，不动 `assistant(tool_calls).arguments`**。**保留消息数量、角色序列与 `tool_call_id` 配对**，不删除消息；占位化写回磁盘后永久稳定，每轮最多分叉一次 |
 | 配对保护 | 始终开启 | 一个 API round（assistant + 其全部 tool 结果）是裁剪原子单位；`truncate` 边界自动对齐到组尾，所有策略出口再统一补齐/降级孤儿消息，换严格后端也不会 400 |
 
 配置总开关 `enabled`（默认 `true`），关掉即回到旧行为。落盘消息带稳定 id
@@ -363,8 +363,16 @@ finally 往磁盘写了轨迹。若不加处理，**同一页面连续对话**�
 `path` / `hint`）。chat template 只渲染 content，所以定位信息必须放在这里模型才看得见。
 需要全文时用 `run_bash` 按 `_history` 读文件，在 `by_message[msg_id].tools` 里按
 `call_id` 取 `stdout` / `stderr`（system / bash 提示词里有命令模板）；占位符同样带
-定位信息，且 `arguments` 被占位化后 `command` 仍可用。全文始终不进上下文，
-与「diff 走旁路」是同一条铁律。
+定位信息。全文始终不进上下文，与「diff 走旁路」是同一条铁律。
+
+**参数占位符照抄的根除（2026-11-15）**：旧版衰减会把旧轮
+`assistant(tool_calls).arguments` 替换成没有任何真实字段的 `{"_note": ...}`，模型
+下一轮会把它原样输出成一次无效调用（会话 22-24-47 / 22-51-37 各复现一次，
+「你有哪些 java 环境」的第一条 `run_bash` 因此失败）。现在衰减不再动参数，
+`compact_arguments()` 也改为裁短但保留字段名；对已经落盘的旧会话，
+`restore_legacy_argument_placeholders()` 从同轮 `role=tool` 的 `_history.command`
+取回当时命令，把 `_note` 幂等还原成 `{"command": ...}`（取不到命令的拦截错误轮次
+用一条无害哨兵）。`is_arguments_placeholder()` 仍保留为执行侧兜底。
 
 **首轮强制工具调用**：`tools.bash.force_tool_call_on_action`（默认 `true`）。实测
 本地 27B 模型即使 system 里写死「执行类请求必须先调工具」，仍可能
@@ -584,7 +592,7 @@ JDK 8 / 11 / 19 / 21 均实测通过（含中文输出、package、args、file �
 **提示词职责收敛（2026-11-15）**：与执行相关、会进模型上下文的文本各有单一职责：
 | 位置 | 职责 |
 | --- | --- |
-| `tools.describe_shell_env()` → L3【命令环境】 | **环境数据**：启动期平台剖面、统一 shell、降级说明，以及 `tools.code.runtimes` 的**全部可用环境**（id / label / 启动时探测一次的版本 / exe 路径）。明确写了「问有哪些环境直接按清单作答、不要逐个探测」——否则模型会绕开配置自己 `ls` / `where` / `-version`（会话 22-24-47 实测连跑 3 条探测命令，还把 4 Java + 1 Python 数成「5 个 Java」）。版本按 exe 缓存、按配置组合缓存整段文本，冻结在 L0 逐 token 稳定 |
+| `tools.describe_shell_env()` → L3【命令环境】 | **环境数据位置**：启动期平台剖面、统一 shell、降级说明，加上「本机可用环境就登记在 `config.json` 的 `tools.code.runtimes` 段，共 N 条：…」——id 列表本身带**登记清单身份**，并声明 PATH / 系统环境变量里能直接调用的解释器不算清单。**刻意不展开版本 / exe 清单，也不为「有没有 / 有哪些 / 什么版本」预制答法**：模型需要版本或路径时用 `run_bash` 读该段自己取（和 MCP / Skills 的按需发现同一思路）。不再启动期逐个探测解释器版本，整段按配置组合缓存、冻结在 L0 逐 token 稳定 |
 | `prompt.BASH_TOOL_PROMPT` / `CODE_TOOL_PROMPT` → `prompts.*` | **行为规则**：先执行再下结论、怎么读返回值、失败怎么改、权限、rounds_left。非空 config.json 覆写会整段替换 |
 | `bash_tool_schema()` / `code_tool_schema()` 的 description | **参数协议**：command / command_type / runtime / code / file 怎么填 |
 | `tool_history` 占位 hint、失败 hint、`_LAST_ROUND_PROMPT` | **单次结果的可操作补充**，不写进 system |

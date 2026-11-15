@@ -50,7 +50,8 @@ import json
 import re
 from typing import Any, Callable
 
-from .tool_history import repair_tool_pairs, tool_rounds
+from .tool_history import (repair_tool_pairs, restore_legacy_argument_placeholders,
+                           tool_rounds)
 
 # 每条消息的结构开销（role / 分隔符等）估算 token 数
 _MSG_OVERHEAD = 4
@@ -627,6 +628,9 @@ def apply_context_strategy(
     # （缺结果补固定占位 / 孤儿结果降级为文本）。无 tool 消息时是纯 no-op。
     before_repair = len(managed)
     managed = repair_tool_pairs(managed)
+    # 旧会话磁盘里的 {"_note": ...} 参数占位会被引擎当成参数模板照抄，
+    # 这里在消息序列定稿后再还原一次（幂等，不改变消息数量与角色序列）。
+    managed, _ = restore_legacy_argument_placeholders(managed)
     if len(managed) != before_repair:
         info["tool_pairs_repaired"] = len(managed) - before_repair
         info["managed_turns"] = max(0, info.get("managed_turns", 0)

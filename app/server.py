@@ -51,7 +51,7 @@ for _k in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy",
            "ALL_PROXY", "all_proxy"):
     os.environ.pop(_k, None)
 
-from .config import HOST, PORT, INDEX_HTML, STATIC_DIR, PROJECTS_ROOT, DEFAULT_CONFIG, CONTEXT_CONFIG, TOOLS_CONFIG, reload_config, save_tools_config, save_prompts_config, save_mcp_config, save_skills_config, save_permissions_config, get_tools_config, get_prompts_config, get_prompts_overridden, get_cache_profile_config, get_mcp_config, get_skills_config, get_permissions_config
+from .config import HOST, PORT, INDEX_HTML, STATIC_DIR, PROJECTS_ROOT, DEFAULT_CONFIG, CONTEXT_CONFIG, TOOLS_CONFIG, reload_config, save_tools_config, save_prompts_config, save_mcp_config, save_skills_config, save_permissions_config, get_tools_config, get_prompts_config, get_prompts_overridden, get_cache_profile_config, get_mcp_config, get_skills_config, get_permissions_config, CONFIG_JSON_PATH
 from . import llm_log, cache_profile
 from . import tool_history as tool_hist
 from . import permissions as perms
@@ -1917,7 +1917,8 @@ class Handler(BaseHTTPRequestHandler):
                     bash_path=bash_cfg.get("bash_path"),
                     powershell_path=bash_cfg.get("powershell_path"),
                     python_path=bash_cfg.get("python_path"),
-                    runtimes=code_cfg.get("runtimes")))
+                    runtimes=code_cfg.get("runtimes"),
+                    config_path=CONFIG_JSON_PATH))
         if runtime_blocks:
             managed = append_runtime_context(
                 managed, "\n\n".join(runtime_blocks), title=_runtime_header())
@@ -2326,7 +2327,8 @@ def run_server() -> None:
         bash_path=_boot_bash.get("bash_path"),
         powershell_path=_boot_bash.get("powershell_path"),
         python_path=_boot_bash.get("python_path"),
-        runtimes=(TOOLS_CONFIG.get("code") or {}).get("runtimes")))
+        runtimes=(TOOLS_CONFIG.get("code") or {}).get("runtimes"),
+        config_path=CONFIG_JSON_PATH))
     # call_id→pid 持久化：重启后把上次遗留的后台命令列出来（只提示、不自动杀，
     # 避免 PID 复用误杀）。前端/接口可用 GET /api/bash/orphans 复查。
     sandbox.set_persist_path(os.path.join(

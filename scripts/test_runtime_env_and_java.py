@@ -46,24 +46,31 @@ BASH_CFG = dict((T.TOOLS_CONFIG.get("bash") or {}))
 TMP = tempfile.mkdtemp(prefix="dsone_rt_")
 BASH_CFG["_workspace_root"] = TMP
 
-print("=== 1. L0 运行时清单 ===")
-env = T.describe_shell_env(runtimes=RUNTIMES)
+print("=== 1. L0 环境段：只给数据位置，不预制答法 ===")
+# 用户要求：别为「有没有 / 有哪些 / 什么版本」这类问法写定制化话术，
+# 只告诉模型 java / python / node 的登记数据在哪，需要时自己去取。
+CONFIG_PATH = str(ROOT / "config.json").replace("\\", "/")
+env = T.describe_shell_env(runtimes=RUNTIMES, config_path=CONFIG_PATH)
 check("清单含【命令环境】", "【命令环境】" in env)
-check("清单声明是全部可用环境", "全部可用环境" in env)
-check("清单要求直接按清单作答", "直接按上面清单作答" in env)
-check("清单要求不要逐个探测", "不要再用 ls / where / -version 逐个探测" in env)
+check("给出 tools.code.runtimes 段名", "tools.code.runtimes" in env)
+check("给出配置文件路径", CONFIG_PATH in env, CONFIG_PATH)
+check("说明可用 run_bash 读取取用", "用 run_bash 读" in env)
+check("id 列表标为「本机可用环境」登记，而非参数枚举",
+      "本机可用环境就登记在" in env and f"共 {len(RUNTIMES)} 条" in env)
+check("明确 PATH 里的解释器不算环境清单", "不作为本机环境清单" in env)
 ids = [str(r.get("id") or "") for r in RUNTIMES]
 check("全部 runtime id 都在清单里", all(i in env for i in ids),
       str([i for i in ids if i not in env]))
-check("列出 exe 路径", "D:" in env or "/d/" in env or "python" in env.lower())
-check("列出版本（探测到 java 版本）", "1.8.0_101" in env or "openjdk version" in env
-      or "java version" in env or "版本未探测到" in env)
+check("不再逐条展开 exe 路径", "｜" not in env)
+check("不再列出探测到的版本",
+      "版本未探测到" not in env and "openjdk version" not in env)
+check("不含「遇到什么问法怎么答」的定制话术",
+      all(s not in env for s in ("直接按上面清单作答", "任何环境类问题",
+                                 "禁止执行 java -version", "一律**直接")))
 check("两次生成逐字符一致（L0 冻结）",
-      env == T.describe_shell_env(runtimes=RUNTIMES))
-check("版本探测走缓存，不重复起进程",
-      len(T._RUNTIME_VERSION_CACHE) >= len(ids) - 1,
-      str(len(T._RUNTIME_VERSION_CACHE)))
+      env == T.describe_shell_env(runtimes=RUNTIMES, config_path=CONFIG_PATH))
 
+# L0 不再启动期逐个探测解释器版本：外部进程输出不该进冻结文本。
 calls = {"n": 0}
 orig_probe = T._probe_version
 
@@ -74,10 +81,14 @@ def counting_probe(exe: str) -> str:
 
 
 T._probe_version = counting_probe
-env_cached = T.describe_shell_env(runtimes=RUNTIMES)
+T._SHELL_ENV_CACHE.clear()
+env_fresh = T.describe_shell_env(runtimes=RUNTIMES, config_path=CONFIG_PATH)
 T._probe_version = orig_probe
-check("缓存命中后不再探测版本", calls["n"] == 0, str(calls["n"]))
-check("缓存命中文本不变", env_cached == env)
+check("生成 L0 不探测任何解释器版本", calls["n"] == 0, str(calls["n"]))
+check("清空缓存后文本仍逐字符一致", env_fresh == env)
+check("config_path 变化会重新生成（进缓存 key）",
+      T.describe_shell_env(runtimes=RUNTIMES, config_path="X:/other/config.json")
+      != env)
 
 print("=== 2. Java 源码解析 ===")
 cls, pkg = T._java_main_class(
@@ -184,7 +195,10 @@ schema_props = set(T.CODE_TOOL_SCHEMA["function"]["parameters"]["properties"].ke
 check("run_code schema 字段未变", schema_props == {"runtime", "code", "file", "args"},
       str(sorted(schema_props)))
 readme = (ROOT / "README.md").read_text(encoding="utf-8")
-check("README 记录运行时清单以配置为准", "全部可用环境" in readme)
+check("README 记录环境数据只给位置、不预制答法", "环境数据位置" in readme
+      and "预制答法" in readme)
+check("README 记录参数占位符照抄的根除",
+      "restore_legacy_argument_placeholders" in readme)
 check("README 记录 JDK 8 编译流程", "source-file mode" in readme or "javac" in readme)
 check("README 记录复合命令 exit 1 说明", "|| true" in readme)
 

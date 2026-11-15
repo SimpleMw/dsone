@@ -852,36 +852,25 @@ def _build_argv(command: str, *, command_type: str | None = None,
 
 
 _SHELL_ENV_CACHE: dict[str, str] = {}
-# 运行时版本探测结果按 exe 缓存：L0 文本必须逐 token 稳定，不能每轮重跑进程。
-_RUNTIME_VERSION_CACHE: dict[str, str] = {}
-
-
-def _runtime_version(exe: str) -> str:
-    """探测一次运行时版本并缓存；探测失败返回空串，绝不让 L0 生成失败。"""
-    if not exe:
-        return ""
-    if exe in _RUNTIME_VERSION_CACHE:
-        return _RUNTIME_VERSION_CACHE[exe]
-    ver = _probe_version(exe) if os.path.isfile(exe) else ""
-    _RUNTIME_VERSION_CACHE[exe] = ver
-    return ver
 
 
 def describe_shell_env(*, bash_path: str | None = None,
                        powershell_path: str | None = None,
                        python_path: str | None = None,
-                       runtimes: Any = None) -> str:
-    """生成【命令环境】清单：启动时冻结的平台剖面 + 可用运行时 id。
+                       runtimes: Any = None,
+                       config_path: str | None = None) -> str:
+    """生成【命令环境】：启动时冻结的平台剖面 + 运行时登记数据的位置。
 
-    单一收敛后这里**只讲一套语法**和「例外怎么桥接」，不再罗列四种 shell
-    让模型做选择题。行为规则（先执行再下结论、失败怎么改、权限）统一写在
-    BASH_TOOL_PROMPT。文本按进程缓存、冻结在 L0 system 末尾；只有平台降级
-    或增删运行时才会变一次（损失一次 KV 命中），之后逐 token 稳定。
+    环境信息不在这里展开：只给出 run_code 要填的 runtime id，以及
+    tools.code.runtimes 所在配置文件路径；模型需要版本 / 安装路径时自己去读配置，
+    不需要为每种问法预制答法，也不用启动期逐个探测解释器版本。
+    行为规则（先执行再下结论、失败怎么改、权限）统一写在 BASH_TOOL_PROMPT。
+    文本按进程缓存、冻结在 L0 system 末尾，逐 token 稳定。
     """
     rt = [r for r in (runtimes or []) if isinstance(r, dict) and r.get("id")]
-    # exe 进 key：配置里改了解释器地址也要重新生成清单；版本探测结果本身按 exe 缓存。
+    # id / exe / 配置路径进 key：改了登记项就重新生成，其余逐 token 稳定。
     key = "\n".join([str(x or "") for x in
-                     (bash_path, powershell_path, python_path)]
+                     (bash_path, powershell_path, python_path, config_path)]
                     + [f"{r.get('id')}:{r.get('label') or ''}:{r.get('exe') or ''}"
                        for r in rt])
     cached = _SHELL_ENV_CACHE.get(key)
@@ -906,19 +895,16 @@ def describe_shell_env(*, bash_path: str | None = None,
             "- 当前只能用 Windows 语法：dir /b、type、findstr /n、copy、del；"
             "路径用反斜杠，不支持 ls / cat / grep / 管道。",
         ]
+    cfg_hint = str(config_path or "").replace("\\", "/")
     if rt:
-        lines.append(f"- 已登记运行时：以下 {len(rt)} 条是设置 → Agent 工具 → 代码执行里"
-                     "登记的**全部可用环境**，run_code 的 runtime 填其中的 id。")
-        for r in rt[:12]:
-            rid = str(r.get("id") or "").strip()
-            label = str(r.get("label") or rid).strip()
-            rec, _ = resolve_runtime(rid, runtimes, python_path=python_path)
-            exe = str((rec or {}).get("exe") or r.get("exe") or "").strip()
-            ver = _runtime_version(exe)
-            lines.append(f"    · {rid} — {label}｜{ver or '版本未探测到'}｜{exe or '路径未登记'}")
-        lines.append("- 用户问「有哪些环境 / 有哪些 Java / Python 版本 / 装在哪」时，"
-                     "**直接按上面清单作答**，不要再用 ls / where / -version 逐个探测；"
-                     "只有需要精确构建号或验证某环境是否真的可用时才执行一次。")
+        ids = "、".join(str(r.get("id") or "").strip() for r in rt[:12])
+        lines.append(f"- 本机可用环境就登记在 {cfg_hint or '配置文件'} 的 "
+                     f"tools.code.runtimes 段，共 {len(rt)} 条：{ids}。"
+                     "run_code 的 runtime 填这里的 id。")
+    lines.append("- 每条登记还含 label / exe 路径 / 可选启动模板；需要版本、安装路径或"
+                 "新增语言时，用 run_bash 读 tools.code.runtimes 段取用。"
+                 "PATH / 系统环境变量里能直接调用的解释器不在这份登记里，"
+                 "不作为本机环境清单。")
     lines.append("- 工具结果的 env 回告本次实际 shell，command_type 回告是否做过桥接；"
                  "跑 Python / Java 代码优先用 run_code，不要拼长串 python -c。")
     text = "\n".join(lines)
