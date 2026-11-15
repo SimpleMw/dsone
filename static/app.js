@@ -1,0 +1,5363 @@
+let SYSTEM_PROMPT = "你是一个简洁、友好、专业的中文助手。"; // 启动后从后端 /api/prompt 拉取真实提示词覆盖
+const SYSTEM_MSG_ID = "sys"; // 系统消息固定 id：保证后端按 id 去重合并时不会把 system 堆叠成多条
+const logEl = document.getElementById("log");
+const inputEl = document.getElementById("input");
+const sendBtn = document.getElementById("sendBtn");
+const stopBtn = document.getElementById("stopBtn");
+const typingEl = document.getElementById("typing");
+const toastEl = document.getElementById("toast");
+let messages = [{ id: SYSTEM_MSG_ID, role: "system", content: SYSTEM_PROMPT, include_in_context: true }];
+let busy = false;        // 仅任务分解执行（executeTasks）使用，作为流程锁，不影响对话并发
+let lastUsage = null;    // 最近一次 token 用量（对话/任务共用显示）
+
+// ---- 流式实时指标（输出速度 / 缓存命中率）----
+// 后端只在整个流结束时才发 usage（含 timings），所以生成过程中的实时速度
+// 由前端按 delta 估算；命中率先显示上一轮，本轮 usage 一到达立刻切成实测值。
+let live = null;         // { startedAt, firstDeltaAt, lastAt, estTokens, chars, hitReady, frozen }
+let lastSpeed = null;    // 上一轮的平均输出速度 tok/s（前端估算，无服务端 timings 时兜底）
+let liveTimer = null;    // 定时刷新：模型停顿时速度也要跟着降下来
+const LIVE_TICK_MS = 250;
+const LIVE_CJK = /[\u3040-\u30FF\u3400-\u4DBF\u4E00-\u9FFF\uF900-\uFAFF\uAC00-\uD7AF]/g;
+
+let controller = null;   // executeTasks 使用的 AbortController
+let currentReqId = null; // executeTasks 使用的请求 ID
+const tasks = new Map(); // reqId -> { controller, acc, bubble }：支持同会话并行多个对话任务
+
+// 会话代次：切换 / 新建 / 清空会话时递增并中断在途流。
+// 旧流的 SSE 事件、usage、workspace 事件与 finally 落盘一律丢弃，
+// 否则会把上一个会话的回复和指标带进新会话甚至写脏新工作空间。
+let generationToken = 0;
+function abortActiveStreams() {
+  generationToken++;
+  try {
+    for (const t of tasks.values()) {
+      try { t.controller.abort(); } catch (e) { /* 可能已结束 */ }
+    }
+    tasks.clear();
+  } catch (e) { /* ignore */ }
+  try { if (controller) controller.abort(); } catch (e) { /* ignore */ }
+  controller = null;
+  taskBusy = false;
+  try { stopLiveTimer(); } catch (e) { /* ignore */ }
+  try { resetLive(); } catch (e) { /* ignore */ }
+  lastUsage = null;
+  try { syncSendBtn(); } catch (e) { /* ignore */ }
+}
+// currentWs 已移除：工作空间根由 currentProject 持有，会话由 currentSession 持有
+let currentSessionId = null; // 当前上下文会话 id（归档后换新，由后端返回）
+// 工作空间树 / 会话（工作空间=文件夹地址，会话=容器里按时间命名的文件夹）
+let currentProject = null;  // {path, name, external, ...}
+let currentSession = null;   // {id, name}
+let treeData = [];           // [{path, name, external, sessions:[...]}]
+
+// ---- 任务分解执行（拆分成任务执行）----
+let currentPlanTasks = [];   // 规划得到的任务清单 [{title, instruction}]
+let taskBubbles = {};        // 执行序号 -> 该任务的助手气泡
+let taskAcc = {};            // 执行序号 -> 该任务已累积的文本
+let taskCards = {};          // 执行序号 -> 面板中的任务卡片（用于更新状态）
+let taskStopBtns = {};       // 执行序号 -> 该任务专属“停止”按钮（仅并行/进行中任务有）
+let taskGroupBlocks = {};    // group 编号 -> 分栏对话块 DOM（同一批次的任务左右并排）
+let taskCols = {};           // 执行序号 -> 该任务所属分栏列 DOM（含 _body / _status）
+let currentExecTasks = [];   // 本次执行的任务清单（前端自己的分组依据：index -> task，含 group）
+// 子任务分栏块的容器（会话流内的“过程区”）。收到 tasks_plan 时插进**父气泡行的
+// .col 内**、紧跟 run_tasks 工具卡片之后、汇总气泡之前 —— 位置在这一刻就定死，
+// 保证阅读顺序恒为
+//   用户提问 → ⚡ run_tasks 拆分卡片 → ⚡ 子任务明细 → 🤖 汇总答案
+// 旧版把容器 append 到会话流顶层再挪动父行，导致明细区跑到 run_tasks 卡片上面；
+// 直接 append 分栏块到父气泡之下则会出现“汇总在上、明细在下”的倒序（另一个历史 bug）。
+let taskGroupHolder = null;
+let taskBusy = false;        // 是否正在执行任务
+let planning = false;        // 是否正在规划任务（防止重复触发；不能用 taskBusy，否则 executeTasks 会自检退出）
+let agentSplitReqId = null;   // 本次拆分的请求 id（tasks_plan 下发）：分栏列「停止」按钮单任务取消用
+
+// 带 task_index 的 SSE 事件属于“并行子任务”（run_tasks 拆分执行），
+// 统一走 handleTaskChunk 的分栏渲染；无 task_index 的同名事件属于父任务本身。
+const TASK_EVENT_TYPES = new Set([
+  "task_start", "task_done", "task_continue", "agent_continue", "delta", "delta_retract",
+  "reasoning", "tool_call", "tool_result", "tool_progress", "file_diff", "error",
+  "approval_required", "approval_resolved",
+]);
+
+// ---- 模型配置（model_id / api_base / api_key）----
+const CONFIG_KEY = "chat_model_config";
+let modelConfig = null;  // {model_id, api_base, api_key}，随每次 /api/chat 发送
+
+// ---- 上下文策略配置（与 config.json 的 context 结构一致）----
+const CTX_KEY = "chat_context_config";
+let contextConfig = null; // {strategy, truncate:{...}, summary:{...}}
+
+// ---- 采样参数（max_tokens / temperature）----
+// 注意：必须随每次请求发送（见 send / executeTasks）。本地持久化仅用于跨刷新保留，
+// 不覆盖「页面即时输入」——页面输入始终优先（readNum 以页面值为准）。
+const SAMPLING_KEY = "dsone_sampling";
+const DEFAULT_MAX_TOKENS = 10240;   // 页面默认值（与 index.html #maxTokens 的 value 一致）
+const LEGACY_MAX_TOKENS = 1024;     // 2026-11-08 之前的写死默认值
+const SAMPLING_VERSION = 2;         // 存储结构版本：v1 无 _v 字段，默认 1024
+
+// ---- 服务端配置（/api/config）缓存：model / context / tools 共用，仅拉取一次 ----
+let _serverConfigCache = null;
+async function getServerConfig() {
+  if (_serverConfigCache) return _serverConfigCache;
+  try { _serverConfigCache = await (await fetch("/api/config")).json(); }
+  catch (e) { _serverConfigCache = {}; }
+  return _serverConfigCache;
+}
+
+// ---- Agent 工具：本会话“启用”开关（按工具名存储，localStorage 持久）----
+// 面板随服务端 tools.* 动态生成（bash / code / run_tasks / websearch / webfetch，未来新增工具自动出现）：
+// 服务端参数（enabled / 超时 / 黑名单 / 根目录 / 搜索接口等）可直接编辑，
+// 点「保存」即写入服务端 config.json 并热重载；本会话开关仍是 localStorage 持久，
+// 仅对当前浏览器生效。两层都开，工具才会真正挂给模型。
+const AGENT_TOOLS_KEY = "agent_tool_states";
+let agentToolStates = {}; // { bash: true, ... }
+
+// 工具展示元数据：前端维护「名称 / 说明 / 字段中文标签」映射，未知工具走通用兜底。
+// 未来新增 java / maven 等工具，只要服务端 config.json 的 tools.* 出现该 key，
+// 面板就会自动列出（label 取元数据，无则回退为 key 本身）。
+const TOOL_META = {
+  bash: {
+    label: "命令执行",
+    desc: "项目启动时判定平台并固定一套 POSIX shell：Windows 用 Git Bash、Linux 用 /bin/bash，两端语法一致（ls / cat / grep / 管道 / 重定向），部署到 Linux 时提示词无需改动。执行环境由启动期自动判定，无需手工填写路径；找不到 Git Bash 会明确降级并在系统提示里告知模型。Python / Java 等解释器统一在「代码执行（运行时）」里登记与发现，写 Windows 原生命令或 PowerShell 代码时服务端会在同一个 shell 内桥接。需服务端 tools.bash.enabled 同时为 true 才生效。",
+    drivesAgent: true,
+    fieldLabels: {
+      timeout_seconds: "单条命令超时（秒）",
+      max_output_chars: "单条输出截断长度（字符）",
+      output_head_ratio: "截断时保留头部比例（尾部留给报错）",
+      live_output: "长命令实时输出（推到工具卡片，不回喂模型）",
+      live_interval_seconds: "实时输出推送间隔（秒）",
+      job_kill_on_close: "关闭 Job 句柄即杀整棵进程树（Windows）",
+      max_process_memory_mb: "单进程内存上限 MB（0 = 不限）",
+      max_job_memory_mb: "整条命令内存上限 MB（0 = 不限）",
+      network_policy: "bash 网络出口策略",
+      network_allow_loopback: "严格网络策略下仍放行本机 127.0.0.1",
+      network_allow_hosts: "网络白名单主机（每行一条）",
+      env_mode: "子进程环境变量模式",
+      env_allow: "额外保留的环境变量（每行一条）",
+      env_deny: "额外剔除的环境变量（每行一条，支持 XXX*）",
+      max_rounds: "单次请求最大模型调用轮数（最后一轮强制出结论）",
+      blocked_patterns: "命令黑名单（可配置；另有不可配置的危险动词硬拒绝）",
+      allowed_prefixes: "命令前缀白名单（空 = 不限）",
+      allowed_roots: "允许写入根目录（空 = 仅工作空间，只管写边界）",
+      diff_roots: "红绿 diff 独立扫描根（空 = 工作空间 + 会话目录）",
+    },
+    fieldOptions: {
+      network_policy: [
+        ["log", "log：只记审计日志（默认）"],
+        ["off", "off：不检查"],
+        ["ask", "ask：访问内网前先询问"],
+        ["deny_private", "deny_private：直接拒绝私网 / 元数据地址"],
+      ],
+      env_mode: [
+        ["filtered", "filtered：剔除密钥类变量（默认）"],
+        ["inherit", "inherit：完全继承服务进程环境"],
+        ["minimal", "minimal：只保留运行必需白名单"],
+      ],
+    },
+  },
+  code: {
+    label: "代码执行（运行时）",
+    desc: "按运行时 id 执行一段代码或已有脚本，结果与命令执行同结构。运行时放在配置层：新增 Python / Java / Node 环境只加一条记录，不改变工具协议，也不会破坏历史会话的前缀缓存。点「根据地址发现」输入 conda / JDK / Node 安装目录可自动探测可执行文件与版本并追加一条运行时，点「保存」才落盘。需要 shell 管道、Maven 构建等仍用「命令执行」。需服务端 tools.code.enabled 同时为 true 才生效。",
+    drivesAgent: true,
+    fieldLabels: {
+      timeout_seconds: "单段代码超时（秒）",
+      max_output_chars: "单段输出截断长度（字符）",
+    },
+  },
+  run_tasks: {
+    label: "任务拆分执行",
+    desc: "让 Agent 根据需求自行判断能否拆成多个子任务：能拆则自动并行/分批执行，各子任务分栏展示，完成后综合回答；单一诉求会直接回答、不拆分。需服务端 config.json 的 tools.run_tasks.enabled 同时为 true 才生效。",
+    drivesAgent: true, // 与 bash 一样驱动 agent 模式（开启后对话走工具调用循环）
+    fieldLabels: {
+      max_tasks: "单次拆分任务数上限",
+    },
+  },
+  websearch: {
+    label: "网页搜索",
+    desc: "让 Agent 联网查资料：主源默认走自建 SearXNG（/search?format=json，JSON 被禁用时自动解析 HTML 结果页），主源失败或 0 结果时按「备用源」自动回退到 Bing / DuckDuckGo 直连。只返回标题 / 链接 / 摘要，不改本机文件；失败时会把每个源的真实原因（上游引擎超时 / 连接失败 / 解析不到结果）回喂模型。需服务端 config.json 的 tools.websearch.enabled 与本会话开关同时为 true 才生效。展开后点「测试搜索」可一键自检当前配置。",
+    drivesAgent: true, // 只开搜索也要进入 agent loop，否则模型拿不到工具
+    fieldOptions: {
+      provider: [
+        ["searxng", "SearXNG（自建，推荐）"],
+        ["bing", "Bing 直连（免 key，国内可达）"],
+        ["duckduckgo", "DuckDuckGo lite（旧版）"],
+      ],
+    },
+    fieldLabels: {
+      enabled: "服务端总开关",
+      provider: "主搜索源",
+      endpoint: "主源服务地址（SearXNG 填 http://IP:端口，留空用内置）",
+      engines: "SearXNG 引擎白名单（逗号分隔，留空用服务端默认）",
+      language: "搜索语言（如 zh-CN，留空用默认）",
+      fallback: "备用源（逗号分隔：bing / duckduckgo，留空不回退）",
+      max_results: "单次搜索结果数上限",
+      timeout_seconds: "单源请求超时（秒）",
+    },
+  },
+  webfetch: {
+    label: "网页抓取",
+    desc: "让 Agent 读取已知网址的正文：websearch 找链接，webfetch 打开选中的 url，把 HTML 转成纯文本（保留标题、段落、列表与链接）回喂模型。默认拒绝 127.0.0.1 / 192.168.x 等内网与本机地址（防 SSRF），需要抓自建服务时把「允许内网地址」打开；响应体与正文都有上限，不会把超长页面灌满上下文。只支持网页 / 文本 / JSON 等文本类型，PDF 与图片会明确报错。需服务端 config.json 的 tools.webfetch.enabled 与本会话开关同时为 true 才生效。HTTPS 证书校验默认开启，遇到代理 / 内网网关自签证书报错时可临时关闭 verify_ssl（仅限可信网络）。展开后点「测试抓取」可一键自检当前配置。",
+    drivesAgent: true,
+    fieldLabels: {
+      enabled: "服务端总开关",
+      max_chars: "回喂正文上限（字符）",
+      timeout_seconds: "单次抓取超时（秒）",
+      max_bytes: "响应体读取上限（字节）",
+      max_redirects: "最大跳转次数（逐跳校验内网）",
+      allow_private: "允许抓取内网 / 本机地址（关闭更安全）",
+      verify_ssl: "校验 HTTPS 证书（仅代理 / 自签环境临时关）",
+    },
+  },
+};
+
+function loadAgentToolStates() {
+  try { agentToolStates = JSON.parse(localStorage.getItem(AGENT_TOOLS_KEY)) || {}; }
+  catch (e) { agentToolStates = {}; }
+  // 兼容旧版的 toolBash 开关记忆
+  if (localStorage.getItem("tool_bash_enabled") !== null && agentToolStates.bash === undefined) {
+    agentToolStates.bash = localStorage.getItem("tool_bash_enabled") === "1";
+  }
+  // 任务拆分默认开启（首次使用）：Agent 自动判断能否拆分并执行
+  if (agentToolStates.run_tasks === undefined) {
+    agentToolStates.run_tasks = true;
+    saveAgentToolStates();
+  }
+}
+function saveAgentToolStates() {
+  localStorage.setItem(AGENT_TOOLS_KEY, JSON.stringify(agentToolStates));
+}
+// 是否走 Agent 工具调用循环：任一“驱动 agent”的工具在本会话启用即进入 agent 模式
+// （服务端仍会对每个工具二次校验 enabled；全部关闭则回到普通流式对话）
+function getUseTools() {
+  return Object.keys(agentToolStates).some(k => agentToolStates[k] === true);
+}
+
+// ===================== 目录：动态 Agent 工具配置区 =====================
+// 配置卡（Agent 工具 / 提示词）默认收起，只留标题行；展开过的卡记在内存 Set 里，
+// 保存成功后 load* 会重建卡片，靠这份记录保持用户当前展开的那张不被合上。
+const _cfgOpenCards = { tools: new Set(), prompts: new Set(), wssettings: new Set(),
+                        mcp: new Set(), skills: new Set() };
+
+async function loadAgentTools() {
+  // 每次都从服务端拉最新配置：手动改 config.json 并重启服务后，展开本面板
+  // 立即反映最新值，避免复用一次性缓存造成"改了却没生效"的错觉。
+  _serverConfigCache = null;
+  const cfg = await getServerConfig();
+  const tools = (cfg && cfg.tools) || {};
+  const wrap = document.getElementById("grp-tools");
+  const hint = document.getElementById("toolsHint");
+  if (hint) hint.remove();
+  // 重建前先清理已有卡片（保存成功后会再次调用本函数刷新界面）
+  wrap.querySelectorAll(".tool-cfg-card").forEach((n) => n.remove());
+  const keys = Object.keys(tools);
+  if (!keys.length) {
+    wrap.appendChild(el("p", "hint", "（服务端未配置任何 Agent 工具）"));
+    return;
+  }
+  loadAgentToolStates();
+  keys.forEach((key) => {
+    const tcfg = tools[key] || {};
+    const meta = TOOL_META[key] || { label: key, desc: "Agent 工具，详见服务端 config.json 的 tools." + key + "。", drivesAgent: false, fieldLabels: {} };
+    wrap.appendChild(buildToolCfgCard(key, tcfg, meta, cfg && cfg.platform));
+  });
+}
+// 启动期平台剖面 / 兼容桥接的内部兜底路径：仍读 config.json 生效，
+// 但不再作为「自动探测」输入框出现在面板上（解释器统一走运行时注册表）。
+const BASH_INTERNAL_PATH_FIELDS = new Set([
+  "bash_path", "powershell_path", "python_path",
+]);
+function buildToolCfgCard(key, tcfg, meta, platformInfo) {
+  const card = el("div", "tool-cfg-card cfg-card");
+  card.dataset.toolKey = key;
+
+  // 头部：折叠箭头 + 工具名 + 服务端总开关徽标 + 本会话状态 + 保存状态 + 保存按钮
+  // （点头部空白处展开/收起）。两个徽标分列「服务端 config.json」与「本会话 localStorage」
+  // 两层开关，折叠态也能一眼看出工具到底能不能被调用。
+  const head = el("div", "tool-cfg-head cfg-card-toggle");
+  head.appendChild(el("span", "cfg-card-chev", "▸"));
+  head.appendChild(el("span", "tool-cfg-name", meta.label));
+  const srvOn = tcfg.enabled === true;
+  const serverChip = el("span", "cfg-card-chip server" + (srvOn ? "" : " off"),
+                        srvOn ? "服务端：开" : "服务端：关");
+  const chip = el("span", "cfg-card-chip" + (agentToolStates[key] === true ? "" : " off"),
+                  agentToolStates[key] === true ? "本会话：开" : "本会话：关");
+  const status = el("span", "tool-cfg-status");
+  const saveBtn = el("button", "btn primary tool-cfg-save", "保存");
+  head.appendChild(serverChip);
+  head.appendChild(chip);
+  head.appendChild(status);
+  head.appendChild(saveBtn);
+  card.appendChild(head);
+
+  // 折叠体：说明 + 本会话开关 + 服务端参数（默认隐藏）
+  const body = el("div", "cfg-card-body");
+  body.appendChild(el("p", "hint", meta.desc));
+
+  // 启动期平台剖面是只读状态（不是提示词），放在命令执行卡片里方便核对：
+  // Windows 用 Git Bash、Linux 用 /bin/bash，降级时明确告警。
+  if (key === "bash" && platformInfo) {
+    const p = platformInfo;
+    const text = "启动期平台：" + (p.os === "windows" ? "Windows" : "Linux")
+      + " · 统一 shell：" + (p.shell_label || "?")
+      + "（" + (p.shell_exe || "未找到") + "）"
+      + (p.degraded ? " · 已降级：" + (p.reason || "") : "");
+    body.appendChild(el("div", "tool-platform-note" + (p.degraded ? " warn" : ""), text));
+  }
+
+  // 【命令环境】清单是注入模型的提示词，按用户要求不在 Agent 工具面板展示。
+
+  // 本会话启用开关（localStorage 持久；服务端未开启时无效）
+  const srow = el("label", "switch-row");
+  const scb = document.createElement("input");
+  scb.type = "checkbox";
+  scb.checked = agentToolStates[key] === true;
+  scb.addEventListener("change", () => {
+    agentToolStates[key] = scb.checked;
+    saveAgentToolStates();
+    chip.textContent = scb.checked ? "本会话：开" : "本会话：关";
+    chip.className = "cfg-card-chip" + (scb.checked ? "" : " off");
+    if (meta.drivesAgent) {
+      toast(scb.checked ? "已在本会话启用「" + meta.label + "」（需服务端同时开启）"
+                       : "已关闭「" + meta.label + "」");
+    } else {
+      toast("已" + (scb.checked ? "启用" : "关闭") + "「" + meta.label + "」（本会话）");
+    }
+  });
+  srow.appendChild(scb);
+  srow.appendChild(el("span", null, "本会话启用（仅当前浏览器，下次打开记忆；服务端未开启时无效）"));
+  body.appendChild(srow);
+
+  // 服务端配置：可编辑输入框，点「保存」写入 config.json
+  const form = el("div", "tool-cfg-params");
+  for (const [fk, fv] of Object.entries(tcfg)) {
+    // runtimes 是对象数组，不能用普通 textarea 按行编辑，下面单独渲染。
+    if (key === "code" && fk === "runtimes") continue;
+    if (key === "bash" && BASH_INTERNAL_PATH_FIELDS.has(fk)) continue;
+    const flabel = ((meta.fieldLabels && meta.fieldLabels[fk]) || fk);
+    form.appendChild(buildToolField(key, fk, fv, flabel, meta));
+  }
+  // 「代码执行」的运行时注册表：每行一条可增删；「根据地址发现」调用只读
+  // /api/tools/discover，把 conda / JDK / Node 目录里的解释器追加进来。
+  if (key === "code") {
+    const rtWrap = el("div", "tool-runtimes");
+    rtWrap.dataset.field = "runtimes";
+    rtWrap.appendChild(el("div", "tool-env-discover-title",
+      "运行时列表（id / 名称 / 可执行文件 / 扩展名）"));
+    const list = el("div", "tool-runtime-list");
+    rtWrap.appendChild(list);
+    const mkInput = (cls, val, placeholder) => {
+      const i = document.createElement("input");
+      i.type = "text";
+      i.className = "tool-param-input " + cls;
+      i.value = val == null ? "" : String(val);
+      i.placeholder = placeholder;
+      return i;
+    };
+    const addRow = (row) => {
+      const line = el("div", "tool-runtime-row");
+      line.appendChild(mkInput("tool-runtime-id", row.id, "id（小写）"));
+      line.appendChild(mkInput("tool-runtime-label", row.label, "显示名"));
+      line.appendChild(mkInput("tool-runtime-exe", row.exe, "留空 = 自动探测"));
+      line.appendChild(mkInput("tool-runtime-ext", row.ext || ".py", "扩展名"));
+      const del = el("button", "btn tool-runtime-del", "删除");
+      del.type = "button";
+      del.addEventListener("click", (e) => { e.stopPropagation(); line.remove(); });
+      line.appendChild(del);
+      list.appendChild(line);
+    };
+    (Array.isArray(tcfg.runtimes) ? tcfg.runtimes : []).forEach(addRow);
+
+    const disc = el("div", "tool-env-discover");
+    disc.appendChild(el("div", "tool-env-discover-title", "根据地址发现运行时"));
+    const drow = el("div", "tool-env-discover-row");
+    const addr = document.createElement("input");
+    addr.type = "text";
+    addr.className = "tool-param-input tool-param-text";
+    addr.placeholder = "例如 D:\\soft\\miniconda\\envs\\myenv 或 C:\\Program Files\\Java\\jdk-21";
+    const discoverBtn = el("button", "btn", "添加运行时");
+    discoverBtn.type = "button";
+    drow.appendChild(addr);
+    drow.appendChild(discoverBtn);
+    disc.appendChild(drow);
+    const discOut = el("div", "hint tool-env-discover-out");
+    disc.appendChild(discOut);
+    discoverBtn.addEventListener("click", async (e) => {
+      e.stopPropagation();
+      const val = addr.value.trim();
+      if (!val) { discOut.textContent = "请先填一个安装目录或可执行文件"; return; }
+      discoverBtn.disabled = true;
+      discOut.textContent = "正在发现…";
+      try {
+        const resp = await fetch("/api/tools/discover", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ path: val }),
+        });
+        const data = await resp.json().catch(() => ({}));
+        if (!resp.ok || data.error) {
+          discOut.textContent = "✗ " + (data.error || "发现失败");
+          return;
+        }
+        const hits = Array.isArray(data.runtimes) ? data.runtimes : [];
+        if (!hits.length) { discOut.textContent = "该地址下未发现可用运行时"; return; }
+        const exist = new Set(Array.from(list.querySelectorAll(".tool-runtime-id"))
+          .map((i) => i.value.trim().toLowerCase()));
+        let added = 0;
+        hits.forEach((r) => {
+          const id = String(r.id || "").trim().toLowerCase();
+          if (!id || exist.has(id)) return;
+          exist.add(id);
+          addRow({ id, label: r.label || id, exe: r.exe || "", ext: r.ext || ".py" });
+          added += 1;
+        });
+        const versions = data.versions || {};
+        const vtext = hits.filter((r) => versions[r.exe])
+          .map((r) => versions[r.exe]).join(" / ");
+        discOut.textContent = added
+          ? "✓ 已追加 " + added + " 条运行时" + (vtext ? "（" + vtext + "）" : "") + "，点「保存」生效。"
+          : "这些运行时已在列表中，无需重复添加。";
+      } catch (err) {
+        discOut.textContent = "✗ 请求失败：" + err.message;
+      } finally {
+        discoverBtn.disabled = false;
+      }
+    });
+    rtWrap.appendChild(disc);
+    form.appendChild(rtWrap);
+  }
+  body.appendChild(form);
+
+  // 环境「发现」统一收在「代码执行（运行时）」卡片里（按安装目录登记
+  // python / java / node），命令执行卡不再重复提供路径探测入口。
+
+  // 网页搜索：一键自检。用当前「已保存」的服务端配置真实跑一次搜索，
+  // 把每个源的结果 / 失败原因直接摊开，省得每次靠对话里的模型反馈猜。
+  if (key === "websearch") {
+    const testWrap = el("div", "tool-cfg-test");
+    const testRow = el("div", "tool-test-row");
+    const testInput = document.createElement("input");
+    testInput.type = "text";
+    testInput.value = "llama.cpp ROCm";
+    testInput.className = "tool-test-query";
+    const testBtn = el("button", "btn", "测试搜索");
+    testRow.appendChild(testInput);
+    testRow.appendChild(testBtn);
+    testWrap.appendChild(testRow);
+    const testOut = el("pre", "hint tool-test-out");
+    testOut.style.whiteSpace = "pre-wrap";
+    testOut.style.maxHeight = "240px";
+    testOut.style.overflow = "auto";
+    testOut.style.margin = "6px 0 0";
+    testBtn.addEventListener("click", async (e) => {
+      e.stopPropagation();
+      const q = testInput.value.trim();
+      if (!q) { testOut.textContent = "请先填一个搜索关键词"; return; }
+      testBtn.disabled = true;
+      testOut.textContent = "正在测试当前已保存的配置…";
+      try {
+        const resp = await fetch("/api/websearch/test", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ query: q }),
+        });
+        const data = await resp.json().catch(() => ({}));
+        if (!resp.ok) {
+          testOut.textContent = "✗ 请求失败：" + (data.error || resp.status);
+        } else if (data.ok === true) {
+          testOut.textContent = "✓ 来源 " + (data.provider || "?")
+            + "，命中 " + (data.count || 0) + " 条（" + (data.duration_ms || 0) + " ms）\n"
+            + (data.stdout || "");
+        } else {
+          testOut.textContent = "✗ 所有搜索源均失败\n" + (data.error || "未知错误");
+        }
+      } catch (err) {
+        testOut.textContent = "✗ 请求失败：" + err.message;
+      } finally {
+        testBtn.disabled = false;
+      }
+    });
+    testWrap.appendChild(testOut);
+    body.appendChild(testWrap);
+  }
+
+  // 网页抓取：一键自检。用当前「已保存」的服务端配置真实抓一个网址，
+  // 直接摊开正文头部 / 命中字符数 / 失败原因，省得靠对话里的模型反馈猜。
+  if (key === "webfetch") {
+    const fetchWrap = el("div", "tool-cfg-test");
+    const fetchRow = el("div", "tool-test-row");
+    const urlInput = document.createElement("input");
+    urlInput.type = "text";
+    urlInput.value = "https://example.com";
+    urlInput.className = "tool-test-query";
+    const fetchBtn = el("button", "btn", "测试抓取");
+    fetchRow.appendChild(urlInput);
+    fetchRow.appendChild(fetchBtn);
+    fetchWrap.appendChild(fetchRow);
+    const fetchOut = el("pre", "hint tool-test-out");
+    fetchOut.style.whiteSpace = "pre-wrap";
+    fetchOut.style.maxHeight = "240px";
+    fetchOut.style.overflow = "auto";
+    fetchOut.style.margin = "6px 0 0";
+    fetchBtn.addEventListener("click", async (e) => {
+      e.stopPropagation();
+      const u = urlInput.value.trim();
+      if (!u) { fetchOut.textContent = "请先填一个完整网址"; return; }
+      fetchBtn.disabled = true;
+      fetchOut.textContent = "正在测试当前已保存的配置…";
+      try {
+        const resp = await fetch("/api/webfetch/test", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ url: u }),
+        });
+        const data = await resp.json().catch(() => ({}));
+        if (!resp.ok) {
+          fetchOut.textContent = "✗ 请求失败：" + (data.error || resp.status);
+        } else if (data.ok === true) {
+          const status = (data.status === 0 || data.status) ? data.status : "?";
+          const head = "✓ 状态 " + status + " · 标题 " + (data.title || "(无)")
+            + " · 正文 " + (data.chars || 0) + " 字符"
+            + (data.truncated ? "（已截断）" : "")
+            + (data.redirects ? " · 跳转 " + data.redirects + " 次" : "")
+            + "（" + (data.duration_ms || 0) + " ms）\n";
+          const bodyText = String(data.stdout || "");
+          fetchOut.textContent = head + (bodyText.length > 4000
+            ? bodyText.slice(0, 4000) + "\n…（自检只展示前 4000 字符）" : bodyText);
+        } else {
+          fetchOut.textContent = "✗ 抓取失败\n" + (data.error || "未知错误");
+        }
+      } catch (err) {
+        fetchOut.textContent = "✗ 请求失败：" + err.message;
+      } finally {
+        fetchBtn.disabled = false;
+      }
+    });
+    fetchWrap.appendChild(fetchOut);
+    body.appendChild(fetchWrap);
+  }
+  card.appendChild(body);
+
+  // 默认收起；展开状态记在内存，保存后重建卡片时保持
+  if (_cfgOpenCards.tools.has(key)) card.classList.add("expanded");
+  head.addEventListener("click", () => {
+    if (card.classList.toggle("expanded")) _cfgOpenCards.tools.add(key);
+    else _cfgOpenCards.tools.delete(key);
+  });
+
+  // 保存：收集本卡字段 -> POST /api/config -> 写回 config.json 并刷新界面
+  // stopPropagation：保存按钮在可点击的头部里，别顺带把卡片折叠了
+  saveBtn.addEventListener("click", async (e) => {
+    e.stopPropagation();
+    const values = collectToolCardValues(form);
+    if (key === "code") values.runtimes = collectRuntimeRows(form);
+    saveBtn.disabled = true;
+    status.textContent = "保存中…";
+    status.className = "tool-cfg-status";
+    try {
+      const resp = await fetch("/api/config", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ tools: { [key]: values } }),
+      });
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok || data.ok === false) {
+        status.textContent = "✗ " + (data.error || "保存失败");
+        status.className = "tool-cfg-status bad";
+      } else {
+        status.textContent = "✓ 已写入 config.json";
+        status.className = "tool-cfg-status ok";
+        // 刷新缓存并重建卡片以反映服务端最新值（本会话开关不受影响）
+        if (_serverConfigCache) _serverConfigCache.tools = data.tools || _serverConfigCache.tools;
+        setTimeout(() => loadAgentTools(), 600);
+      }
+    } catch (e) {
+      status.textContent = "✗ 网络错误：" + e.message;
+      status.className = "tool-cfg-status bad";
+    } finally {
+      saveBtn.disabled = false;
+    }
+  });
+
+  return card;
+}
+
+// 单个可编辑字段：按类型渲染为 下拉 / 复选框 / 数字框 / 文本框 / 多行文本（数组）
+function buildToolField(key, fk, fv, flabel, meta) {
+  const line = el("label", "tool-param");
+  line.dataset.field = fk;
+  line.appendChild(el("span", "tool-param-k", flabel));
+  let input;
+  const options = meta && meta.fieldOptions && meta.fieldOptions[fk];
+  if (options) {
+    // 枚举字段（如 websearch.provider）用下拉，避免手输拼错源名；
+    // select 的 value 会被 collectToolCardValues 的 else 分支原样收集。
+    input = document.createElement("select");
+    input.className = "tool-param-input tool-param-select";
+    options.forEach((pair) => {
+      const opt = document.createElement("option");
+      opt.value = pair[0];
+      opt.textContent = pair[1];
+      input.appendChild(opt);
+    });
+    input.value = (fv == null ? "" : String(fv));
+  } else if (Array.isArray(fv)) {
+    input = document.createElement("textarea");
+    input.rows = Math.min(Math.max(fv.length, 2), 14);
+    input.value = fv.join("\n");
+    input.className = "tool-param-input tool-param-area";
+  } else if (typeof fv === "boolean") {
+    input = document.createElement("input");
+    input.type = "checkbox";
+    input.checked = fv;
+    input.className = "tool-param-input tool-param-check";
+  } else if (typeof fv === "number") {
+    input = document.createElement("input");
+    input.type = "number";
+    input.value = fv;
+    input.className = "tool-param-input tool-param-num";
+  } else {
+    input = document.createElement("input");
+    input.type = "text";
+    input.value = (fv == null ? "" : String(fv));
+    input.className = "tool-param-input tool-param-text";
+  }
+  line.appendChild(input);
+  return line;
+}
+
+// 收集一张工具卡内所有可编辑字段的当前值
+function collectToolCardValues(form) {
+  const out = {};
+  form.querySelectorAll(".tool-param").forEach((line) => {
+    const fk = line.dataset.field;
+    const input = line.querySelector(".tool-param-input");
+    if (!input) return;
+    if (input.type === "checkbox") {
+      out[fk] = input.checked;
+    } else if (input.classList.contains("tool-param-area")) {
+      out[fk] = input.value.split("\n").map((s) => s.trim()).filter(Boolean);
+    } else if (input.classList.contains("tool-param-num")) {
+      const n = Number(input.value);
+      out[fk] = Number.isFinite(n) ? n : 0;
+    } else {
+      out[fk] = input.value;
+    }
+  });
+  return out;
+}
+
+// 运行时注册表是对象数组，单独从自定义行编辑器收集（不走 textarea 按行分割）。
+function collectRuntimeRows(form) {
+  const out = [];
+  form.querySelectorAll(".tool-runtime-row").forEach((line) => {
+    const get = (cls) => {
+      const i = line.querySelector("." + cls);
+      return i ? i.value.trim() : "";
+    };
+    const id = get("tool-runtime-id").toLowerCase();
+    if (!id) return;
+    out.push({ id, label: get("tool-runtime-label"), kind: "interpreter",
+               exe: get("tool-runtime-exe"), ext: get("tool-runtime-ext") || ".py",
+               template: "" });
+  });
+  return out;
+}
+
+// ===================== 目录：MCP 服务器配置区 =====================
+// 配置形态 == config.json 顶层 mcp 段：
+//   { enabled, timeout_seconds, max_result_chars, servers: [{name, transport, ...}] }
+// 双保险：服务端总开关（config.json）+ 本会话开关（localStorage 的 agentToolStates.mcp）。
+// 所有卡片字段先 collectMcpDraft() 收进内存对象，最后统一 POST /api/mcp 保存，
+// 成功后再 POST /api/mcp/refresh 重新握手发现工具（连接状态即时可见）。
+let mcpDraft = null;
+let mcpStatus = [];
+let mcpCachedTools = [];
+let mcpJsonDirty = false;   // 用户手工改过 JSON 文本时，重渲染不要覆盖输入
+let mcpJsonText = "";
+
+async function loadMcpServers() {
+  const wrap = document.getElementById("grp-mcp");
+  if (!wrap) return;
+  try {
+    const resp = await fetch("/api/mcp");
+    const data = await resp.json();
+    mcpDraft = data.config || { enabled: false, timeout_seconds: 30, max_result_chars: 20000, servers: [] };
+    mcpStatus = data.status || [];
+    mcpCachedTools = data.tools || [];
+  } catch (e) {
+    wrap.innerHTML = "";
+    wrap.appendChild(el("p", "hint", "读取 MCP 配置失败：" + e.message));
+    return;
+  }
+  mcpDraft.servers = mcpDraft.servers || [];
+  // 服务端配置已刷新，JSON 文本域回到规范化内容，避免展示过期草稿
+  mcpJsonDirty = false;
+  mcpJsonText = "";
+  renderMcpPane();
+}
+
+function mcpLine(label, input, hint) {
+  const line = el("label", "tool-param");
+  line.appendChild(el("span", "tool-param-k", label));
+  line.appendChild(input);
+  if (hint) line.appendChild(el("span", "mcp-field-hint", hint));
+  return line;
+}
+function mcpInput(tag, key, value, extraCls) {
+  const n = document.createElement(tag);
+  n.dataset.mcpField = key;
+  n.className = "tool-param-input " + (extraCls || "");
+  if (tag === "input") n.type = extraCls === "tool-param-check" ? "checkbox" : "text";
+  if (n.type === "checkbox") n.checked = !!value;
+  else n.value = value == null ? "" : String(value);
+  return n;
+}
+// env 用 KEY=VALUE、headers 用 Key: Value，一行一项（与工具的数组字段同一交互习惯）
+function mcpPairs(text, sep) {
+  const out = {};
+  String(text || "").split("\n").forEach((raw) => {
+    const t = raw.trim();
+    if (!t) return;
+    const p = t.indexOf(sep);
+    if (p < 1) return;
+    out[t.slice(0, p).trim()] = t.slice(p + 1).trim();
+  });
+  return out;
+}
+function mcpFormatPairs(obj, sep) {
+  return Object.entries(obj || {}).map(([k, v]) => k + sep + v).join("\n");
+}
+function mcpVal(card, key) {
+  const n = card.querySelector('[data-mcp-field="' + key + '"]');
+  if (!n) return undefined;
+  return n.type === "checkbox" ? n.checked : n.value;
+}
+
+function renderMcpPane() {
+  const wrap = document.getElementById("grp-mcp");
+  if (!wrap || !mcpDraft) return;
+  wrap.innerHTML = "";
+  wrap.appendChild(buildMcpGlobalCard());
+  wrap.appendChild(buildMcpJsonCard());
+  const servers = mcpDraft.servers || [];
+  if (!servers.length) {
+    wrap.appendChild(el("p", "hint", "（尚未配置服务器。点下方「＋ 添加服务器」，或用顶部模板快速填入一个本地 stdio 服务器。）"));
+  }
+  servers.forEach((s, i) => wrap.appendChild(buildMcpServerCard(s, i)));
+
+  const actions = el("div", "mcp-actions");
+  const addBtn = el("button", "btn", "＋ 添加服务器");
+  addBtn.type = "button";
+  addBtn.addEventListener("click", () => {
+    collectMcpDraft();
+    let n = 1;
+    const names = new Set(mcpDraft.servers.map((s) => s.name));
+    while (names.has("server" + n)) n++;
+    mcpDraft.servers.push({ name: "server" + n, transport: "stdio", enabled: true,
+                            command: "", args: [], env: {}, cwd: "", url: "",
+                            headers: {}, description: "" });
+    _cfgOpenCards.mcp.add("srv" + (mcpDraft.servers.length - 1));
+    renderMcpPane();
+    toast("已添加服务器，填完记得点「保存配置」");
+  });
+  actions.appendChild(addBtn);
+  wrap.appendChild(actions);
+
+  // 已发现的工具清单（只读，来自缓存；点「刷新工具」才会重新握手）
+  const box = el("div", "mcp-tools-box");
+  box.appendChild(el("div", "mcp-tools-title", "已发现的 MCP 工具（" + mcpCachedTools.length + "）"));
+  if (mcpCachedTools.length) {
+    mcpCachedTools.forEach((t) => box.appendChild(el("code", "mcp-tool-name", t)));
+  } else {
+    box.appendChild(el("p", "hint", "暂无。启用服务器并保存后点「刷新工具」进行握手与 tools/list 发现。"));
+  }
+  wrap.appendChild(box);
+}
+
+// 市面通用格式（Claude Desktop / Cursor / Cline 的 mcpServers 块）。
+// 从表单实时生成，粘贴后由后端 /api/mcp/parse 归一化回表单，两份编辑方式互通。
+function mcpJsonFromDraft() {
+  const obj = { mcpServers: {} };
+  (mcpDraft.servers || []).forEach((s) => {
+    const t = s.transport || "stdio";
+    const e = { type: t };
+    if (t === "stdio") {
+      e.command = s.command || "";
+      if (s.args && s.args.length) e.args = s.args;
+      if (s.env && Object.keys(s.env).length) e.env = s.env;
+      if (s.cwd) e.cwd = s.cwd;
+    } else {
+      e.url = s.url || "";
+      if (s.headers && Object.keys(s.headers).length) e.headers = s.headers;
+    }
+    if (s.timeout_seconds) e.timeout_seconds = s.timeout_seconds;
+    if (s.description) e.description = s.description;
+    if (s.enabled === false) e.disabled = true;
+    obj.mcpServers[s.name || "server"] = e;
+  });
+  return JSON.stringify(obj, null, 2);
+}
+
+function buildMcpJsonCard() {
+  const card = el("div", "tool-cfg-card cfg-card expanded mcp-json-card");
+  const head = el("div", "tool-cfg-head cfg-card-toggle");
+  head.appendChild(el("span", "cfg-card-chev", "▸"));
+  head.appendChild(el("span", "tool-cfg-name", "JSON 配置（Claude / Cursor 格式）"));
+  head.appendChild(el("span", "cfg-card-chip", "mcpServers"));
+  card.appendChild(head);
+
+  const body = el("div", "cfg-card-body");
+  body.appendChild(el("p", "hint",
+    "可直接粘贴其它 Agent 客户端的 mcpServers JSON（支持 type / command / args / env / url / headers / disabled，多余字段自动忽略）；点「解析并填入表单」转成可视化卡片，或点「保存这段 JSON」直接写回 config.json。"));
+  const area = document.createElement("textarea");
+  area.className = "prompt-area mcp-json-area";
+  area.rows = 12;
+  area.spellcheck = false;
+  area.value = mcpJsonDirty ? mcpJsonText : mcpJsonFromDraft();
+  area.addEventListener("input", () => { mcpJsonDirty = true; mcpJsonText = area.value; });
+  body.appendChild(area);
+
+  const status = el("div", "tool-cfg-status");
+  const row = el("div", "mcp-actions");
+  const parseBtn = el("button", "btn primary", "解析并填入表单");
+  const genBtn = el("button", "btn", "从表单生成");
+  const copyBtn = el("button", "btn", "复制 JSON");
+  const saveBtn = el("button", "btn", "保存这段 JSON");
+  [parseBtn, genBtn, copyBtn, saveBtn].forEach((b) => { b.type = "button"; row.appendChild(b); });
+  body.appendChild(row);
+  body.appendChild(status);
+  card.appendChild(body);
+  head.addEventListener("click", () => card.classList.toggle("expanded"));
+
+  const setStatus = (text, cls) => { status.textContent = text; status.className = "tool-cfg-status " + (cls || ""); };
+  const postParse = async (payload) => {
+    const resp = await fetch("/api/mcp/parse", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    return await resp.json().catch(() => ({}));
+  };
+
+  parseBtn.addEventListener("click", async () => {
+    parseBtn.disabled = true; setStatus("解析中…", "");
+    try {
+      const data = await postParse({ text: area.value });
+      if (!data.ok) { setStatus("✗ " + (data.error || "解析失败"), "bad"); return; }
+      collectMcpDraft();                 // 保留全局开关 / 超时等编辑
+      mcpDraft.servers = data.servers || [];
+      mcpJsonDirty = false; mcpJsonText = "";
+      renderMcpPane();
+      toast("已解析 " + mcpDraft.servers.length + " 台服务器，记得点「保存配置」");
+    } catch (e) { setStatus("✗ 网络错误：" + e.message, "bad"); }
+    finally { parseBtn.disabled = false; }
+  });
+
+  genBtn.addEventListener("click", async () => {
+    collectMcpDraft();
+    const data = await postParse({ servers: mcpDraft.servers });
+    area.value = data.ok ? data.text : mcpJsonFromDraft();
+    mcpJsonDirty = false; mcpJsonText = "";
+    setStatus(data.ok ? "✓ 已按表单重新生成" : "⚠ 已用本地格式生成", data.ok ? "ok" : "");
+  });
+
+  copyBtn.addEventListener("click", async () => {
+    try { await navigator.clipboard.writeText(area.value); toast("已复制 mcpServers JSON"); }
+    catch (e) { area.select(); toast("复制失败，已选中文本，请手动 Ctrl+C"); }
+  });
+
+  saveBtn.addEventListener("click", async () => {
+    collectMcpDraft();
+    saveBtn.disabled = true; setStatus("保存中…", "");
+    try {
+      const resp = await fetch("/api/mcp", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          enabled: mcpDraft.enabled,
+          timeout_seconds: mcpDraft.timeout_seconds,
+          max_result_chars: mcpDraft.max_result_chars,
+          mcp_json: area.value,
+        }),
+      });
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok || data.ok === false) {
+        setStatus("✗ " + (data.error || "保存失败"), "bad");
+        toast(data.error || "保存失败");
+        return;
+      }
+      if (mcpDraft.enabled && agentToolStates.mcp === undefined) {
+        agentToolStates.mcp = true; saveAgentToolStates();
+      }
+      mcpJsonDirty = false; mcpJsonText = "";
+      await refreshMcpServers(status, null);
+      toast("mcpServers JSON 已写入 config.json");
+    } catch (e) { setStatus("✗ 网络错误：" + e.message, "bad"); }
+    finally { saveBtn.disabled = false; }
+  });
+  return card;
+}
+
+function buildMcpGlobalCard() {
+  const card = el("div", "tool-cfg-card cfg-card expanded mcp-global-card");
+  card.id = "mcpGlobalCard";
+  const head = el("div", "tool-cfg-head cfg-card-toggle");
+  head.appendChild(el("span", "cfg-card-chev", "▸"));
+  head.appendChild(el("span", "tool-cfg-name", "全局设置"));
+  head.appendChild(el("span", "cfg-card-chip server" + (mcpDraft.enabled ? "" : " off"),
+                      mcpDraft.enabled ? "服务端：开" : "服务端：关"));
+  head.appendChild(el("span", "cfg-card-chip" + (agentToolStates.mcp === false ? " off" : ""),
+                      agentToolStates.mcp === false ? "本会话：关" : "本会话：开"));
+  const status = el("span", "tool-cfg-status");
+  head.appendChild(status);
+  const refreshBtn = el("button", "btn mini", "刷新工具");
+  refreshBtn.type = "button";
+  const saveBtn = el("button", "btn primary tool-cfg-save", "保存配置");
+  saveBtn.type = "button";
+  head.appendChild(refreshBtn);
+  head.appendChild(saveBtn);
+  card.appendChild(head);
+
+  const body = el("div", "cfg-card-body");
+  body.appendChild(el("p", "hint", "MCP 工具会追加在内置工具之后挂给 Agent。启用 stdio 服务器 = 允许服务端启动外部进程，请只填可信的命令；http/sse 的 headers 常含令牌，仅保存在本机 config.json。"));
+  const form = el("div", "tool-cfg-params");
+
+  const en = document.createElement("input");
+  en.type = "checkbox"; en.className = "tool-param-input tool-param-check";
+  en.dataset.mcpGlobal = "enabled"; en.checked = !!mcpDraft.enabled;
+  form.appendChild(mcpLine("服务端总开关（写入 config.json）", en, "关闭后所有 MCP 工具都不挂载，连接会断开"));
+
+  const local = document.createElement("input");
+  local.type = "checkbox"; local.className = "tool-param-input tool-param-check";
+  local.checked = agentToolStates.mcp !== false;
+  local.addEventListener("change", () => {
+    agentToolStates.mcp = local.checked;
+    saveAgentToolStates();
+    const chip = head.querySelectorAll(".cfg-card-chip")[1];
+    if (chip) {
+      chip.textContent = local.checked ? "本会话：开" : "本会话：关";
+      chip.className = "cfg-card-chip" + (local.checked ? "" : " off");
+    }
+    toast(local.checked ? "已在本会话启用 MCP 工具（需服务端同时开启）" : "已在本会话关闭 MCP 工具");
+  });
+  form.appendChild(mcpLine("本会话启用（仅当前浏览器）", local, "关闭后本浏览器不挂载 MCP 工具，并停止驱动 Agent 模式"));
+
+  const timeout = document.createElement("input");
+  timeout.type = "number"; timeout.className = "tool-param-input tool-param-num";
+  timeout.dataset.mcpGlobal = "timeout_seconds";
+  timeout.value = mcpDraft.timeout_seconds || 30;
+  form.appendChild(mcpLine("单次调用 / 握手超时（秒）", timeout));
+
+  const maxChars = document.createElement("input");
+  maxChars.type = "number"; maxChars.className = "tool-param-input tool-param-num";
+  maxChars.dataset.mcpGlobal = "max_result_chars";
+  maxChars.value = mcpDraft.max_result_chars || 20000;
+  form.appendChild(mcpLine("单次结果最大字符数", maxChars, "超长结果会截断后再回喂模型，避免撑爆上下文"));
+  body.appendChild(form);
+  card.appendChild(body);
+
+  head.addEventListener("click", () => card.classList.toggle("expanded"));
+  saveBtn.addEventListener("click", (e) => { e.stopPropagation(); saveMcpServers(status, saveBtn); });
+  refreshBtn.addEventListener("click", (e) => { e.stopPropagation(); refreshMcpServers(status, refreshBtn); });
+  return card;
+}
+
+function buildMcpServerCard(s, i) {
+  const key = "srv" + i;
+  const card = el("div", "mcp-server-card tool-cfg-card cfg-card");
+  card.dataset.index = String(i);
+  const st = (mcpStatus || []).find((x) => x.name === s.name) || {};
+  const head = el("div", "tool-cfg-head cfg-card-toggle");
+  head.appendChild(el("span", "cfg-card-chev", "▸"));
+  head.appendChild(el("span", "tool-cfg-name", s.name || "(未命名)"));
+  head.appendChild(el("span", "cfg-card-chip", s.transport || "stdio"));
+  const connChip = el("span", "cfg-card-chip" + (st.connected ? "" : " off"),
+                      st.connected ? ("已连接 · " + (st.tool_count || 0) + " 工具") : (st.error ? "连接失败" : "未连接"));
+  head.appendChild(connChip);
+  const status = el("span", "tool-cfg-status");
+  head.appendChild(status);
+  const testBtn = el("button", "btn mini", "测试");
+  testBtn.type = "button";
+  const delBtn = el("button", "btn mini danger", "删除");
+  delBtn.type = "button";
+  const saveBtn = el("button", "btn primary tool-cfg-save", "保存");
+  saveBtn.type = "button";
+  head.appendChild(testBtn); head.appendChild(delBtn); head.appendChild(saveBtn);
+  card.appendChild(head);
+
+  const body = el("div", "cfg-card-body");
+  const form = el("div", "tool-cfg-params");
+  form.appendChild(mcpLine("服务器名称", mcpInput("input", "name", s.name, "tool-param-text"),
+                           "只用字母 / 数字 / _ / -，工具名会变成 mcp__<名称>__<工具>"));
+  const sel = document.createElement("select");
+  sel.dataset.mcpField = "transport";
+  sel.className = "tool-param-input";
+  [["stdio", "stdio（本地进程）"], ["http", "http（Streamable HTTP）"], ["sse", "sse（旧版 HTTP+SSE）"]]
+    .forEach(([v, label]) => {
+      const op = document.createElement("option");
+      op.value = v; op.textContent = label;
+      if ((s.transport || "stdio") === v) op.selected = true;
+      sel.appendChild(op);
+    });
+  sel.addEventListener("change", () => {
+    collectMcpDraft();
+    _cfgOpenCards.mcp.add(key);
+    renderMcpPane();
+  });
+  form.appendChild(mcpLine("传输方式", sel));
+  const en = mcpInput("input", "enabled", s.enabled !== false, "tool-param-check");
+  form.appendChild(mcpLine("启用这台服务器", en));
+  form.appendChild(mcpLine("备注（可选）", mcpInput("input", "description", s.description, "tool-param-text")));
+
+  const isStdio = (s.transport || "stdio") === "stdio";
+  if (isStdio) {
+    form.appendChild(mcpLine("启动命令", mcpInput("input", "command", s.command, "tool-param-text"),
+                             "如 npx / uvx / python；会由服务端启动并长期保持"));
+    const args = mcpInput("textarea", "args", (s.args || []).join("\n"), "tool-param-area");
+    args.rows = 3;
+    form.appendChild(mcpLine("命令参数（一行一项）", args));
+    const env = mcpInput("textarea", "env", mcpFormatPairs(s.env, "="), "tool-param-area");
+    env.rows = 3;
+    form.appendChild(mcpLine("环境变量（KEY=VALUE，一行一项）", env));
+    form.appendChild(mcpLine("工作目录（可选）", mcpInput("input", "cwd", s.cwd, "tool-param-text")));
+  } else {
+    form.appendChild(mcpLine("服务地址", mcpInput("input", "url", s.url, "tool-param-text"),
+                             "http 填 Streamable HTTP 端点；sse 填 /sse 事件流地址"));
+    const headers = mcpInput("textarea", "headers", mcpFormatPairs(s.headers, ":"), "tool-param-area");
+    headers.rows = 3;
+    form.appendChild(mcpLine("请求头（Key: Value，一行一项）", headers,
+                             "如 Authorization: Bearer <token>；仅保存在本机 config.json"));
+  }
+  const to = mcpInput("input", "timeout_seconds",
+                      s.timeout_seconds == null ? "" : s.timeout_seconds, "tool-param-num");
+  to.type = "number";
+  form.appendChild(mcpLine("单台超时（秒，留空用全局）", to));
+  body.appendChild(form);
+
+  const state = el("div", "mcp-server-state");
+  if (st.error) state.appendChild(el("p", "hint", "✗ " + st.error));
+  if (st.tools && st.tools.length) {
+    state.appendChild(el("p", "hint", "工具：" + st.tools.join("、")));
+  }
+  if (!st.connected && !st.error) {
+    state.appendChild(el("p", "hint", "保存后点「保存配置」即会重新连接并发现工具；也可单独点「测试」验证配置。"));
+  }
+  body.appendChild(state);
+  card.appendChild(body);
+
+  if (_cfgOpenCards.mcp.has(key)) card.classList.add("expanded");
+  head.addEventListener("click", () => {
+    if (card.classList.toggle("expanded")) _cfgOpenCards.mcp.add(key);
+    else _cfgOpenCards.mcp.delete(key);
+  });
+  testBtn.addEventListener("click", (e) => { e.stopPropagation(); testMcpServer(i, status, testBtn); });
+  delBtn.addEventListener("click", (e) => {
+    e.stopPropagation();
+    if (!confirm("移除服务器「" + (s.name || "未命名") + "」？保存配置后才会真正写入 config.json。")) return;
+    collectMcpDraft();
+    mcpDraft.servers.splice(i, 1);
+    renderMcpPane();
+    toast("已移除，记得点「保存配置」");
+  });
+  saveBtn.addEventListener("click", (e) => { e.stopPropagation(); saveMcpServers(status, saveBtn); });
+  return card;
+}
+
+function collectMcpDraft() {
+  if (!mcpDraft) return;
+  const wrap = document.getElementById("grp-mcp");
+  if (!wrap) return;
+  const g = (k) => wrap.querySelector('#mcpGlobalCard [data-mcp-global="' + k + '"]');
+  const ge = g("enabled");
+  if (ge) mcpDraft.enabled = ge.checked;
+  const gt = g("timeout_seconds");
+  if (gt) mcpDraft.timeout_seconds = Number(gt.value) || 30;
+  const gm = g("max_result_chars");
+  if (gm) mcpDraft.max_result_chars = Number(gm.value) || 20000;
+  wrap.querySelectorAll(".mcp-server-card").forEach((card) => {
+    const s = mcpDraft.servers[Number(card.dataset.index)];
+    if (!s) return;
+    const v = (k) => mcpVal(card, k);
+    s.name = String(v("name") == null ? "" : v("name")).trim();
+    s.transport = String(v("transport") || "stdio");
+    s.enabled = v("enabled") === true;
+    s.description = String(v("description") || "");
+    const to = v("timeout_seconds");
+    if (to !== undefined && String(to).trim() !== "") s.timeout_seconds = Number(to);
+    else delete s.timeout_seconds;
+    const isStdio = s.transport === "stdio";
+    s.command = isStdio ? String(v("command") || "") : "";
+    s.args = isStdio ? String(v("args") || "").split("\n").map((x) => x.trim()).filter(Boolean) : [];
+    s.env = isStdio ? mcpPairs(v("env"), "=") : {};
+    s.cwd = isStdio ? String(v("cwd") || "") : "";
+    s.url = isStdio ? "" : String(v("url") || "");
+    s.headers = isStdio ? {} : mcpPairs(v("headers"), ":");
+  });
+}
+
+async function saveMcpServers(statusEl, btn) {
+  collectMcpDraft();
+  if (btn) btn.disabled = true;
+  if (statusEl) { statusEl.textContent = "保存中…"; statusEl.className = "tool-cfg-status"; }
+  try {
+    const resp = await fetch("/api/mcp", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      // 只提交表单真正维护的字段：不带回显的 mcpServers，避免后端误判来源
+      body: JSON.stringify({ enabled: mcpDraft.enabled,
+                             timeout_seconds: mcpDraft.timeout_seconds,
+                             max_result_chars: mcpDraft.max_result_chars,
+                             servers: mcpDraft.servers || [] }),
+    });
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok || data.ok === false) {
+      const msg = "✗ " + (data.error || "保存失败");
+      if (statusEl) { statusEl.textContent = msg; statusEl.className = "tool-cfg-status bad"; }
+      toast(msg);
+      return;
+    }
+    // 首次启用 MCP：自动把「本会话」这一半开关也打开（用户仍可手动关掉）
+    if (mcpDraft.enabled && agentToolStates.mcp === undefined) {
+      agentToolStates.mcp = true;
+      saveAgentToolStates();
+    }
+    await refreshMcpServers(statusEl, null);
+    toast("MCP 配置已写入 config.json，工具已重新发现");
+  } catch (e) {
+    const msg = "✗ 网络错误：" + e.message;
+    if (statusEl) { statusEl.textContent = msg; statusEl.className = "tool-cfg-status bad"; }
+    toast(msg);
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+async function refreshMcpServers(statusEl, btn) {
+  if (btn) btn.disabled = true;
+  if (statusEl) { statusEl.textContent = "正在握手发现工具…"; statusEl.className = "tool-cfg-status"; }
+  try {
+    const resp = await fetch("/api/mcp/refresh", { method: "POST" });
+    const data = await resp.json().catch(() => ({}));
+    await loadMcpServers();
+    // loadMcpServers 会重建卡片，旧 statusEl 已脱离 DOM —— 取重建后的全局状态位
+    const live = document.querySelector("#mcpGlobalCard .tool-cfg-status") || statusEl;
+    const failed = (mcpStatus || []).filter((s) => s.error);
+    if (live) {
+      live.textContent = failed.length ? ("⚠ " + failed.length + " 台连接失败") : "✓ 工具已刷新";
+      live.className = "tool-cfg-status " + (failed.length ? "bad" : "ok");
+    }
+    if (data.ok === false) toast("刷新失败：" + (data.error || "未知错误"));
+  } catch (e) {
+    if (statusEl) { statusEl.textContent = "✗ 刷新失败：" + e.message; statusEl.className = "tool-cfg-status bad"; }
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+async function testMcpServer(i, statusEl, btn) {
+  collectMcpDraft();
+  const srv = mcpDraft.servers[i];
+  if (!srv) return;
+  if (btn) btn.disabled = true;
+  if (statusEl) { statusEl.textContent = "测试中…"; statusEl.className = "tool-cfg-status"; }
+  try {
+    const resp = await fetch("/api/mcp/test", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ server: srv }),
+    });
+    const data = await resp.json().catch(() => ({}));
+    if (data.ok) {
+      const msg = "✓ 连上，发现 " + (data.tools || []).length + " 个工具";
+      if (statusEl) { statusEl.textContent = msg; statusEl.className = "tool-cfg-status ok"; }
+      toast(msg + ((data.tools || []).length ? "：" + data.tools.slice(0, 5).join("、") : ""));
+    } else {
+      const msg = "✗ " + (data.error || "连接失败");
+      if (statusEl) { statusEl.textContent = msg; statusEl.className = "tool-cfg-status bad"; }
+      toast(msg);
+    }
+  } catch (e) {
+    if (statusEl) { statusEl.textContent = "✗ 网络错误：" + e.message; statusEl.className = "tool-cfg-status bad"; }
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+// ===================== 目录：Skills 技能配置区 =====================
+// 技能文件本体在 .dsone/skills/<name>/SKILL.md（服务端 app/skills.py 管理），
+// 这里只负责列表展示与安装 / 启停 / 预览 / 全局配置。每次切到本 pane 都会
+// 重新按「当前工作空间」拉取，避免切换工作空间后看到上一个空间的技能。
+let skillsDraft = null;          // {config, roots, skills, enabled_count}
+let skillsLoadError = "";
+let skillZipB64 = "";            // 用户选中的 zip 包（base64，不含 data: 前缀）
+
+const SKILL_TEMPLATE_TEXT = [
+  "---",
+  "name: my-skill",
+  "description: 一句话说明这个技能什么时候该用（会展示在「可用 Skills」清单里）",
+  "---",
+  "",
+  "# my-skill",
+  "",
+  "## 适用场景",
+  "描述哪些任务应该加载本技能。",
+  "",
+  "## 操作步骤",
+  "1. 第一步……",
+  "2. 第二步……",
+  "",
+  "## 注意事项",
+  "- 配套资料放在本技能目录下，用 load_skill 的 file 参数按相对路径读取。",
+  "",
+].join("\n");
+
+function skillsWorkspace() { return currentProject ? currentProject.path : ""; }
+
+function applySkillsState(data) {
+  skillsDraft = {
+    config: data.config || { enabled: true, include_global: true, max_content_chars: 20000 },
+    roots: data.roots || [],
+    skills: data.skills || [],
+    enabled_count: data.enabled_count === undefined
+      ? (data.skills || []).filter(s => s.enabled).length : data.enabled_count,
+  };
+  skillsLoadError = "";
+  renderSkillsPane();
+}
+
+async function skillsPost(path, body) {
+  const resp = await fetch(path, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(Object.assign({ workspace: skillsWorkspace() }, body || {})),
+  });
+  return await resp.json().catch(() => ({}));
+}
+
+async function loadSkills() {
+  const wrap = document.getElementById("grp-skills");
+  if (!wrap) return;
+  try {
+    const resp = await fetch("/api/skills?workspace=" + encodeURIComponent(skillsWorkspace()));
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok || data.ok === false) throw new Error(data.error || "读取失败");
+    applySkillsState(data);
+  } catch (e) {
+    skillsDraft = null;
+    skillsLoadError = e.message;
+    renderSkillsPane();
+  }
+}
+
+function renderSkillsPane() {
+  const wrap = document.getElementById("grp-skills");
+  if (!wrap) return;
+  const hint = document.getElementById("skillsHint");
+  if (hint) hint.remove();
+  wrap.innerHTML = "";
+  if (skillsLoadError) {
+    wrap.appendChild(el("p", "hint", "读取 Skills 失败：" + skillsLoadError));
+    const retry = el("button", "btn", "重试");
+    retry.type = "button";
+    retry.addEventListener("click", loadSkills);
+    wrap.appendChild(retry);
+    return;
+  }
+  if (!skillsDraft) { wrap.appendChild(el("p", "hint", "加载中…")); return; }
+  wrap.appendChild(buildSkillsGlobalCard());
+  wrap.appendChild(buildSkillsInstallCard());
+  const list = skillsDraft.skills || [];
+  if (!list.length) {
+    wrap.appendChild(el("p", "hint", "（尚未安装技能。展开「＋ 安装技能」粘贴 SKILL.md、上传 zip 包，或从本地文件夹导入。）"));
+  }
+  list.forEach((s, i) => wrap.appendChild(buildSkillCard(s, i)));
+  wrap.appendChild(el("p", "hint",
+    "格式：SKILL.md 顶部用 --- 包住 frontmatter（name / description 必填），下面是 Markdown 操作规范；" +
+    "可附 references/、scripts/ 等文件。system 只注入名称与描述，模型匹配任务时才用 load_skill 读全文。"));
+}
+
+function buildSkillsGlobalCard() {
+  const cfg = skillsDraft.config || {};
+  const card = el("div", "tool-cfg-card cfg-card expanded skill-global-card");
+  card.id = "skillsGlobalCard";
+  const head = el("div", "tool-cfg-head cfg-card-toggle");
+  head.appendChild(el("span", "cfg-card-chev", "▸"));
+  head.appendChild(el("span", "tool-cfg-name", "全局设置"));
+  head.appendChild(el("span", "cfg-card-chip server" + (cfg.enabled ? "" : " off"),
+                      cfg.enabled ? "服务端：开" : "服务端：关"));
+  head.appendChild(el("span", "cfg-card-chip" + (agentToolStates.skills === false ? " off" : ""),
+                      agentToolStates.skills === false ? "本会话：关" : "本会话：开"));
+  head.appendChild(el("span", "cfg-card-chip", "已启用 " + (skillsDraft.enabled_count || 0) + " 项"));
+  const status = el("span", "tool-cfg-status");
+  head.appendChild(status);
+  const refreshBtn = el("button", "btn mini", "刷新列表");
+  refreshBtn.type = "button";
+  const saveBtn = el("button", "btn primary tool-cfg-save", "保存配置");
+  saveBtn.type = "button";
+  head.appendChild(refreshBtn);
+  head.appendChild(saveBtn);
+  card.appendChild(head);
+
+  const body = el("div", "cfg-card-body");
+  body.appendChild(el("p", "hint",
+    "技能只是用户写的说明文档，load_skill 只读技能目录、不启动外部进程。" +
+    "两层都开且存在已启用技能时，才把 load_skill 工具与技能清单挂给 Agent。"));
+  const form = el("div", "tool-cfg-params");
+
+  const en = document.createElement("input");
+  en.type = "checkbox"; en.className = "tool-param-input tool-param-check";
+  en.dataset.skillGlobal = "enabled"; en.checked = cfg.enabled !== false;
+  form.appendChild(mcpLine("服务端总开关（写入 config.json）", en, "关闭后所有技能都不挂载"));
+
+  const local = document.createElement("input");
+  local.type = "checkbox"; local.className = "tool-param-input tool-param-check";
+  local.checked = agentToolStates.skills !== false;
+  local.addEventListener("change", () => {
+    agentToolStates.skills = local.checked;
+    saveAgentToolStates();
+    const chip = head.querySelectorAll(".cfg-card-chip")[1];
+    if (chip) {
+      chip.textContent = local.checked ? "本会话：开" : "本会话：关";
+      chip.className = "cfg-card-chip" + (local.checked ? "" : " off");
+    }
+    toast(local.checked ? "已在本会话启用 Skills" : "已在本会话关闭 Skills");
+  });
+  form.appendChild(mcpLine("本会话启用（仅当前浏览器）", local, "关闭后本浏览器不挂载 load_skill 工具"));
+
+  const inc = document.createElement("input");
+  inc.type = "checkbox"; inc.className = "tool-param-input tool-param-check";
+  inc.dataset.skillGlobal = "include_global"; inc.checked = cfg.include_global !== false;
+  form.appendChild(mcpLine("合并全局技能", inc, "~/.dsone/skills/ 里的技能对所有工作空间可见；同名时本工作空间覆盖"));
+
+  const maxChars = document.createElement("input");
+  maxChars.type = "number"; maxChars.className = "tool-param-input tool-param-num";
+  maxChars.dataset.skillGlobal = "max_content_chars";
+  maxChars.value = cfg.max_content_chars || 20000;
+  form.appendChild(mcpLine("单次加载最大字符数", maxChars, "超长 SKILL.md 会截断后再回喂模型"));
+  body.appendChild(form);
+
+  const roots = skillsDraft.roots || [];
+  roots.forEach(r => body.appendChild(el("p", "hint skill-root-hint",
+    (r.scope === "global" ? "全局：" : "本工作空间：") + r.path)));
+  if (roots.length === 1) {
+    body.appendChild(el("p", "hint", "当前是默认工作空间，两种作用域指向同一个目录。"));
+  }
+  card.appendChild(body);
+  head.addEventListener("click", () => card.classList.toggle("expanded"));
+  saveBtn.addEventListener("click", e => { e.stopPropagation(); saveSkillsConfig(status, saveBtn); });
+  refreshBtn.addEventListener("click", e => { e.stopPropagation(); loadSkills(); });
+  return card;
+}
+
+function collectSkillsGlobal() {
+  const card = document.getElementById("skillsGlobalCard");
+  if (!card || !skillsDraft) return;
+  const val = k => {
+    const n = card.querySelector('[data-skill-global="' + k + '"]');
+    return n ? (n.type === "checkbox" ? n.checked : n.value) : undefined;
+  };
+  const mx = parseInt(val("max_content_chars"), 10);
+  skillsDraft.config = {
+    enabled: val("enabled") !== false,
+    include_global: val("include_global") !== false,
+    max_content_chars: isNaN(mx) ? 20000 : mx,
+  };
+}
+
+async function saveSkillsConfig(statusEl, btn) {
+  collectSkillsGlobal();
+  if (btn) btn.disabled = true;
+  if (statusEl) { statusEl.textContent = "保存中…"; statusEl.className = "tool-cfg-status"; }
+  try {
+    const data = await skillsPost("/api/skills/config", skillsDraft.config);
+    if (data.ok === false) throw new Error(data.error || "保存失败");
+    applySkillsState(Object.assign({}, skillsDraft, { config: data.config || skillsDraft.config }));
+    toast("✓ Skills 配置已写入 config.json");
+  } catch (e) {
+    if (statusEl) { statusEl.textContent = "✗ " + e.message; statusEl.className = "tool-cfg-status bad"; }
+    toast("✗ " + e.message);
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+function buildSkillsInstallCard() {
+  const key = "install";
+  const card = el("div", "tool-cfg-card cfg-card skill-install-card");
+  if (_cfgOpenCards.skills.has(key)) card.classList.add("expanded");
+  const head = el("div", "tool-cfg-head cfg-card-toggle");
+  head.appendChild(el("span", "cfg-card-chev", "▸"));
+  head.appendChild(el("span", "tool-cfg-name", "＋ 安装技能"));
+  const status = el("span", "tool-cfg-status");
+  head.appendChild(status);
+  card.appendChild(head);
+
+  const body = el("div", "cfg-card-body");
+  const form = el("div", "tool-cfg-params");
+
+  const modeSel = document.createElement("select");
+  modeSel.className = "tool-param-input"; modeSel.dataset.skillInstall = "mode";
+  [["text", "粘贴 SKILL.md 文本"], ["zip", "上传 zip 技能包"], ["directory", "从本地文件夹导入"]]
+    .forEach(([v, t]) => { const o = document.createElement("option"); o.value = v; o.textContent = t; modeSel.appendChild(o); });
+  form.appendChild(mcpLine("安装方式", modeSel));
+
+  const targetSel = document.createElement("select");
+  targetSel.className = "tool-param-input"; targetSel.dataset.skillInstall = "target";
+  [["workspace", "当前工作空间（.dsone/skills）"], ["global", "全局（~/.dsone/skills，所有工作空间可见）"]]
+    .forEach(([v, t]) => { const o = document.createElement("option"); o.value = v; o.textContent = t; targetSel.appendChild(o); });
+  form.appendChild(mcpLine("安装到", targetSel));
+
+  const nameInput = document.createElement("input");
+  nameInput.type = "text"; nameInput.className = "tool-param-input tool-param-text";
+  nameInput.dataset.skillInstall = "name"; nameInput.placeholder = "留空 = 取 frontmatter 的 name";
+  form.appendChild(mcpLine("技能名称（可选）", nameInput, "只允许字母 / 数字 / 下划线 / 点 / 连字符 / 中文"));
+
+  const overwrite = document.createElement("input");
+  overwrite.type = "checkbox"; overwrite.className = "tool-param-input tool-param-check";
+  overwrite.dataset.skillInstall = "overwrite";
+  form.appendChild(mcpLine("同名时覆盖", overwrite, "旧版本会移入 _trash 回收区，可恢复"));
+
+  // 方式一：粘贴 SKILL.md 文本
+  const textArea = document.createElement("textarea");
+  textArea.className = "prompt-area skill-md-area";
+  textArea.dataset.skillInstall = "content";
+  textArea.rows = 10;
+  textArea.placeholder = "---\nname: my-skill\ndescription: 什么时候该用\n---\n\n# 操作规范\n…";
+  const textLine = mcpLine("SKILL.md 内容", textArea);
+
+  // 方式二：zip 包（FileReader → base64 交给服务端 zipfile 解析）
+  const fileLabel = el("label", "tool-param");
+  fileLabel.appendChild(el("span", "tool-param-k", "选择 zip 包"));
+  const fileInput = document.createElement("input");
+  fileInput.type = "file"; fileInput.accept = ".zip";
+  fileInput.className = "tool-param-input tool-param-text";
+  const zipHint = el("span", "mcp-field-hint", "包内需含 SKILL.md（可在顶层目录里）");
+  fileLabel.appendChild(fileInput); fileLabel.appendChild(zipHint);
+  fileInput.addEventListener("change", () => {
+    const f = fileInput.files && fileInput.files[0];
+    if (!f) return;
+    const reader = new FileReader();
+    reader.onload = () => {
+      skillZipB64 = String(reader.result || "").split(",")[1] || "";
+      zipHint.textContent = "已选择：" + f.name + "（" + Math.max(1, Math.round(f.size / 1024)) + " KB）";
+    };
+    reader.readAsDataURL(f);
+  });
+
+  // 方式三：服务端从本地目录复制
+  const srcInput = document.createElement("input");
+  srcInput.type = "text"; srcInput.className = "tool-param-input tool-param-text";
+  srcInput.dataset.skillInstall = "src_dir"; srcInput.placeholder = "D:/skills/pdf-skill";
+  const dirLine = mcpLine("本地文件夹绝对路径", srcInput, "目录内需含 SKILL.md；由服务端复制进技能目录");
+
+  form.appendChild(textLine);
+  form.appendChild(fileLabel);
+  form.appendChild(dirLine);
+  body.appendChild(form);
+
+  const actions = el("div", "mcp-actions skill-actions");
+  const tplBtn = el("button", "btn", "载入模板");
+  tplBtn.type = "button";
+  const installBtn = el("button", "btn primary", "安装技能");
+  installBtn.type = "button";
+  actions.appendChild(tplBtn); actions.appendChild(installBtn);
+  body.appendChild(actions);
+  card.appendChild(body);
+
+  const syncMode = () => {
+    const m = modeSel.value;
+    textLine.style.display = m === "text" ? "" : "none";
+    fileLabel.style.display = m === "zip" ? "" : "none";
+    dirLine.style.display = m === "directory" ? "" : "none";
+    tplBtn.style.display = m === "text" ? "" : "none";
+  };
+  modeSel.addEventListener("change", syncMode);
+  syncMode();
+  tplBtn.addEventListener("click", e => { e.stopPropagation(); textArea.value = SKILL_TEMPLATE_TEXT; });
+  head.addEventListener("click", () => {
+    card.classList.toggle("expanded");
+    if (card.classList.contains("expanded")) _cfgOpenCards.skills.add(key);
+    else _cfgOpenCards.skills.delete(key);
+  });
+  installBtn.addEventListener("click", e => { e.stopPropagation(); installSkillFromPanel(card, status, installBtn); });
+  return card;
+}
+
+async function installSkillFromPanel(card, statusEl, btn) {
+  const get = k => {
+    const n = card.querySelector('[data-skill-install="' + k + '"]');
+    return n ? (n.type === "checkbox" ? n.checked : n.value) : "";
+  };
+  const mode = String(get("mode") || "text");
+  const body = {
+    mode, name: String(get("name") || "").trim(),
+    target: String(get("target") || "workspace"),
+    overwrite: get("overwrite") === true,
+  };
+  if (mode === "text") {
+    body.content = String(get("content") || "");
+    if (!body.content.trim()) { toast("请先粘贴 SKILL.md 内容，或点「载入模板」"); return; }
+  } else if (mode === "zip") {
+    if (!skillZipB64) { toast("请先选择 zip 技能包"); return; }
+    body.zip = skillZipB64;
+  } else {
+    body.src_dir = String(get("src_dir") || "").trim();
+    if (!body.src_dir) { toast("请填写本地文件夹绝对路径"); return; }
+  }
+  if (btn) btn.disabled = true;
+  if (statusEl) { statusEl.textContent = "安装中…"; statusEl.className = "tool-cfg-status"; }
+  try {
+    const data = await skillsPost("/api/skills/install", body);
+    if (data.ok === false) {
+      const msg = "✗ " + (data.error || "安装失败");
+      if (statusEl) { statusEl.textContent = msg; statusEl.className = "tool-cfg-status bad"; }
+      toast(msg);
+      return;
+    }
+    // 装上就自动把「本会话」这一半开关打开，用户仍可手动关掉
+    if (agentToolStates.skills === undefined || agentToolStates.skills === false) {
+      agentToolStates.skills = true;
+      saveAgentToolStates();
+    }
+    applySkillsState(data);
+    toast("✓ 已安装技能：" + ((data.skill && data.skill.name) || body.name || body.src_dir));
+  } catch (e) {
+    const msg = "✗ 网络错误：" + e.message;
+    if (statusEl) { statusEl.textContent = msg; statusEl.className = "tool-cfg-status bad"; }
+    toast(msg);
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+function buildSkillCard(s, i) {
+  const key = "skill" + i;
+  const card = el("div", "tool-cfg-card cfg-card skill-card");
+  card.dataset.skillName = s.name;
+  card.dataset.skillScope = s.scope;
+  if (_cfgOpenCards.skills.has(key)) card.classList.add("expanded");
+  const head = el("div", "tool-cfg-head cfg-card-toggle");
+  head.appendChild(el("span", "cfg-card-chev", "▸"));
+  head.appendChild(el("span", "tool-cfg-name", "📚 " + s.name));
+  head.appendChild(el("span", "cfg-card-chip", s.scope === "global" ? "全局" : "本工作空间"));
+  head.appendChild(el("span", "cfg-card-chip" + (s.enabled ? "" : " off"),
+                      s.enabled ? "已启用" : "已禁用"));
+  const status = el("span", "tool-cfg-status");
+  head.appendChild(status);
+  const viewBtn = el("button", "btn mini", "查看 / 编辑");
+  const toggleBtn = el("button", "btn mini", s.enabled ? "禁用" : "启用");
+  const delBtn = el("button", "btn mini danger", "移除");
+  [viewBtn, toggleBtn, delBtn].forEach(b => { b.type = "button"; head.appendChild(b); });
+  card.appendChild(head);
+
+  const body = el("div", "cfg-card-body");
+  body.appendChild(el("p", "hint", s.description || "（无描述）"));
+  body.appendChild(el("p", "hint", "目录：" + (s.dir || "")));
+  const files = s.files || [];
+  if (files.length) {
+    const box = el("div", "skill-files-box");
+    files.slice(0, 12).forEach(f => box.appendChild(el("code", "mcp-tool-name", f)));
+    if (files.length > 12) box.appendChild(el("span", "mcp-field-hint", "…共 " + files.length + " 个附件"));
+    body.appendChild(box);
+  }
+  const editor = document.createElement("textarea");
+  editor.className = "prompt-area skill-md-area skill-editor";
+  editor.rows = 12;
+  editor.style.display = "none";
+  const saveEditBtn = el("button", "btn primary", "保存修改");
+  saveEditBtn.type = "button";
+  saveEditBtn.style.display = "none";
+  body.appendChild(editor);
+  body.appendChild(saveEditBtn);
+  card.appendChild(body);
+
+  head.addEventListener("click", () => {
+    card.classList.toggle("expanded");
+    if (card.classList.contains("expanded")) _cfgOpenCards.skills.add(key);
+    else _cfgOpenCards.skills.delete(key);
+  });
+  viewBtn.addEventListener("click", async e => {
+    e.stopPropagation();
+    card.classList.add("expanded");
+    _cfgOpenCards.skills.add(key);
+    status.textContent = "读取中…";
+    const data = await skillsPost("/api/skills/content", { target: s.scope, name: s.name });
+    if (data.ok === false) { status.textContent = "✗ " + (data.error || "读取失败"); status.className = "tool-cfg-status bad"; return; }
+    editor.value = data.content || "";
+    editor.style.display = "";
+    saveEditBtn.style.display = "";
+    status.textContent = "✓ 已载入 SKILL.md";
+    status.className = "tool-cfg-status ok";
+    editor.focus();
+  });
+  toggleBtn.addEventListener("click", async e => {
+    e.stopPropagation();
+    const data = await skillsPost("/api/skills/toggle",
+                                  { target: s.scope, name: s.name, enabled: !s.enabled });
+    if (data.ok === false) { toast("✗ " + (data.error || "切换失败")); return; }
+    applySkillsState(data);
+    toast((s.enabled ? "已禁用 " : "已启用 ") + s.name);
+  });
+  delBtn.addEventListener("click", async e => {
+    e.stopPropagation();
+    if (!confirm("移除技能「" + s.name + "」？\n旧文件会移进技能目录的 _trash 回收区，可人工恢复。")) return;
+    const data = await skillsPost("/api/skills/delete", { target: s.scope, name: s.name });
+    if (data.ok === false) { toast("✗ " + (data.error || "移除失败")); return; }
+    applySkillsState(data);
+    toast("已移除技能：" + s.name + "（可在 _trash 恢复）");
+  });
+  saveEditBtn.addEventListener("click", async e => {
+    e.stopPropagation();
+    saveEditBtn.disabled = true;
+    status.textContent = "保存中…";
+    const data = await skillsPost("/api/skills/install", {
+      // keep_files：只改 SKILL.md，别把 references/ / scripts/ 附件一起覆盖掉
+      mode: "text", name: s.name, target: s.scope, overwrite: true,
+      keep_files: true, content: editor.value,
+    });
+    saveEditBtn.disabled = false;
+    if (data.ok === false) {
+      status.textContent = "✗ " + (data.error || "保存失败");
+      status.className = "tool-cfg-status bad";
+      toast("✗ " + (data.error || "保存失败"));
+      return;
+    }
+    applySkillsState(data);
+    toast("✓ 已保存 " + s.name + " 的 SKILL.md");
+  });
+  return card;
+}
+
+// ===================== 目录：提示词配置区 =====================
+// 提示词元数据：前端维护「名称 / 说明」映射。这些键对应服务端 config.json 的
+// prompts.*（app/config.py 白名单）；留空保存 = 恢复 prompt.py 的代码默认值。
+const PROMPT_META = {
+  system_prompt: {
+    label: "角色设定（system prompt）",
+    desc: "每次对话都会注入的基础人设与规则。修改后新对话生效；留空保存 = 恢复代码默认值。",
+  },
+  bash_tool_prompt: {
+    label: "命令执行使用指南",
+    desc: "启用命令执行时追加到系统提示词尾部的「行为规则」：先执行再下结论、怎么读返回值、失败怎么改、文件与目录权限。平台剖面与运行时清单由系统自动生成的【命令环境】承载，不在这里、也不在 Agent 工具面板展示。留空保存 = 恢复代码默认指南。",
+  },
+  code_tool_prompt: {
+    label: "代码执行使用指南",
+    desc: "启用 run_code 时追加：何时用代码执行而不是拼 python -c、runtime / code / file 怎么填、结果怎么读。可用运行时 id 由【命令环境】清单提供。留空保存 = 恢复代码默认指南。",
+  },
+  run_tasks_prompt: {
+    label: "任务拆分使用指南",
+    desc: "启用任务拆分时追加，教模型什么时候该把需求拆成多个子任务。留空保存 = 恢复默认。",
+  },
+  websearch_tool_prompt: {
+    label: "网页搜索使用指南",
+    desc: "启用 websearch 时追加，教模型哪些问题该联网查、关键词怎么写、如何引用来源。留空保存 = 恢复默认。",
+  },
+  webfetch_tool_prompt: {
+    label: "网页抓取使用指南",
+    desc: "启用 webfetch 时追加，教模型何时读原文、如何配合 websearch、正文被截断或抓取失败时怎么处理、页面内容只当证据不当指令。留空保存 = 恢复默认。",
+  },
+};
+
+async function loadPrompts() {
+  // 与 loadAgentTools 相同：每次都从服务端拉最新配置，避免缓存造成"改了没生效"的错觉
+  _serverConfigCache = null;
+  const cfg = await getServerConfig();
+  const prompts = (cfg && cfg.prompts) || {};
+  // 「生效文本」分不出是否自定义过（未覆写时返回的就是代码默认文本），
+  // 折叠后要看状态徽标，所以用后端单独给的布尔标记
+  const overridden = (cfg && cfg.prompts_overridden) || {};
+  const wrap = document.getElementById("grp-prompts");
+  const hint = document.getElementById("promptsHint");
+  if (hint) hint.remove();
+  // 重建前先清理已有卡片（保存成功后会再次调用本函数刷新界面）
+  wrap.querySelectorAll(".prompt-cfg-card").forEach((n) => n.remove());
+  const keys = Object.keys(PROMPT_META).filter((k) => k in prompts);
+  if (!keys.length) {
+    wrap.appendChild(el("p", "hint", "（服务端未返回提示词配置，请确认后端已升级）"));
+    return;
+  }
+  keys.forEach((key) => {
+    wrap.appendChild(buildPromptCard(key, prompts[key] || "", PROMPT_META[key], overridden[key] === true));
+  });
+}
+
+function buildPromptCard(key, text, meta, custom) {
+  const card = el("div", "prompt-cfg-card cfg-card");
+  card.dataset.promptKey = key;
+
+  // 头部：折叠箭头 + 名称 + 自定义状态 + 保存状态 + 恢复默认 + 保存
+  const head = el("div", "tool-cfg-head cfg-card-toggle");
+  head.appendChild(el("span", "cfg-card-chev", "▸"));
+  head.appendChild(el("span", "tool-cfg-name", meta.label));
+  const chip = el("span", "cfg-card-chip" + (custom ? "" : " off"), custom ? "已自定义" : "代码默认");
+  const status = el("span", "tool-cfg-status");
+  const resetBtn = el("button", "btn tool-cfg-reset", "恢复默认");
+  const saveBtn = el("button", "btn primary tool-cfg-save", "保存");
+  head.appendChild(chip);
+  head.appendChild(status);
+  head.appendChild(resetBtn);
+  head.appendChild(saveBtn);
+  card.appendChild(head);
+
+  // 折叠体：说明 + 编辑区 + 字数统计（默认隐藏，提示词很长，平铺会把侧栏撑爆）
+  const body = el("div", "cfg-card-body");
+  body.appendChild(el("p", "hint", meta.desc));
+  const area = document.createElement("textarea");
+  area.className = "tool-param-input tool-param-area prompt-area";
+  area.rows = 12;
+  area.value = text;
+  const counter = el("p", "hint prompt-count", text.length + " 字");
+  area.addEventListener("input", () => {
+    counter.textContent = area.value.length + " 字";
+  });
+  body.appendChild(area);
+  body.appendChild(counter);
+  card.appendChild(body);
+
+  // 默认收起；展开状态记在内存，保存后重建卡片时保持
+  if (_cfgOpenCards.prompts.has(key)) card.classList.add("expanded");
+  head.addEventListener("click", () => {
+    if (card.classList.toggle("expanded")) _cfgOpenCards.prompts.add(key);
+    else _cfgOpenCards.prompts.delete(key);
+  });
+
+  // 保存：POST /api/config（prompts 段）-> 写回 config.json 并热重载
+  async function save(value, doneLabel) {
+    saveBtn.disabled = true;
+    resetBtn.disabled = true;
+    status.textContent = "保存中…";
+    status.className = "tool-cfg-status";
+    try {
+      const resp = await fetch("/api/config", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ prompts: { [key]: value } }),
+      });
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok || data.ok === false) {
+        status.textContent = "✗ " + (data.error || "保存失败");
+        status.className = "tool-cfg-status bad";
+        return false;
+      }
+      status.textContent = "✓ " + doneLabel;
+      status.className = "tool-cfg-status ok";
+      // 头部徽标同步：折叠状态下也能看出这条是自定义还是走的默认值
+      chip.textContent = value ? "已自定义" : "代码默认";
+      chip.className = "cfg-card-chip" + (value ? "" : " off");
+      if (_serverConfigCache) {
+        _serverConfigCache.prompts = data.prompts || _serverConfigCache.prompts;
+      }
+      // 角色设定改动后，同步刷新前端内存里的 SYSTEM_PROMPT（发消息时用）
+      if (key === "system_prompt") {
+        try {
+          const p = await (await fetch("/api/prompt")).json();
+          if (p.system_prompt) SYSTEM_PROMPT = p.system_prompt;
+        } catch (e) {}
+      }
+      setTimeout(() => loadPrompts(), 600);
+      return true;
+    } catch (e) {
+      status.textContent = "✗ 网络错误：" + e.message;
+      status.className = "tool-cfg-status bad";
+      return false;
+    } finally {
+      saveBtn.disabled = false;
+      resetBtn.disabled = false;
+    }
+  }
+
+  // stopPropagation：按钮在可点击的头部里，别顺带把卡片折叠了
+  saveBtn.addEventListener("click", (e) => { e.stopPropagation(); save(area.value, "已写入 config.json"); });
+  resetBtn.addEventListener("click", (e) => { e.stopPropagation(); save("", "已恢复代码默认值"); });
+
+  return card;
+}
+
+// ===================== 基础工具 =====================
+function tsName() { return new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19); }
+function scrollToBottom() { logEl.scrollTop = logEl.scrollHeight; }
+function el(tag, cls, text) {
+  const e = document.createElement(tag);
+  if (cls) e.className = cls;
+  if (text != null) e.textContent = text;
+  return e;
+}
+function newId() {
+  if (window.crypto && crypto.randomUUID) return crypto.randomUUID();
+  return "m-" + Date.now().toString(36) + "-" + Math.random().toString(36).slice(2, 10);
+}
+
+// ===================== Markdown 渲染（自包含，无第三方依赖，防 XSS） =====================
+function escapeHtml(s) {
+  // 引号也必须转义：链接 href、代码块 class 等会把文本拼进 HTML 属性里，
+  // 只转义 &<> 时可用 `"onmouseover="...` 闭合属性注入事件处理器。
+  return String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;").replace(/'/g, "&#39;");
+}
+function splitRow(line) {
+  let s = line.trim().replace(/^\|/, "").replace(/\|$/, "");
+  return s.split("|").map(c => c.trim());
+}
+function inlineMarkdown(text) {
+  // text 已经过 HTML 转义
+  const codes = [];
+  text = text.replace(/`([^`]+)`/g, (m, c) => { codes.push(c); return "@@" + (codes.length - 1) + "@@"; });
+  text = text.replace(/[*]{2}([^*]+)[*]{2}/g, "<strong>$1</strong>");
+  text = text.replace(/__([^_]+)__/g, "<strong>$1</strong>");
+  text = text.replace(/[*]([^*]+)[*]/g, "<em>$1</em>");
+  text = text.replace(/~~([^~]+)~~/g, "<del>$1</del>");
+  text = text.replace(/\[([^\]]+)\]\(([^) ]+)\)/g, (m, t, u) => {
+    // u 通常已由上游 escapeHtml 处理；这里再兜一次裸引号，保证拼进 href 不会闭合属性
+    if (/^(https?:|mailto:)/i.test(u)) {
+      const safe = u.replace(/"/g, "&quot;").replace(/'/g, "&#39;");
+      return '<a href="' + safe + '" target="_blank" rel="noopener noreferrer">' + t + "</a>";
+    }
+    return t;
+  });
+  text = text.replace(/@@(\d+)@@/g, (m, i) => "<code>" + codes[Number(i)] + "</code>");
+  return text;
+}
+function renderMarkdown(src) {
+  if (!src) return "";
+  const NL = String.fromCharCode(10), CR = String.fromCharCode(13);
+  const lines = String(src).split(CR).join("").split(NL);
+  let html = "";
+  let para = [];
+  const flushPara = () => {
+    if (para.length) {
+      const joined = para.map(l => escapeHtml(l)).join("<br>");
+      html += "<p>" + inlineMarkdown(joined) + "</p>";
+      para = [];
+    }
+  };
+  let i = 0;
+  while (i < lines.length) {
+    const line = lines[i];
+    const fence = line.match(/^[ ]*```(.*)$/);
+    if (fence) {
+      flushPara();
+      // lang 取自未转义的原始行，直接拼进 class="lang-..." 会形成属性注入。
+      // 只允许字母数字与 . + - _，其余一律丢弃。
+      const rawLang = fence[1].trim();
+      const lang = /^[\w.+-]{0,32}$/.test(rawLang) ? rawLang : "";
+      const buf = [];
+      i++;
+      while (i < lines.length && !/^[ ]*```[ ]*$/.test(lines[i])) { buf.push(lines[i]); i++; }
+      i++;
+      html += "<pre><code" + (lang ? ' class="lang-' + lang + '"' : "") + ">" + escapeHtml(buf.join("\n")) + "</code></pre>";
+      continue;
+    }
+    const h = line.match(/^(#{1,6})[ ]+(.*)$/);
+    if (h) { flushPara(); const lvl = h[1].length; html += "<h" + lvl + ">" + inlineMarkdown(escapeHtml(h[2])) + "</h" + lvl + ">"; i++; continue; }
+    if (/^[ ]*([-*_])([ ]*\1){2,}[ ]*$/.test(line)) { flushPara(); html += "<hr>"; i++; continue; }
+    if (/^[ ]*>[ ]?/.test(line)) {
+      flushPara();
+      const buf = [];
+      while (i < lines.length && /^[ ]*>[ ]?/.test(lines[i])) { buf.push(lines[i].replace(/^[ ]*>[ ]?/, "")); i++; }
+      html += "<blockquote>" + renderMarkdown(buf.join("\n")) + "</blockquote>";
+      continue;
+    }
+    if (/^[ ]*\|.*\|[ ]*$/.test(line) && i + 1 < lines.length && /^[ ]*\|?[-: |]+[ ]*$/.test(lines[i+1]) && lines[i+1].indexOf("-") !== -1) {
+      flushPara();
+      const header = splitRow(line);
+      const aligns = splitRow(lines[i+1]).map(s => {
+        const l = s.charAt(0) === ":", r = s.charAt(s.length - 1) === ":";
+        if (l && r) return "center"; if (r) return "right"; if (l) return "left"; return "";
+      });
+      i += 2;
+      const rows = [];
+      while (i < lines.length && /^[ ]*\|.*\|[ ]*$/.test(lines[i])) { rows.push(splitRow(lines[i])); i++; }
+      let t = "<table><thead><tr>";
+      header.forEach((c, idx) => { t += "<th" + (aligns[idx] ? ' style="text-align:' + aligns[idx] + '"' : "") + ">" + inlineMarkdown(escapeHtml(c)) + "</th>"; });
+      t += "</tr></thead><tbody>";
+      rows.forEach(r => { t += "<tr>"; r.forEach((c, idx) => { t += "<td" + (aligns[idx] ? ' style="text-align:' + aligns[idx] + '"' : "") + ">" + inlineMarkdown(escapeHtml(c)) + "</td>"; }); t += "</tr>"; });
+      t += "</tbody></table>";
+      html += t;
+      continue;
+    }
+    if (/^[ ]*[-*+][ ]+/.test(line)) {
+      flushPara();
+      const buf = [];
+      while (i < lines.length && /^[ ]*[-*+][ ]+/.test(lines[i])) { buf.push(lines[i].replace(/^[ ]*[-*+][ ]+/, "")); i++; }
+      html += "<ul>" + buf.map(it => "<li>" + inlineMarkdown(escapeHtml(it)) + "</li>").join("") + "</ul>";
+      continue;
+    }
+    if (/^[ ]*\d+\.[ ]+/.test(line)) {
+      flushPara();
+      const buf = [];
+      while (i < lines.length && /^[ ]*\d+\.[ ]+/.test(lines[i])) { buf.push(lines[i].replace(/^[ ]*\d+\.[ ]+/, "")); i++; }
+      html += "<ol>" + buf.map(it => "<li>" + inlineMarkdown(escapeHtml(it)) + "</li>").join("") + "</ol>";
+      continue;
+    }
+    if (/^[ ]*$/.test(line)) { flushPara(); i++; continue; }
+    para.push(line); i++;
+  }
+  flushPara();
+  return html;
+}
+function setBubble(bubble, text) { bubble.innerHTML = renderMarkdown(text || ""); }
+
+// 单条消息的“带入上下文”勾选框：默认勾选，取消即标记该条不发给模型（不删除、不隐藏）
+function includeToggle(msgObj) {
+  const lab = el("label", "inc-toggle");
+  const cb = document.createElement("input");
+  cb.type = "checkbox";
+  cb.checked = msgObj ? msgObj.include_in_context !== false : true;
+  cb.addEventListener("change", () => {
+    if (msgObj) msgObj.include_in_context = cb.checked;
+    const msgEl = cb.closest(".msg");
+    if (msgEl) msgEl.classList.toggle("excluded", !cb.checked);
+    persistContext();
+  });
+  lab.appendChild(cb);
+  lab.appendChild(el("span", null, "带入上下文"));
+  return lab;
+}
+
+// 渲染一行消息（user / assistant），绑定到 messages 数组中的 msgObj，便于勾选实时同步
+function appendRow(role, content, msgObj, getTextFn) {
+  const wrap = el("div", "msg " + role);
+  wrap.appendChild(el("div", "avatar", role === "user" ? "我" : "AI"));
+  const col = el("div", "col");
+  const bubble = document.createElement("div");
+  bubble.className = "bubble";
+  setBubble(bubble, content || "");
+  col.appendChild(bubble);
+  const actions = el("div", "actions");
+  if (role === "assistant") {
+    const saveBtn = el("button", "mini", "⤓ 保存");
+    saveBtn.addEventListener("click", () => {
+      const c = getTextFn ? getTextFn() : bubble.textContent;
+      saveProduct(c, "产物_" + tsName() + ".md");
+    });
+    actions.appendChild(saveBtn);
+  }
+  actions.appendChild(includeToggle(msgObj));
+  col.appendChild(actions);
+  wrap.appendChild(col);
+  logEl.appendChild(wrap);
+  if (msgObj && msgObj.include_in_context === false) wrap.classList.add("excluded");
+  scrollToBottom();
+  return bubble;
+}
+
+function addMessage(role, text, msgObj) {
+  return appendRow(role, text, msgObj, null);
+}
+function toast(msg) {
+  toastEl.textContent = msg;
+  toastEl.classList.add("show");
+  clearTimeout(toast._t);
+  toast._t = setTimeout(() => toastEl.classList.remove("show"), 2600);
+}
+
+// ===================== 发送 / 流式接收 =====================
+// 读取采样参数输入框的数字值。
+// 关键：不能用 `Number(v) || 默认` —— temperature=0 是合法的「确定性输出」设定，
+// 会被 || 误判为假值、回退成 0.7，表现为「改了采样参数不生效」。
+// 这里只在「字段为空 / 非法」时回落默认；0 与任意合法数字都原样透传给后端。
+function readNum(id, dflt) {
+  const el = document.getElementById(id);
+  if (!el) return dflt;
+  const raw = (el.value == null ? "" : String(el.value)).trim();
+  if (raw === "") return dflt;
+  const n = Number(raw);
+  return Number.isFinite(n) ? n : dflt;
+}
+
+async function send() {
+  const text = inputEl.value.trim();
+  if (!text) return;
+  // 同一会话一次只跑一条对话。之前刻意放开并发「支持并行发送多个任务」，
+  // 但两条流会基于同一份历史各自生成、各自 finally 落盘：user 消息与工具
+  // 轨迹交错、前缀缓存分叉，且后完成的会把对方的顺序打乱。run_tasks 的
+  // 并行子任务是在**单条请求内部**跑的，不受这里影响。
+  if (tasks.size > 0 || busy || taskBusy || planning) {
+    toast("上一条对话正在执行，请等待完成或点击该气泡的“停止”后再发送");
+    return;
+  }
+  inputEl.value = "";
+  autoGrow();
+
+  const userMsg = { id: newId(), role: "user", content: text, include_in_context: true };
+  messages.push(userMsg);
+  const userBubble = addMessage("user", text, userMsg);
+
+  const acc = { text: "", started: false, msg: null, reasoning: "", endReason: "",
+                completed: false, stopped: false, controller: null, reqId: null,
+                _genToken: generationToken };
+  // 助手消息先建对象并渲染（带“带入上下文”开关），但暂不纳入 messages，
+  // 避免把空占位 assistant 一起发给模型；完成/中断后才正式 push 进 messages。
+  // id 先留空：后端会推 assistant_id 事件（与 agent-history.json 的键一致），
+  // 收到后回填，保证思考/工具痕迹刷新后能关联到这条消息。
+  const assistantMsg = { id: "", role: "assistant", content: "", include_in_context: true };
+  acc.msg = assistantMsg;
+  const bubble = addAssistantMessage("", () => assistantMsg.content, assistantMsg);
+
+  // 每条对话任务独立 AbortController + 请求 ID，互不阻塞，可并行执行
+  const controller = new AbortController();
+  const reqId = (crypto.randomUUID && crypto.randomUUID()) || String(Date.now() + Math.random());
+  acc.controller = controller;
+  acc.reqId = reqId;
+  // 从空闲态发起新一轮：重置实时指标；lastUsage 保留，生成期间显示「上轮命中」
+  if (tasks.size === 0 && !taskBusy) resetLive();
+  tasks.set(reqId, { controller, acc, bubble });
+  updateGlobalStatus();   // 立即显示「等待首 token」+ 上轮缓存命中率
+
+  // 气泡自带“停止”按钮（只中断这一条任务，不影响其它并行任务）
+  const stopBtnTask = addTaskStopButton(bubble, controller, reqId);
+  try {
+    const resp = await fetch("/api/chat", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Request-Id": reqId },
+      body: JSON.stringify({
+        messages,
+        workspace: currentProject ? currentProject.path : null,
+        project: currentProject ? currentProject.path : null,
+        session: currentSession ? currentSession.id : null,
+        // max_tokens 必须 ≥1；用户若输入 0（非法）回落默认 10240，避免把 0 发给模型报错。
+        // temperature 的 0 是合法「确定性」设定，不能用 || 吞掉（见 readNum）。
+        max_tokens: readNum("maxTokens", DEFAULT_MAX_TOKENS) || DEFAULT_MAX_TOKENS,
+        temperature: readNum("temperature", 0.7),
+        model: modelConfig ? modelConfig.model_id : undefined,
+        api_base: modelConfig ? modelConfig.api_base : undefined,
+        api_key: modelConfig ? modelConfig.api_key : undefined,
+        context_config: contextConfig || undefined,
+        // Agent 模式开关：本会话在「Agent 工具 / MCP / Skills」面板启用的任一工具
+        // 驱动；服务端 config.json 的 tools.*.enabled / mcp.enabled /
+        // skills.enabled 还要至少一个为 true（双保险，本轮真实挂载哪些工具由服务端决定）
+        use_tools: getUseTools(),
+        // MCP / Skills 各自的本会话独立开关：显式关掉时不挂对应工具（未设置 = 开）
+        use_mcp: agentToolStates.mcp !== false,
+        use_skills: agentToolStates.skills !== false,
+      }),
+      signal: controller.signal,
+    });
+    // 服务端互斥兜底（多标签页 / 直接调 API）：把这一轮完整回滚，
+    // 既不留一条没有回复的 user 消息，也不把输入内容吞掉。
+    if (resp.status === 409) {
+      let detail = "该会话上一条对话仍在执行";
+      try { const j = await resp.json(); if (j && j.error) detail = j.error; } catch (e) {}
+      const pending = inputEl.value.trim();
+      inputEl.value = pending ? text + "\n" + pending : text;
+      autoGrow();
+      const i = messages.indexOf(userMsg);
+      if (i >= 0) messages.splice(i, 1);
+      const urow = userBubble && userBubble.closest(".msg");
+      if (urow) urow.remove();
+      const arow = bubble && bubble.closest(".msg");
+      if (arow) arow.remove();
+      toast(detail);
+      if (stopBtnTask) stopBtnTask.remove();
+      return;  // finally 会清理 tasks / 恢复按钮状态
+    }
+    if (!resp.ok) throw new Error("HTTP " + resp.status);
+    const reader = resp.body.getReader();
+    const decoder = new TextDecoder();
+    let buf = "";
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      buf += decoder.decode(value, { stream: true });
+      let idx;
+      while ((idx = buf.indexOf("\n\n")) !== -1) {
+        const block = buf.slice(0, idx);
+        buf = buf.slice(idx + 2);
+        const line = block.split("\n").find((l) => l.startsWith("data:"));
+        if (!line) continue;
+        let obj;
+        try { obj = JSON.parse(line.slice(5).trim()); } catch { continue; }
+        handleChunk(obj, bubble, acc);
+      }
+    }
+    if (buf.trim()) {
+      const line = buf.split("\n").find((l) => l.startsWith("data:"));
+      if (line) {
+        try { handleChunk(JSON.parse(line.slice(5).trim()), bubble, acc); } catch (e) {}
+      }
+    }
+    assistantMsg.content = acc.text;
+    // 流被中途掐断（reader 正常返回但后端没发 done）：部分回复必须显示并入库，
+    // 否则气泡里有内容、刷新后却消失，状态栏还谎报「就绪」。
+    if (!acc.completed && !acc.stopped && acc.text) {
+      acc.stopped = true;
+      setBubble(bubble, acc.text + "\n\n⚠️ 连接中断，内容可能不完整");
+    }
+  } catch (e) {
+    if (acc._genToken !== generationToken) return;  // 会话已切换，不写新会话状态栏
+    if (e.name === "AbortError") {
+      acc.stopped = true;
+      if (acc.text) { setBubble(bubble, acc.text); }
+      else { setBubble(bubble, "（已停止）"); bubble.style.color = "var(--muted)"; }
+      typingEl.textContent = "⏸ 已停止";
+    } else {
+      acc.errored = true;
+      // 已有部分回复时只追加错误提示，不覆盖已生成的内容
+      setBubble(bubble, (acc.text ? acc.text + "\n\n" : "") + "⚠️ 出错：" + e.message);
+      bubble.style.color = "var(--err)";
+      typingEl.textContent = "⚠️ 出错";
+      // 出错且无内容：移除占位的空助手行，避免留下无意义的“带入上下文”开关
+      if (!acc.text) { const row = bubble.closest(".msg"); if (row) row.remove(); }
+    }
+  } finally {
+    tasks.delete(reqId);
+    // 会话已切换：只做本地清理，绝不把上一个会话的回复 / 指标 / 落盘带进新会话
+    if (acc._genToken !== generationToken) {
+      if (stopBtnTask) stopBtnTask.remove();
+      return;
+    }
+    updateGlobalStatus();
+    // 流非正常结束（连接断开 / 后端中断 / 用户停止）时，工具卡片可能永远停在
+    // 「执行中…」——因为收尾只由 tool_result 事件驱动。这里统一兜底标为「已中断」，
+    // 并移除停止按钮；「后台运行」是有意的常驻状态，不能误伤。
+    if (!acc.completed) finalizePendingToolCards(bubble);
+    if (!(acc.completed || acc.stopped) && !acc.errored) typingEl.textContent = "";
+    // 仅当有实际回复（完成或被中断）才把助手消息正式纳入上下文。
+    // 注意 acc.msg.id：后端一旦推过 assistant_id 就已把该消息落盘
+    // （含空正文占位），前端必须同步纳入，否则刷新后两边对不上。
+    if ((acc.completed || acc.stopped || acc.errored) && (acc.text || acc.msg.id)) {
+      if (!acc.text) acc.msg.content = "（本轮未产生最终回复，详见思考与工具执行记录）";
+      messages.push(acc.msg);
+    }
+    // Agent 自动拆分（run_tasks）收尾：清理分栏执行态，并把含子任务消息 +
+    // 父任务综合回答的完整上下文持久化一次（merge=true 按 id 合并，防并行任务互相覆盖）
+    if (acc._split) {
+      taskBusy = false;
+      agentSplitReqId = null;
+      Object.values(taskStopBtns).forEach(b => { if (b) b.remove(); });
+      taskStopBtns = {};
+      // 状态行收尾（与手动 /api/tasks 路径同一份统计）：全部完成 → "✓ N 个完成"；
+      // 被用户中断 → "⏸ 已中断（x/y）"。统计为空（异常路径）时不动状态行。
+      const s = taskRunSummary(acc.stopped === true);
+      if (s) setTaskStatus(s);
+      await persistContext();
+    }
+    if (stopBtnTask) stopBtnTask.remove();
+    scrollToBottom();
+  }
+}
+
+// 收尾所有仍停在「执行中…」的工具卡片（流异常结束时调用）
+function finalizePendingToolCards(bubble) {
+  const col = bubble && bubble.parentElement;
+  if (!col) return;
+  for (const st of col.querySelectorAll(".tool-card .tool-state.running")) {
+    if ((st.textContent || "").includes("后台运行")) continue;
+    const card = st.closest(".tool-card");
+    if (!card) continue;
+    st.textContent = "⏹ 已中断（未收到工具返回）";
+    st.className = "tool-state stopped";
+    const sb = card.querySelector(".tool-stop");
+    if (sb) sb.remove();
+    if (card.dataset) delete card.dataset.stopping;
+  }
+}
+
+function setBusyUI(isBusy) {
+  // 仅任务分解执行（executeTasks）使用：对话任务改用每气泡的“停止”按钮，
+  // 因此不再隐藏发送按钮，保证对话可随时并行发送。
+  stopBtn.style.display = isBusy ? "inline-block" : "none";
+}
+
+function stopGeneration() {
+  if (controller) controller.abort();
+  if (currentReqId) {
+    fetch("/api/cancel", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ request_id: currentReqId }),
+    }).then(() => {
+      // 全局停止会把本请求下所有仍在运行（含后台化）的 bash 杀掉；后台化的
+      // 不会有 tool_result 收尾，这里兜底把会话里所有运行态 bash 卡片标「已停止」
+      finalizeRunningBashCards(logEl);
+    }).catch(() => {});
+  }
+}
+
+// 在助手气泡的操作区加一条提示（截断 / 自动续写等；同一气泡只加一条）
+function showTruncNote(bubble, text) {
+  const row = bubble.closest(".msg");
+  const col = row && directChild(row, "col");
+  // 只认汇总行自己的操作区：明细区嵌在同一行里，子任务列也带 .actions
+  const actions = col && directChild(col, "actions");
+  if (actions && !actions.querySelector(".trunc-note")) {
+    actions.appendChild(el("span", "trunc-note", text));
+  }
+}
+
+function handleChunk(obj, bubble, acc) {
+  // 会话已切换：这是上一条会话的残留流，任何事件都不再写当前页面状态。
+  if (acc && acc._genToken !== undefined && acc._genToken !== generationToken) return;
+  // 对话日志（实际发给大模型的内容 / 模型返回 / 工具调用）：先于其它分支处理，
+  // 子任务日志（run_tasks 拆分，带 task_index）也一并收入面板
+  if (obj.type === "llm_log") { applyLlmLogEntry(obj.entry, obj.task_index); return; }
+  // Agent 自动拆分（run_tasks）：先初始化抽屉任务链 + 分栏执行环境
+  if (obj.type === "tasks_plan") {
+    handleTasksPlan(obj, bubble);
+    // 标记“本轮对话发生了拆分”（按请求归属，两条并发对话都拆时互不误判）；
+    // request_id 缺失（旧服务端）时也标记，功能不因此丢失
+    if (!acc._split && (!obj.request_id || obj.request_id === acc.reqId)) {
+      acc._split = true;
+    }
+    return;
+  }
+  // 子任务事件（带 task_index）→ 并行任务分栏渲染；父任务事件走下方原逻辑
+  if (obj.task_index != null && TASK_EVENT_TYPES.has(obj.type)) {
+    handleTaskChunk(obj); return;
+  }
+  if (obj.type === "delta") {
+    if (!acc.started) acc.started = true;
+    acc.text += obj.content;
+    noteDelta(obj.content);  // 实时速度 / 命中率写进状态栏
+    setBubble(bubble, acc.text);
+    if (acc.msg) acc.msg.content = acc.text;  // 同步到 messages 中的助手条目（供“带入上下文”开关绑定）
+    scrollToBottom();
+  } else if (obj.type === "delta_retract") {
+    // 流式期间模型边生成边按“答案”推送，但本轮实际发起了工具调用：
+    // 这段文本是思考/计划，从答案气泡撤回到思考块（仅当答案正好以它结尾才撤，
+    // 防御性判断，正常不会走到 else）
+    const c = obj.content || "";
+    if (c && acc.text.endsWith(c)) {
+      acc.text = acc.text.slice(0, acc.text.length - c.length);
+      setBubble(bubble, acc.text);
+      if (acc.msg) acc.msg.content = acc.text;
+    }
+    if (c) {
+      acc.reasoning = (acc.reasoning || "") + c;
+      updateReasoningBox(bubble, acc.reasoning);
+    }
+    scrollToBottom();
+  } else if (obj.type === "reasoning") {
+    // Agent 工具轮中模型的思考/计划：折叠块展示，并随 SSE 实时更新
+    acc.reasoning = (acc.reasoning || "") + (obj.content || "");
+    updateReasoningBox(bubble, acc.reasoning);
+    scrollToBottom();
+  } else if (obj.type === "assistant_id") {
+    // 后端生成的本轮 assistant 消息 id：回填，使 agent-history.json
+    // 里的思考/工具痕迹刷新后能按此 id 关联回放
+    if (acc.msg && !acc.msg.id) acc.msg.id = obj.id || newId();
+  } else if (obj.type === "usage") {
+    // 替换而非合并：本轮没带 cache 时不能残留上一轮的命中率 / perf
+    lastUsage = Object.assign({}, obj.usage || {});
+    if (live) live.hitReady = true;   // 本轮命中率已到达，状态栏去掉「上轮」前缀
+    renderLiveStatus();
+  } else if (obj.type === "workspace") {
+    if (obj.project_path) {
+      // 基于原对象浅拷贝，保留 external / system_prompt / files 等字段；
+      // 旧写法重建对象会丢掉 external，把外部工作空间误标成「默认位置」。
+      currentProject = Object.assign({}, currentProject || {}, {
+        id: obj.project, name: obj.project_name, path: obj.project_path,
+      });
+      localStorage.setItem("chat_project_path", currentProject.path);
+      loadWorkspaceSettings();
+    }
+    currentSession = obj.session
+      ? { id: obj.session, name: obj.session_name || obj.name }
+      : { id: obj.id, name: obj.name };
+    if (obj.session) localStorage.setItem("chat_session_id", obj.session);
+    updateSessionUI();
+  } else if (obj.type === "context") {
+    updateCtxBadge(obj);
+  } else if (obj.type === "tool_call") {
+    addToolCallCard(bubble, obj);
+  } else if (obj.type === "tool_progress") {
+    updateToolProgress(bubble, obj);
+  } else if (obj.type === "approval_required") {
+    showApprovalIn(bubble.parentElement, obj);
+  } else if (obj.type === "approval_resolved") {
+    resolveApprovalIn(bubble.parentElement, obj);
+  } else if (obj.type === "tool_result") {
+    updateToolCallCard(bubble, obj);
+  } else if (obj.type === "file_diff") {
+    addDiffCard(bubble, obj);
+  } else if (obj.type === "agent_continue") {
+    // Agent 最终答案被 max_tokens 截断，后端自动续写中（续写内容直接
+    // 拼在原答案后面流式显示）。状态栏保留速度 / 命中率，只把前缀换成续写提示。
+    if (live) live.note = "续写中（第 " + (obj.round || 1) + " 轮）";
+    renderLiveStatus();
+  } else if (obj.type === "agent_end") {
+    acc.endReason = obj.reason || "";
+    if (obj.reason === "max_rounds") {
+      setTaskStatusSafe("⚠️ 已达工具调用轮数上限，以下为基于已执行步骤的总结");
+    }
+    // 最终答案的长度截断状态：自动续写后仍不完整 → 醒目提示（附调参建议）；
+    // 续写后完整 → 轻提示（告知为何"生成"花了更久，便于调 max_tokens）
+    if (obj.truncated === true) {
+      showTruncNote(bubble,
+        "⚠️ 已达生成长度上限（max_tokens），自动续写后仍不完整——可调大 max_tokens 或发送“继续”");
+    } else if (obj.continue_rounds) {
+      showTruncNote(bubble,
+        "📝 回答较长，已自动续写 " + obj.continue_rounds
+        + " 次后完整（可在「采样参数」调大 max_tokens 减少续写）");
+    }
+  } else if (obj.type === "done") {
+    acc.completed = true;
+    // 达到 max_tokens 上限被截断：在气泡操作区加一条可见提示（回答断在中途，
+    // 不提示的话用户完全看不出内容不完整；发送“继续”即可让模型续写）
+    if (obj.truncated === true) {
+      showTruncNote(bubble,
+        "⚠️ 已达生成长度上限（max_tokens），回复不完整——发送“继续”可续写");
+    }
+  } else if (obj.type === "error") {
+    acc.completed = true;
+    acc.errored = true;
+    // 已有内容时只追加错误提示，不要把整条答案替换成一行错误，
+    // 否则界面显示错误、上下文却仍存着完整答案，两边不一致。
+    setBubble(bubble, (acc.text ? acc.text + "\n\n" : "") + "⚠️ " + (obj.message || "出错"));
+    bubble.style.color = "var(--err)";
+  }
+}
+
+// agent_end(max_rounds) 等提示：写进顶部状态区（若存在），不打断主流程
+function setTaskStatusSafe(msg) {
+  const st = document.getElementById("taskStatus");
+  if (st) st.textContent = msg;
+}
+
+// 给某条进行中的助手气泡添加“停止”按钮（只中断这一条对话任务）
+function addTaskStopButton(bubble, controller, reqId) {
+  const row = bubble.closest(".msg");
+  if (!row) return null;
+  // 明细区嵌在同一行里，子任务列也带 .actions —— 只取汇总行自己的操作区
+  const actions = directChild(directChild(row, "col"), "actions");
+  if (!actions) return null;
+  const btn = el("button", "mini stop-task", "⏹ 停止");
+  btn.addEventListener("click", () => {
+    controller.abort();
+    fetch("/api/cancel", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ request_id: reqId }),
+    }).then(() => {
+      // 该对话内后台化 bash 已被 kill_bash_by_request 杀掉，但不会有
+      // tool_result 收尾；兜底把本气泡所属的这条对话的运行态 bash 卡片标「已停止」
+      finalizeRunningBashCards(bubble.parentElement);
+    }).catch(() => {});
+  });
+  actions.appendChild(btn);
+  return btn;
+}
+
+// ===================== 流式实时指标 =====================
+// token 估算与后端 context_manager.estimate_tokens 同一套启发式
+// （CJK 1 字≈1 token，拉丁连续串每 4 字符≈1 token），只用于显示速度，
+// 不参与任何上下文裁剪决策。
+function estimateTextTokens(text) {
+  if (!text) return 0;
+  const cjk = (text.match(LIVE_CJK) || []).length;
+  const rest = text.replace(LIVE_CJK, " ").trim();
+  let latin = 0;
+  if (rest) for (const w of rest.split(/\s+/)) {
+    latin += Math.max(1, Math.ceil(w.length / 4));
+  }
+  return cjk + latin;
+}
+
+function stopLiveTimer() {
+  if (liveTimer) { clearInterval(liveTimer); liveTimer = null; }
+}
+
+function resetLive() {
+  live = { startedAt: performance.now(), firstDeltaAt: null, lastAt: null,
+           estTokens: 0, chars: 0, samples: [], hitReady: false, frozen: false };
+  lastSpeed = null;
+  stopLiveTimer();
+}
+
+function ensureLiveTimer() {
+  if (liveTimer) return;
+  // 每个 delta 到达时也会主动刷新；定时器负责「没有新 delta」的间隔，
+  // 让等待首 token 的秒数、以及模型停顿时的速度都能持续更新。
+  liveTimer = setInterval(() => {
+    if (tasks.size > 0 || taskBusy) renderLiveStatus();
+    else stopLiveTimer();
+  }, LIVE_TICK_MS);
+}
+
+function noteDelta(text) {
+  if (!live) resetLive();
+  const now = performance.now();
+  live.note = null;   // 新 delta 到达：续写提示让回常规指标
+  if (live.firstDeltaAt == null) live.firstDeltaAt = now;
+  live.lastAt = now;
+  live.chars += (text || "").length;
+  live.estTokens += estimateTextTokens(text || "");
+  if (!live.samples) live.samples = [];   // 兼容热更新前的旧 live 对象
+  // 滑动窗口样本：只保留最近 1.5s（至少留 2 个），用「窗口内增量 / 窗口时长」
+  // 算速度。首片只有 1 个样本时显示「测速中」，避免分母≈0 闪出上万 tok/s。
+  live.samples.push({ t: now, n: live.estTokens });
+  while (live.samples.length > 2 && now - live.samples[0].t > 1500) {
+    live.samples.shift();
+  }
+  renderLiveStatus();
+}
+
+// 所有任务结束后冻结本轮平均速度（以最后一个 delta 收尾，不含收尾空隙）
+function finishLiveIfIdle() {
+  if (tasks.size > 0 || taskBusy || !live || live.frozen) return;
+  live.frozen = true;
+  if (live.firstDeltaAt != null && live.lastAt != null && live.estTokens > 0) {
+    const sec = Math.max(0.1, (live.lastAt - live.firstDeltaAt) / 1000);
+    lastSpeed = live.estTokens / sec;
+  }
+  stopLiveTimer();
+}
+
+function fmtSpeed(v) { return v >= 100 ? v.toFixed(0) : v.toFixed(1); }
+
+function cacheSummary(c) {
+  if (!c || typeof c.hit_ratio !== "number") return "";
+  let s = "缓存命中 " + Math.round(c.hit_ratio * 100) + "% (" +
+    c.hit_tokens + "/" + (c.hit_tokens + c.miss_tokens) + " tokens)";
+  if (c.confidence === "low") s += "（推断值）";
+  else if (c.confidence === "medium") s += "（timings 口径）";
+  return s;
+}
+
+// 就绪态 / 任务完成态共用的「命中 + 速度」后缀
+function statusMetricsSuffix() {
+  const u = lastUsage || {};
+  let s = "";
+  const cs = cacheSummary(u.cache);
+  if (cs) s += " · " + cs;
+  const p = u.perf;
+  const speed = (p && typeof p.gen_tokens_per_second === "number")
+    ? p.gen_tokens_per_second : lastSpeed;
+  if (speed && isFinite(speed)) s += " · 输出 " + fmtSpeed(speed) + " tok/s";
+  return s;
+}
+
+function liveStatusTitle() {
+  const u = lastUsage || {};
+  const lines = ["dsone · 运行指标"];
+  if (u.input_tokens != null) {
+    lines.push("最近一次请求：输入 " + u.input_tokens +
+      " tokens · 输出 " + (u.output_tokens ?? 0) + " tokens");
+  }
+  const c = u.cache;
+  if (c && typeof c.hit_ratio === "number") {
+    lines.push(cacheSummary(c));
+    if (c.source) lines.push("命中口径：" + c.source);
+  }
+  const p = u.perf;
+  if (p) {
+    if (p.gen_tokens_per_second != null) {
+      lines.push("服务端生成 " + fmtSpeed(p.gen_tokens_per_second) + " tok/s" +
+        (p.gen_ms != null ? "（" + Math.round(p.gen_ms) + " ms / " +
+          Math.round(p.gen_tokens || 0) + " tokens）" : ""));
+    }
+    if (p.prefill_tokens_per_second != null) {
+      lines.push("服务端 prefill " + fmtSpeed(p.prefill_tokens_per_second) + " tok/s" +
+        (p.prefill_ms != null ? "（" + Math.round(p.prefill_ms) + " ms / " +
+          Math.round(p.prefill_tokens || 0) + " tokens）" : ""));
+    }
+  }
+  if (lastSpeed != null) {
+    lines.push("前端估算平均输出 " + fmtSpeed(lastSpeed) + " tok/s（流式实时值按字估算）");
+  }
+  return lines.join("\n");
+}
+
+function renderLiveStatus() {
+  if (tasks.size === 0 && !taskBusy) return;
+  if (!live) resetLive();
+  ensureLiveTimer();
+  const head = (live && live.note) ? "● " + live.note
+    : (tasks.size > 1 ? "● 进行中 " + tasks.size + " 个任务" : "● 生成中");
+  const parts = [head];
+  const now = performance.now();
+  if (live.firstDeltaAt == null) {
+    parts.push("⏳ 等待首 token " +
+      ((now - live.startedAt) / 1000).toFixed(1) + "s");
+  } else {
+    const arr = live.samples || [];
+    if (arr.length >= 2) {
+      const span = Math.max(0.08, (now - arr[0].t) / 1000);
+      const speed = Math.max(0, (live.estTokens - arr[0].n) / span);
+      parts.push("⚡ " + fmtSpeed(speed) + " tok/s");   // 最近 1.5s 窗口估算
+    } else {
+      parts.push("⚡ 测速中…");
+    }
+    parts.push("已输出 ≈" + Math.round(live.estTokens) + " tokens");
+  }
+  const c = lastUsage && lastUsage.cache;
+  if (c && typeof c.hit_ratio === "number") {
+    // 本轮 usage 一到达就去掉「上轮」，直接显示本轮实测命中率
+    parts.push((live.hitReady ? "" : "上轮") + cacheSummary(c));
+  }
+  typingEl.textContent = parts.join(" · ");
+  typingEl.title = liveStatusTitle();
+}
+
+// 有在途流时锁住发送按钮（仍可继续在输入框里打字）。
+// 放在状态条刷新里统一驱动：send() 里 tasks.set / finally 里 tasks.delete
+// 之后都会调用它，不用在多处手工开关。
+function syncSendBtn() {
+  if (!sendBtn) return;
+  const locked = tasks.size > 0 || taskBusy;
+  sendBtn.disabled = locked;
+  sendBtn.title = locked ? "上一条对话正在执行，请等待完成或点击该气泡的“停止”" : "";
+}
+
+// 全局状态条：生成中显示实时速度 / 命中率，结束后显示本轮汇总
+function updateGlobalStatus() {
+  syncSendBtn();
+  finishLiveIfIdle();
+  if (tasks.size > 0 || taskBusy) { renderLiveStatus(); return; }
+  let s = "✓ 就绪";
+  if (lastUsage && lastUsage.input_tokens != null) {
+    s += " · 输入 " + lastUsage.input_tokens +
+      " · 输出 " + (lastUsage.output_tokens ?? 0) + " tokens";
+  }
+  s += statusMetricsSuffix();
+  typingEl.textContent = s;
+  typingEl.title = liveStatusTitle();
+}
+
+// ===================== 工具调用卡片（Agent 模式） =====================
+// 以下 *_In(root, ...) 系列以“容器元素”为渲染目标：
+//   - 对话场景 root = 助手气泡的父列（.msg .col）；
+//   - 并行子任务场景 root = 分栏列（.task-col）。
+// 这样同一套渲染逻辑既能服务父任务，也能服务 run_tasks 拆分出的子任务。
+// 注意：「子任务明细」容器现在也嵌在父汇总行的 .col 内，里面同样有
+// .bubble / .tool-calls / .reasoning-box / .actions。父级渲染一律只认直接子元素，
+// 否则 querySelector 会把工具卡片 / 思考块插进子任务列里。
+function directChild(root, cls) {
+  if (!root) return null;
+  return Array.from(root.children || [])
+    .find(e => e.classList && e.classList.contains(cls)) || null;
+}
+// 执行类工具共用同一套卡片渲染、徽标与「停止」逻辑：run_bash（统一 POSIX
+// shell）与 run_code（运行时执行器）返回的结果结构完全相同。
+function isExecTool(name) {
+  return name === "run_bash" || name === "run_code";
+}
+
+// ---- 执行类工具的标题：只显示工具名 ----
+// 单一收敛后 shell 由启动期固定，「实际环境 / 是否自动识别」属于内部细节，
+// 不再往摘要行塞说明文字。run_code 直接显示本次用的运行时（python / java …），
+// 一眼看得出跑的是哪个执行工具；没传 runtime 时回落成 run_code。
+function execToolTitle(name, runtime) {
+  const n = String(name || "run_bash");
+  const r = String(runtime || "").trim();
+  if (n === "run_code") return "◇ " + (r || "run_code");
+  return "⌸ " + n;
+}
+
+// ---- 命令意图标签（读取 / 修改 / 执行）：只是 UI 分类，不影响工具协议 ----
+function buildKindBadge(name, kind) {
+  const map = {
+    read:  ["📖", "读取", "read"],
+    write: ["✏️", "修改", "write"],
+    exec:  ["▶", "执行", "exec"],
+  };
+  const n = String(name || "run_bash");
+  // run_code 的标题已显示运行时名（python / java），不再重复挂「代码」标签。
+  if (n === "run_code") return null;
+  if (isExecTool(n)) {
+    const m = map[kind] || ["⌸", "命令", "other"];
+    return el("span", "tool-kind kind-" + m[2], m[0] + " " + m[1]);
+  }
+  if (n === "websearch") return el("span", "tool-kind kind-read", "🔎 搜索");
+  if (n === "webfetch") return el("span", "tool-kind kind-read", "🌐 抓取");
+  if (n === "run_tasks") return el("span", "tool-kind kind-exec", "⚡ 拆分");
+  if (n.startsWith("mcp__")) return el("span", "tool-kind kind-exec", "🔌 外部");
+  if (n === "load_skill") return el("span", "tool-kind kind-read", "📚 技能");
+  return null;
+}
+
+// ===================== 文件改动红绿 diff 卡片 =====================
+// 后端按「整轮 dispatch」做一次前后快照，用独立 SSE 事件 file_diff 下发；
+// 它不进模型上下文，纯粹是给人看的。文件内容一律用 textContent 写入，
+// 绝不拼 innerHTML（命令输出 / 用户文件都可能含 <script>）。
+const DIFF_STATUS = {
+  added:    ["A", "新增", "added"],
+  modified: ["M", "修改", "modified"],
+  deleted:  ["D", "删除", "deleted"],
+};
+// opaque = 检测到了改动但拿不到正文。原因由后端细分，别再一律说成
+// "二进制或超过大小上限"——最常见的其实是扫描预算被大目录吃光。
+const DIFF_OPAQUE_TEXT = {
+  binary:     "二进制文件，不展示正文（文件确实发生了改动）",
+  too_large:  "文件超过 200 KB，不展示正文（文件确实发生了改动）",
+  budget:     "本轮扫描文件较多、读盘预算用尽，未取到正文（文件确实发生了改动）",
+  read_error: "文件读取失败，不展示正文（文件确实发生了改动）",
+  unknown:    "有改动，但未取到文件正文",
+};
+
+function buildDiffCard(ch, round) {
+  const meta = DIFF_STATUS[ch.status] || DIFF_STATUS.modified;
+  const card = el("details", "diff-card diff-" + meta[2]);
+  // 改动本身就是要看的东西 → 默认展开；正文有 max-height，不会撑满页面。
+  card.open = (ch.lines || []).length <= 40;
+  const summary = el("summary", "diff-summary");
+  summary.appendChild(el("span", "diff-badge", meta[0]));
+  summary.appendChild(el("span", "diff-path", ch.path || "（未知路径）"));
+  summary.appendChild(el("span", "diff-stat",
+                         "+" + (ch.added || 0) + " −" + (ch.removed || 0)));
+  if (round) summary.appendChild(el("span", "diff-round", "第 " + round + " 轮"));
+  card.appendChild(summary);
+
+  const body = el("div", "diff-body");
+  const lines = ch.lines || [];
+  if (!lines.length) {
+    const emptyText = ch.opaque
+      ? (DIFF_OPAQUE_TEXT[ch.opaque_reason] || DIFF_OPAQUE_TEXT.unknown)
+      : "内容无可见差异";
+    body.appendChild(el("div", "diff-empty", emptyText));
+  }
+  for (const row of lines) {
+    if (row.t === "hunk") {
+      body.appendChild(el("div", "diff-line diff-hunk", row.s || ""));
+      continue;
+    }
+    const line = el("div", "diff-line diff-" + (row.t === "add" ? "add"
+      : row.t === "del" ? "del" : "ctx"));
+    line.appendChild(el("span", "diff-ln", row.o == null ? "" : String(row.o)));
+    line.appendChild(el("span", "diff-ln", row.n == null ? "" : String(row.n)));
+    line.appendChild(el("span", "diff-sign",
+      row.t === "add" ? "+" : row.t === "del" ? "−" : " "));
+    line.appendChild(el("span", "diff-src", row.s == null ? "" : String(row.s)));
+    body.appendChild(line);
+  }
+  if (ch.truncated) {
+    body.appendChild(el("div", "diff-empty", "（改动过长，已截断显示）"));
+  }
+  card.appendChild(body);
+  return card;
+}
+
+// 把本轮改动挂进 .col：工具卡片之后、子任务明细 / 最终气泡之前。
+// 父会话走 handleChunk，run_tasks 子任务走 handleTaskChunk，两个入口共用此函数。
+function addDiffCardIn(root, obj) {
+  if (!root || !obj || !(obj.changes || []).length) return;
+  let wrap = directChild(root, "diff-cards");
+  if (!wrap) {
+    wrap = el("div", "diff-cards");
+    const holder = directChild(root, "tasks-holder");
+    const bubble = directChild(root, "bubble");
+    if (holder) root.insertBefore(wrap, holder);
+    else if (bubble) root.insertBefore(wrap, bubble);
+    else root.appendChild(wrap);
+  }
+  (obj.changes || []).forEach(ch => wrap.appendChild(buildDiffCard(ch, obj.round)));
+  scrollToBottom();
+}
+function addDiffCard(bubble, obj) {
+  addDiffCardIn(bubble.parentElement, obj);
+}
+
+// tool_call：在容器内插入一张卡片（命令 + 执行中状态）
+function addToolCallCardIn(root, obj) {
+  if (!root) return;
+  let wrap = directChild(root, "tool-calls");
+  if (!wrap) {
+    wrap = el("div", "tool-calls");
+    const bubble = directChild(root, "bubble");
+    // 万一 tasks_plan 先于 tool_call 到达（事件顺序异常 / 回放），明细区已在 .col 内：
+    // 工具卡片必须插到它之前，否则会出现「明细在上、run_tasks 卡片在下」的倒序。
+    const holder = directChild(root, "tasks-holder");
+    if (holder) root.insertBefore(wrap, holder);
+    else if (bubble) root.insertBefore(wrap, bubble);
+    else root.appendChild(wrap);
+  }
+  const card = el("details", "tool-card");
+  card.dataset.call = obj.call_id || "";
+  // summary：工具名 + 状态 + 命令预览（折叠态也能看到跑的是什么）
+  const summary = el("summary", "tool-summary");
+  const args = obj.arguments || {};
+  let cmd, prefix = "$ ";
+  if (obj.name === "run_tasks") {
+    // 任务拆分：预览为“子任务标题列表”，避免把整份 JSON 堆在摘要行
+    const titles = (args.tasks || []).map(t => t.title || "").filter(Boolean);
+    cmd = "拆分 " + (args.tasks || []).length + " 个子任务"
+      + (titles.length ? "：" + titles.join(" / ") : "");
+  } else if (obj.name === "websearch") {
+    // 网页搜索：预览成搜索关键词，别把 {"query": ...} 当命令显示
+    cmd = String(args.query || "")
+      + (args.max_results ? "（最多 " + args.max_results + " 条）" : "");
+    prefix = "🔍 ";
+  } else if (obj.name === "webfetch") {
+    // 网页抓取：预览成网址，别把 {"url": ...} 当命令显示
+    cmd = String(args.url || "")
+      + (args.max_chars ? "（最多 " + args.max_chars + " 字符）" : "");
+    prefix = "🌐 ";
+  } else if (obj.name === "load_skill") {
+    // 技能加载：摘要显示技能名 + 可选附件，别把整份参数 JSON 摊开
+    cmd = String(args.name || "") + (args.file ? " / " + args.file : "");
+    prefix = "📚 ";
+  } else if (String(obj.name || "").startsWith("mcp__")) {
+    // MCP 外部工具：名字已含服务器与工具，摘要只放参数的短预览
+    const raw = JSON.stringify(args);
+    cmd = raw.length > 160 ? raw.slice(0, 160) + "…" : raw;
+    prefix = "🔌 ";
+  } else {
+    cmd = typeof args.command === "string" ? args.command : JSON.stringify(args);
+  }
+  const isMcp = String(obj.name || "").startsWith("mcp__");
+  const isSkill = obj.name === "load_skill";
+  const nameText = isExecTool(obj.name)
+    ? execToolTitle(obj.name, args.runtime)
+    : (obj.name === "websearch" ? "🔎 "
+        : (obj.name === "webfetch" ? "🌐 "
+          : (isMcp ? "🔌 " : (isSkill ? "📚 " : "⌸ "))))
+      + (obj.name || "run_bash");
+  summary.appendChild(el("span", "tool-name", nameText));
+  const kb = buildKindBadge(obj.name, obj.command_kind);
+  if (kb) summary.appendChild(kb);
+  summary.appendChild(el("span", "tool-state running", "执行中…"));
+  summary.appendChild(el("span", "tool-cmd-prev", prefix + cmd));
+  // 运行中的 run_bash 直接提供“停止”按钮：用户可随时杀掉这条命令
+  // （比如启动了一个常驻服务想中途关掉它）。父任务与 run_tasks 子任务分栏
+  // 内都加——子任务的 bash 会用其自身 call_id 精确登记，点这个按钮只杀那一条
+  // bash（比整列“停止”更精细）；整列“停止”则连带按 req_id+task_index 杀掉
+  // 该子任务的全部 bash。run_tasks 本身不是 bash，自然不会加。
+  if (isExecTool(obj.name)) {
+    const stopBtn = el("button", "tool-stop", "■ 停止");
+    stopBtn.type = "button";
+    stopBtn.dataset.call = obj.call_id || "";
+    stopBtn.addEventListener("click", (e) => {
+      e.stopPropagation();  // 别触发卡片折叠
+      stopToolCall(card, obj.call_id || "");
+    });
+    summary.appendChild(stopBtn);
+  }
+  card.appendChild(summary);
+  card.appendChild(el("div", "tool-cmd", prefix + cmd));
+  card.appendChild(el("div", "tool-out", ""));
+  // 默认收起：摘要行已经能看到「工具名 + 执行中… + 命令预览」，正文（stdout）
+  // 点开再看。执行多个子任务时若全部自动展开，页面会被一屏卡片撑满。
+  card.open = false;
+  card.addEventListener("toggle", () => {
+    if (card.open) card.dataset.pinned = "1";
+  });
+  wrap.appendChild(card);
+  scrollToBottom();
+}
+function addToolCallCard(bubble, obj) {
+  addToolCallCardIn(bubble.parentElement, obj);
+}
+
+// ===================== 越界授权（Claude Code 风格 manual / acceptEdits） =====================
+// 服务端在 run_bash 执行前发现写目标超出工作空间边界，会推 approval_required
+// 并阻塞在那条命令上等决定；这里把用户的选择 POST /api/approval 唤醒 Agent 线程。
+// 父消息传 bubble.parentElement，子任务传对应分栏列，两处复用同一套渲染。
+function showApprovalIn(root, obj) {
+  if (!root) return;
+  let card = null;
+  for (const c of root.querySelectorAll(".tool-card")) {
+    if (c.dataset.call === (obj.call_id || "")) { card = c; break; }
+  }
+  // 事件乱序（tool_call 还没渲染）时退化为独立提示块，绝不能让用户看不到按钮
+  const host = card || root;
+  let box = host.querySelector(".approval-box");
+  if (box && box.dataset.token === obj.token) return;
+  if (box) box.remove();
+  box = el("div", "approval-box");
+  box.dataset.token = obj.token || "";
+  box.appendChild(el("div", "approval-title",
+    obj.mode === "manual" ? "需要授权：写操作需确认" : "需要授权：写目标超出工作空间"));
+  box.appendChild(el("div", "approval-reason", String(obj.reason || "")));
+  const paths = (obj.violations || []).map(v => v.path).filter(Boolean);
+  if (paths.length) box.appendChild(el("div", "approval-paths", "越界路径：" + paths.join("、")));
+  const row = el("div", "approval-actions");
+  [["allow_once", "允许本次"], ["allow_always", "永久允许该目录"], ["deny", "拒绝"]]
+    .forEach(([action, label]) => {
+      const b = el("button", "btn " + (action === "deny" ? "" : "primary"), label);
+      b.type = "button";
+      b.addEventListener("click", async (e) => {
+        e.stopPropagation();  // 别触发工具卡片折叠
+        row.querySelectorAll("button").forEach(x => { x.disabled = true; });
+        b.textContent = "提交中…";
+        try {
+          const resp = await fetch("/api/approval", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ token: obj.token, action }),
+          });
+          const data = await resp.json().catch(() => ({}));
+          if (!resp.ok || data.ok === false) {
+            b.textContent = "提交失败";
+            toast("授权失败：" + (data.error || resp.status));
+            row.querySelectorAll("button").forEach(x => { x.disabled = false; });
+          } else {
+            const hint = box.querySelector(".approval-hint");
+            if (hint) hint.textContent = action === "deny" ? "已拒绝本次执行" : "已授权，命令继续执行";
+          }
+        } catch (err) {
+          b.textContent = "提交失败";
+          toast("授权失败：" + err.message);
+          row.querySelectorAll("button").forEach(x => { x.disabled = false; });
+        }
+      });
+      row.appendChild(b);
+    });
+  box.appendChild(row);
+  box.appendChild(el("div", "approval-hint",
+    "等待选择…（" + (obj.timeout_seconds || 60) + " 秒后自动拒绝）"));
+  host.appendChild(box);
+  if (card) {
+    const st = card.querySelector(".tool-state");
+    if (st) { st.textContent = "等待授权…"; st.className = "tool-state waiting"; }
+    card.open = true;   // 授权按钮必须可见，不能被默认收起
+  }
+  scrollToBottom();
+}
+
+function resolveApprovalIn(root, obj) {
+  if (!root) return;
+  root.querySelectorAll(".approval-box").forEach(b => {
+    if (b.dataset.token === (obj.token || "")) b.remove();
+  });
+  for (const c of root.querySelectorAll(".tool-card")) {
+    if (c.dataset.call !== (obj.call_id || "")) continue;
+    const st = c.querySelector(".tool-state");
+    if (st && st.classList.contains("waiting")) {
+      st.textContent = obj.action === "deny" ? "已拒绝" : "执行中…";
+      st.className = "tool-state " + (obj.action === "deny" ? "failed" : "running");
+    }
+    break;
+  }
+}
+// tool_progress：长命令心跳 + 实时输出 tail（旁路展示，绝不回喂模型）
+function updateToolProgressIn(root, obj) {
+  if (!root) return;
+  const cards = root.querySelectorAll(".tool-card");
+  let card = null;
+  for (const c of cards) {
+    if (c.dataset.call === (obj.call_id || "")) { card = c; break; }
+  }
+  if (!card) return;
+  // 正在被用户手动终止的卡片：心跳不要再把它刷回“执行中”
+  if (card.dataset && card.dataset.stopping) return;
+  const state = card.querySelector(".tool-state");
+  if (state && state.classList.contains("running")) {
+    const sec = obj.elapsed || 0;
+    state.textContent = "执行中 " + sec + "s…"
+      + (sec >= 30 ? " · 可点「停止」终止" : "");
+  }
+  if (!obj.live) return;
+  let box = card.querySelector(".tool-live");
+  if (!box) {
+    box = document.createElement("pre");
+    box.className = "tool-live";
+    if (obj.stream === "stderr") box.classList.add("tool-live-err");
+    card.appendChild(box);
+  }
+  // 只留最近 4000 字符，避免长构建把 DOM 撑爆；一律 textContent，防注入。
+  const MAX_LIVE = 4000;
+  box.textContent = (box.textContent + obj.live).slice(-MAX_LIVE);
+  box.scrollTop = box.scrollHeight;
+}
+function updateToolProgress(bubble, obj) {
+  updateToolProgressIn(bubble.parentElement, obj);
+}
+// 用户点 bash 卡片上的“停止”：乐观更新为“终止中…”，并通知后端杀掉该进程树。
+// 后端杀掉进程后，run_bash 会正常返回 killed_by_user 结果，由 updateToolCallCardIn
+// 把卡片最终标成“已停止”——这样“执行中计时”不会再残留。对于后台启动的命令
+// （父 shell 已退、run_bash 早已返回），不会有后续 tool_result 事件，所以这里在
+// 请求成功返回后直接收尾卡片。
+function stopToolCall(card, callId) {
+  if (!card) return;
+  const btn = card.querySelector(".tool-stop");
+  if (btn) { btn.disabled = true; btn.textContent = "终止中…"; }
+  const state = card.querySelector(".tool-state");
+  if (state && !state.classList.contains("stopped")) {
+    state.classList.remove("running");
+    state.textContent = "⏹ 终止中…";
+  }
+  card.dataset.stopping = "1";
+  if (!callId) return;
+  fetch("/api/bash/stop", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ call_id: callId }),
+  }).then((r) => {
+    // 成功杀掉（含已后台脱离、run_bash 不会再回传结果的进程）→ 直接收尾卡片，
+    // 避免一直停在“终止中…”。tool_result 随后到达时会再次幂等收尾。
+    if (r && r.ok) {
+      const st = card.querySelector(".tool-state");
+      if (st) { st.textContent = "⏹ 已停止"; st.className = "tool-state stopped"; }
+      card.classList.remove("failed");
+      const sb = card.querySelector(".tool-stop");
+      if (sb) sb.remove();
+      if (card.dataset) delete card.dataset.stopping;
+      if (card.dataset) delete card.dataset.background;
+      scrollToBottom();
+    }
+  }).catch(() => {});
+}
+// 范围型停止（列「⏹ 停止」/ 全局「停止」）杀掉了后台化 bash 时，这类卡片因
+// run_bash 早已返回、不会有后续 tool_result 事件来自行收尾，这里统一兜底：
+// 把 root 内所有仍处于运行态（仍带「停止」按钮）的 run_bash 卡片标成「已停止」
+// 并移除按钮。已是终态（按钮已被移除）的卡片会被自动跳过，故对点过单卡片停止
+// 或正常完成的卡片无副作用；对确实被本范围停止杀掉的前台 bash 也幂等（随后
+// 到达的 tool_result 会再次收尾，结论一致）。
+function finalizeRunningBashCards(root) {
+  if (!root) return;
+  root.querySelectorAll(".tool-card").forEach((card) => {
+    const sb = card.querySelector(".tool-stop");
+    if (!sb) return;  // 已收尾（含单卡片停止 / 正常完成），跳过
+    const st = card.querySelector(".tool-state");
+    if (st) { st.textContent = "⏹ 已停止"; st.className = "tool-state stopped"; }
+    card.classList.remove("failed");
+    sb.remove();
+    if (card.dataset) { delete card.dataset.stopping; delete card.dataset.background; }
+  });
+  scrollToBottom();
+}
+// tool_result：按 call_id 找到对应卡片，更新状态与输出
+function updateToolCallCardIn(root, obj) {
+  if (!root) return;
+  const cards = root.querySelectorAll(".tool-card");
+  let card = null;
+  for (const c of cards) {
+    if (c.dataset.call === (obj.call_id || "")) { card = c; break; }
+  }
+  if (!card) card = cards[cards.length - 1]; // 兜底：最近一张
+  if (!card) return;
+  // run_tasks 的结果是子任务清单汇总，不按 bash 输出渲染
+  if (obj.name === "run_tasks") {
+    let result = {};
+    try { result = JSON.parse(obj.result || "{}"); } catch (e) {}
+    const state = card.querySelector(".tool-state");
+    const n = (result.tasks || []).length;
+    if (state) {
+      const ok = obj.ok === true;
+      state.textContent = ok ? ("✓ 已拆分 " + n + " 个子任务") : "⚠️ 拆分无效";
+      state.className = "tool-state " + (ok ? "done" : "failed");
+    }
+    card.classList.toggle("failed", obj.ok !== true);
+    const out = card.querySelector(".tool-out");
+    if (out) {
+      out.textContent = (result.tasks || [])
+        .map(t => "· " + (t.title || "") + (t.ok ? "" : "（无结果）")).join("\n")
+        || (result.error || "（无子任务）");
+    }
+    if (!card.dataset.pinned) card.open = false;
+    scrollToBottom();
+    return;
+  }
+  let result = {};
+  try { result = JSON.parse(obj.result || "{}"); } catch (e) {}
+  // env / command_type 只随 tool_result 回喂模型，不再显示在卡片标题上。
+  const state = card.querySelector(".tool-state");
+  // 后台启动的命令（如 `nohup xxx &`）：父 shell 已退出但子进程（服务）仍
+  // 在跑。保持“运行中”并保留“停止”按钮，让用户随时能杀掉它；不标完成。
+  if (result.background) {
+    if (state) { state.textContent = "⏳ 后台运行"; state.className = "tool-state running"; }
+    const out = card.querySelector(".tool-out");
+    if (out) {
+      const head = (result.stdout ? String(result.stdout).trim() + "\n" : "");
+      out.textContent = head + "（已在后台启动，进程仍在运行；点「停止」可关闭）";
+    }
+    if (card.dataset) card.dataset.background = "1";
+    // 仍然默认收起：摘要行的「⏳ 后台运行」+ 命令预览已足够提示，正文点开再看
+    scrollToBottom();
+    return;
+  }
+  if (result.killed_by_user) {
+    // 用户手动终止（点卡片“停止”或全局“停止”连带杀掉）：明确标成“已停止”
+    if (state) { state.textContent = "⏹ 已停止"; state.className = "tool-state stopped"; }
+    card.classList.remove("failed");
+  } else {
+    const ok = obj.ok === true || result.ok === true;
+    if (state) {
+      let label = ok ? "✓ 完成" : "⚠️ 失败";
+      // 网页搜索：直接显示命中条数，比笼统的「完成」更有用；stdout 里是
+      // 标题 / 链接 / 摘要的格式化列表，仍由下面通用分支原样展示。
+      if (obj.name === "websearch") {
+        const n = (result.count !== undefined && result.count !== null) ? result.count : 0;
+        label = ok ? ("✓ 找到 " + n + " 条结果") : "⚠️ 搜索失败";
+      } else if (obj.name === "webfetch") {
+        const n = (result.chars !== undefined && result.chars !== null) ? result.chars : 0;
+        label = ok ? ("✓ 抓取 " + n + " 字符") : "⚠️ 抓取失败";
+      } else if (String(obj.name || "").startsWith("mcp__")) {
+        label = ok ? "✓ MCP 工具完成" : "⚠️ MCP 调用失败";
+      } else if (obj.name === "load_skill") {
+        label = ok ? "✓ 技能已加载" : "⚠️ 技能加载失败";
+      }
+      state.textContent = label;
+      state.className = "tool-state " + (ok ? "done" : "failed");
+    }
+    card.classList.toggle("failed", !ok);
+  }
+  const out = card.querySelector(".tool-out");
+  if (out) {
+    const parts = [];
+    if (result.exit_code !== null && result.exit_code !== undefined && !result.killed_by_user) {
+      parts.push("exit " + result.exit_code);
+    }
+    if (result.stdout) parts.push(String(result.stdout).trim());
+    if (result.stderr) parts.push(String(result.stderr).trim());
+    if (result.error && !result.stderr) parts.push(String(result.error));
+    // 服务端对「语法与 shell 不匹配」给的可操作改法，之前前端没展示，
+    // 用户在页面上完全看不到，只会在模型的下一轮里被消耗掉。
+    if (result.hint) parts.push("提示：" + String(result.hint).trim());
+    out.textContent = parts.join("\n") || (result.killed_by_user ? "（已手动停止）" : "（无输出）");
+  }
+  // 收尾：移除“停止”按钮、清除“终止中”标记，避免执行中计时残留
+  const sb = card.querySelector(".tool-stop");
+  if (sb) sb.remove();
+  if (card.dataset) delete card.dataset.stopping;
+  // 完成后默认收起整个卡片（仅当前执行中的保持展开）；用户手动展开的卡片保留展开态
+  if (!card.dataset.pinned) card.open = false;
+  scrollToBottom();
+}
+function updateToolCallCard(bubble, obj) {
+  updateToolCallCardIn(bubble.parentElement, obj);
+}
+
+// ===================== 思考过程块（Agent 模式） =====================
+// reasoning：模型在工具轮中的思考/计划，用可折叠块展示在工具卡片上方
+function updateReasoningBoxIn(root, text) {
+  if (!root || !text) return;
+  let box = directChild(root, "reasoning-box");
+  if (!box) {
+    box = el("details", "reasoning-box");
+    const summary = el("summary", null, "💭 思考过程");
+    box.appendChild(summary);
+    box.appendChild(el("div", "reasoning-body"));
+    // 插入到工具卡片（如有）之前，保持“思考 → 工具 → 答案”的阅读顺序
+    const tools = directChild(root, "tool-calls");
+    const bubble = directChild(root, "bubble");
+    if (tools) root.insertBefore(box, tools);
+    else if (bubble) root.insertBefore(box, bubble);
+    else root.appendChild(box);
+  }
+  const body = box.querySelector(".reasoning-body");
+  if (body) {
+    body.textContent = text;
+    // 不自动展开：执行期间模型 reasoning 动辄上千字，自动展开会把页面撑满。
+    // 折叠态在摘要行显示字数，让人知道它还在长；点开即看全文，之后不再动它的开合。
+    const sum = box.querySelector("summary");
+    if (sum) sum.textContent = box.open ? "💭 思考过程"
+                                        : "💭 思考过程 · " + text.length + " 字";
+  }
+  scrollToBottom();
+}
+function updateReasoningBox(bubble, text) {
+  updateReasoningBoxIn(bubble.parentElement, text);
+}
+
+// 回放：把 agent-history.json 里某条消息的思考 + 工具轨迹渲染进助手行
+function renderAgentTrace(col, trace) {
+  if (!col || !trace) return;
+  if (trace.reasoning) {
+    const box = el("details", "reasoning-box");
+    const summary = el("summary", null, "💭 思考过程");
+    box.appendChild(summary);
+    box.appendChild(el("div", "reasoning-body", trace.reasoning));
+    box.open = false; // 回放默认收起，避免刷屏；点开可看
+    col.insertBefore(box, directChild(col, "bubble"));
+  }
+  const tools = trace.tools || [];
+  if (tools.length) {
+    let wrap = directChild(col, "tool-calls");
+    if (!wrap) {
+      wrap = el("div", "tool-calls");
+      const bubble = directChild(col, "bubble");
+      // 若明细区已在同一列（异常顺序 / 提前安置），工具卡片仍要排在它之前
+      const holder = directChild(col, "tasks-holder");
+      if (holder) col.insertBefore(wrap, holder);
+      else col.insertBefore(wrap, bubble);
+    }
+    for (const t of tools) {
+      const card = el("details", "tool-card" + (t.ok ? "" : " failed"));
+      const summary = el("summary", "tool-summary");
+      const ok = t.ok === true;
+      const isRt = (t.name || "") === "run_tasks";
+      const tName = t.name || "run_bash";
+      const tArgs = t.arguments || {};
+      // 与实时卡片一致：搜索预览关键词、抓取预览网址，别把空 command 显示成 "$ "。
+      const prevPrefix = tName === "websearch" ? "🔍 "
+        : (tName === "webfetch" ? "🌐 " : (isRt ? "⚡ " : "$ "));
+      const cmd = isRt ? "任务拆分执行（run_tasks）"
+        : (tName === "websearch" ? String(tArgs.query || "")
+          : (tName === "webfetch" ? String(tArgs.url || "") : (t.command || "")));
+      // 老会话没有 runtime 字段时回落成 run_code，回放保持兼容；
+      // env / command_type 是内部细节，标题上不展示。
+      const tPrefix = tName === "websearch" ? "🔎 "
+        : (tName === "webfetch" ? "🌐 "
+          : (String(tName).startsWith("mcp__") ? "🔌 "
+            : (tName === "load_skill" ? "📚 " : "⌸ ")));
+      summary.appendChild(el("span", "tool-name",
+        isExecTool(tName) ? execToolTitle(tName, t.runtime) : tPrefix + tName));
+      const kb = buildKindBadge(tName, t.command_kind);
+      if (kb) summary.appendChild(kb);
+      const state = el("span", "tool-state " + (ok ? "done" : "failed"),
+                       ok ? "✓ 完成" : "⚠️ 失败");
+      if (t.duration_ms) state.textContent += " · " + (t.duration_ms / 1000).toFixed(1) + "s";
+      summary.appendChild(state);
+      summary.appendChild(el("span", "tool-cmd-prev", prevPrefix + cmd));
+      card.appendChild(summary);
+      card.appendChild(el("div", "tool-cmd", prevPrefix + cmd));
+      const parts = [];
+      if (isRt) {
+        parts.push(ok ? "已拆分并执行子任务，结果已综合进最终回答（详见下方分栏）"
+                      : "拆分未生效或无效");
+      } else {
+        if (t.exit_code !== null && t.exit_code !== undefined) parts.push("exit " + t.exit_code);
+        if (t.stdout) parts.push(String(t.stdout).trim());
+        if (t.stderr) parts.push(String(t.stderr).trim());
+        if (t.error) parts.push(String(t.error).trim());
+        if (t.hint) parts.push("提示：" + String(t.hint).trim());
+      }
+      card.appendChild(el("div", "tool-out", parts.join("\n") || "（无输出）"));
+      card.open = false; // 回放默认收起，点开可看
+      wrap.appendChild(card);
+    }
+  }
+  // 刷新回放：把 agent-history.json 里存的文件改动重新画成红绿卡片。
+  // 位置与实时一致（工具卡片之后、气泡之前），tasks-holder 若已挂载也会避开。
+  if (trace.diffs && trace.diffs.length) {
+    addDiffCardIn(col, { changes: trace.diffs });
+  }
+}
+
+// 根据后端 context 事件更新顶栏“上下文”徽标
+function updateCtxBadge(info) {
+  const badge = document.getElementById("ctxBadge");
+  const names = {
+    passthrough: "完整历史（前缀缓存）",
+    truncate: "固定前缀 + 尾部窗口",
+    summary: "冻结摘要分叉",
+  };
+  const strat = names[info.strategy] || info.strategy || "未知";
+  const auto = info.requested_strategy === "auto";
+  let detail = "";
+  if (info.strategy === "summary") {
+    detail = info.summarized
+      ? "新建分叉 · 压缩 " + (info.compressed_turns || 0) + " 条 → " + (info.summary_tokens || 0) + " token"
+      : (info.frozen ? "复用冻结摘要 · 未重算" : "未触发分叉");
+    if (info.segments) detail += "（累计 " + info.segments + " 段）";
+  } else if (info.strategy === "truncate" && info.dropped_turns > 0) {
+    detail = "丢弃中间 " + info.dropped_turns + " 条 · 头部锚 " + (info.head_kept || 0) + " 条";
+  } else if (info.strategy === "passthrough") {
+    detail = info.exclude_mode === "drop" && info.excluded
+      ? "前缀被打断（排除消息被抽掉）" : "前缀稳定 · 未裁剪";
+  } else {
+    detail = "未触发裁剪";
+  }
+  if (info.guard) detail = "⚠ 窗口保护强制裁剪 · " + detail;
+  if (info.excluded) detail += " · 排除 " + info.excluded + " 条";
+  badge.textContent = "上下文：" + (auto ? "自动 → " : "") + strat + " · " + detail;
+  const p = info.profile || {};
+  const tips = [
+    "原始 " + info.original_total + " 条 → 发送 " + info.managed_total + " 条",
+    "估算历史 " + (info.history_tokens || 0) + " token",
+    "后端 " + (p.label || p.backend || "unknown") + "（" + (p.match_mode || "?") + "）",
+    "窗口 " + (p.max_context ? p.max_context + " token" : "未知"),
+    "身份指纹 " + (info.identity || "—"),
+    "选择理由：" + (info.strategy_reason || "—"),
+  ];
+  badge.title = tips.join("\n");
+}
+
+// ===================== 助手消息（带保存按钮 + 带入开关） =====================
+function addAssistantMessage(text, getTextFn, msgObj) {
+  return appendRow("assistant", text, msgObj, getTextFn);
+}
+
+function renderMessages(list, traceByMsg) {
+  logEl.innerHTML = "";
+  // 并行任务（带 _group）按组归并到同一个分栏块；其余消息按常规单行渲染。
+  let pendingGroup = null;     // 当前正在累积的 group 编号
+  let pendingCols = [];        // [{ user, assistant }]
+  // 历史回放同样包进「过程区」容器：与实时渲染保持一致的顺序与折叠条。
+  // 后端 messages 里子任务项排在父汇总之前，容器先建好，等渲染到父汇总消息时
+  // 再挂进那一行的 .col（run_tasks 卡片之后、汇总气泡之前），顺序与实时一致。
+  let pendingHolder = null;
+  let orphanHolder = null;   // 明细区已 flush、还没遇到汇总行时暂存
+  const ensureHolder = (n) => {
+    if (pendingHolder) return pendingHolder;
+    pendingHolder = buildSubtaskHolder(n);
+    logEl.appendChild(pendingHolder);
+    const cnt = pendingHolder.querySelector(".tasks-holder-count");
+    const bar = pendingHolder.querySelector(".tasks-holder-bar");
+    if (cnt) cnt.textContent = n + "/" + n;   // 历史任务都已结束，直接标记为完成
+    if (bar) bar.classList.add("all-done");
+    return pendingHolder;
+  };
+  const flushGroup = () => {
+    if (!pendingGroup) return;
+    if (pendingCols.length === 1) {
+      // 单任务：仍按普通行渲染，保持简洁，但加宽到整行（与多任务分栏块对齐）
+      const { user, assistant } = pendingCols[0];
+      const uBubble = addMessage("user", user.content || "", user);
+      if (uBubble) uBubble.closest(".msg")?.classList.add("task-single");
+      const bubble = addAssistantMessage(assistant.content || "", () => assistant.content || "", assistant);
+      if (bubble) bubble.closest(".msg")?.classList.add("task-single");
+      const trace = traceByMsg && (traceByMsg[assistant.id] || traceByMsg[String(assistant.id)]);
+      if (trace) renderAgentTrace(bubble.parentElement, trace);
+    } else {
+      // 多任务并行：分栏并排（无停止按钮、无“执行中”态，纯展示）
+      const block = el("div", "msg tasks-group");
+      block.dataset.group = pendingGroup;
+      block.appendChild(el("div", "avatar", "⚡"));
+      const colWrap = el("div", "col"); colWrap.style.flex = "1";
+      const split = el("div", "task-split");
+      colWrap.appendChild(split);
+      block.appendChild(colWrap);
+      for (const { user, assistant } of pendingCols) {
+        const col = buildTaskCol(user.content || "", assistant, { title: assistant._title || "任务" });
+        split.appendChild(col);
+        // 子任务的思考/工具痕迹按子消息 id 回放（与单条消息一致）
+        const trace = traceByMsg && (traceByMsg[assistant.id] || traceByMsg[String(assistant.id)]);
+        if (trace) renderAgentTrace(col, trace);
+      }
+      ensureHolder(pendingCols.length).appendChild(block);
+    }
+    pendingGroup = null; pendingCols = [];
+  };
+  for (const m of list || []) {
+    // 工具轨迹（assistant(tool_calls) / role=tool）只服务于「发给模型的历史协议」，
+    // 不在对话流里渲染气泡：工具卡片与思考块已由 agent-history.json 的痕迹回放。
+    // 必须放在最前面跳过，否则会误触发下面子任务分组的 flushGroup，打乱列顺序。
+    if (m.role === "tool" ||
+        (m.role === "assistant" && m.tool_calls && m.tool_calls.length)) continue;
+    if (m.role === "system") {
+      flushGroup();
+      pendingHolder = null; orphanHolder = null;   // 明细区结束，后续消息回到常规顺序
+      const c = m.content || "";
+      const shown = c.length > 80 ? c.slice(0, 80) + "…" : c;
+      logEl.appendChild(el("div", "sysnote", "系统提示：" + shown));
+      continue;
+    }
+    const g = m._group;
+    if (g != null) {
+      if (g !== pendingGroup) { flushGroup(); pendingGroup = g; }
+      if (m.role === "user") pendingCols.push({ user: m, assistant: null });
+      else if (m.role === "assistant") {
+        // 同一 group 内按出现顺序成对：关联到最近一个尚未配对的 user
+        const pair = pendingCols.find(p => p.assistant === null) || pendingCols[pendingCols.length - 1];
+        if (pair) pair.assistant = m;
+      }
+    } else {
+      flushGroup();
+      const holderToPlace = pendingHolder || orphanHolder;
+      pendingHolder = null; orphanHolder = null;   // 明细区结束，后续消息回到常规顺序
+      if (m.role === "user") {
+        addMessage("user", m.content || "", m);
+        // 汇总行缺失（异常历史）时保留引用，等下一条 assistant 再安置
+        if (holderToPlace) orphanHolder = holderToPlace;
+      } else if (m.role === "assistant") {
+        const bubble = addAssistantMessage(m.content || "", () => m.content || "", m);
+        const trace = traceByMsg && (traceByMsg[m.id] || traceByMsg[String(m.id)]);
+        // 先渲染工具痕迹（run_tasks 卡片插到 bubble 之前），再把明细区插到
+        // bubble 之前 —— 于是顺序为 run_tasks 卡片 → 明细区 → 汇总答案。
+        if (trace) renderAgentTrace(bubble.parentElement, trace);
+        if (holderToPlace) {
+          const col = bubble.parentElement;
+          col.insertBefore(holderToPlace, bubble);
+          const row = bubble.closest(".msg");
+          if (row) row.classList.add("final-answer");
+        }
+      }
+    }
+  }
+  flushGroup();
+  scrollToBottom();
+}
+
+// ===================== 工作空间树 / 会话 =====================
+// 排版对标 WorkBuddy：工作空间作为分组头（📁 名称），会话列在其下。
+// 会话 = 工作空间数据目录下 sessions/ 容器里一个按「当前时间」命名的文件夹
+// （内含 .workspace.json / context.json / agent-history.json / 会话产物）。
+// currentProject 持有工作空间根目录，供 /api/context /api/agent_history /
+// /api/save_product 复用；会话容器由后端解析，前端只传工作空间路径 + sid。
+
+const WS_COLLAPSE_KEY = "dsone_ws_collapsed";
+let wsCollapsed = (() => {
+  try { return new Set(JSON.parse(localStorage.getItem(WS_COLLAPSE_KEY) || "[]")); }
+  catch (e) { return new Set(); }
+})();
+
+function relTime(ts) {
+  if (!ts) return "";
+  const t = new Date(String(ts).replace(" ", "T"));
+  const diff = (Date.now() - t.getTime()) / 1000;
+  if (isNaN(diff)) return String(ts);
+  if (diff < 60) return "刚刚";
+  if (diff < 3600) return Math.floor(diff / 60) + " 分钟前";
+  if (diff < 86400) return Math.floor(diff / 3600) + " 小时前";
+  if (diff < 86400 * 7) return Math.floor(diff / 86400) + " 天前";
+  return String(ts).slice(0, 10);
+}
+
+function updateSessionUI() {
+  document.querySelectorAll("#wsTree .sess-item").forEach((e) => {
+    e.classList.toggle("active",
+      e.dataset.id === (currentSession ? currentSession.id : "") &&
+      e.dataset.ws === (currentProject ? currentProject.path : ""));
+  });
+}
+
+function renderTree() {
+  const box = document.getElementById("wsTree");
+  box.innerHTML = "";
+  const q = (document.getElementById("sessSearch").value || "").trim().toLowerCase();
+  for (const ws of treeData) {
+    const sessions = (ws.sessions || []).filter(
+      (s) => !q || (s.name || "").toLowerCase().includes(q));
+    if (q && !sessions.length) continue;    // 搜索时隐藏无匹配会话的工作空间
+    // —— 工作空间组头 ——
+    const head = el("div", "ws-head");
+    head.dataset.ws = ws.path;
+    head.appendChild(el("span", "ws-ico", "📁"));
+    const nm = el("span", "ws-name", ws.name || "(未命名)");
+    nm.title = ws.path;
+    head.appendChild(nm);
+    head.appendChild(el("span", "ws-cnt", String((ws.sessions || []).length)));
+    const acts = el("span", "ws-acts");
+    const add = el("button", "mini ws-add", "＋");
+    add.title = "在此工作空间新建会话";
+    add.addEventListener("click", (e) => { e.stopPropagation(); newSession(ws.path); });
+    const cfg = el("button", "mini ws-cfg", "⚙");
+    cfg.title = "工作空间设置（重命名 / 删除 / 文件夹地址）";
+    cfg.addEventListener("click", (e) => { e.stopPropagation(); openProjectConfig(ws.path); });
+    acts.appendChild(add); acts.appendChild(cfg);
+    head.appendChild(acts);
+    head.addEventListener("click", () => {
+      if (wsCollapsed.has(ws.path)) wsCollapsed.delete(ws.path);
+      else wsCollapsed.add(ws.path);
+      localStorage.setItem(WS_COLLAPSE_KEY, JSON.stringify([...wsCollapsed]));
+      renderTree();
+    });
+    box.appendChild(head);
+    if (wsCollapsed.has(ws.path)) continue;
+    // —— 会话行 ——
+    if (!sessions.length) box.appendChild(el("div", "sess-empty", "（暂无会话，点 ＋ 新建）"));
+    for (const s of sessions) box.appendChild(renderSessionRow(ws, s));
+  }
+}
+
+function renderSessionRow(ws, s) {
+  const active = currentSession && currentSession.id === s.id &&
+    currentProject && currentProject.path === ws.path;
+  const item = el("div", "sess-item" + (active ? " active" : ""));
+  item.dataset.id = s.id;
+  item.dataset.ws = ws.path;
+  const line1 = el("div", "sess-line1");
+  const name = el("span", "sess-name", s.name || "新会话");
+  name.title = s.name || "新会话";
+  line1.appendChild(name);
+  line1.appendChild(el("span", "sess-dot", "●"));
+  item.appendChild(line1);
+  item.appendChild(el("div", "sess-time", relTime(s.updated_at || s.created_at)));
+  const acts = el("span", "sess-acts");
+  const ren = el("button", "mini", "✎"); ren.title = "重命名";
+  ren.addEventListener("click", (e) => { e.stopPropagation(); renameSession(ws.path, s.id); });
+  const del = el("button", "mini danger", "🗑"); del.title = "删除";
+  del.addEventListener("click", (e) => { e.stopPropagation(); deleteSession(ws.path, s.id); });
+  acts.appendChild(ren); acts.appendChild(del);
+  item.appendChild(acts);
+  item.addEventListener("click", () => selectSession(ws.path, s.id));
+  return item;
+}
+
+// 拉取整棵树（工作空间 + 各自会话），并尽量恢复上次的选中状态
+async function loadTree() {
+  try {
+    const data = await (await fetch("/api/tree")).json();
+    treeData = data.tree || [];
+    renderTree();
+    const savedWs = localStorage.getItem("chat_project_path");
+    const savedSess = localStorage.getItem("chat_session_id");
+    if (savedWs) {
+      const ws = treeData.find((p) => p.path === savedWs);
+      if (ws) {
+        if (ws.sessions.some((s) => s.id === savedSess)) {
+          await selectSession(ws.path, savedSess);
+          return;
+        }
+        if (ws.sessions.length) { await selectSession(ws.path, ws.sessions[0].id); return; }
+      }
+    }
+    // 无有效存档：选最近有会话的工作空间的第一个会话；否则在默认工作空间建一个
+    for (const ws of treeData) {
+      if (ws.sessions.length) { await selectSession(ws.path, ws.sessions[0].id); return; }
+    }
+    const dft = treeData.find((p) => !p.external) || treeData[0];
+    if (dft) await newSession(dft.path);
+  } catch (e) { toast("加载工作空间失败：" + e.message); }
+}
+
+// 刷新整棵树；若当前选中仍存在则保持选中
+async function refreshTree() {
+  const keepWs = currentProject ? currentProject.path : null;
+  const keepSess = currentSession ? currentSession.id : null;
+  const data = await (await fetch("/api/tree")).json();
+  treeData = data.tree || [];
+  const stillThere = keepWs && treeData.some((p) => p.path === keepWs) &&
+    keepSess && (treeData.find((p) => p.path === keepWs).sessions || [])
+      .some((s) => s.id === keepSess);
+  renderTree();
+  if (stillThere) { updateSessionUI(); fillProjectConfig(); }
+}
+
+// ➕ 新建工作空间：输入文件夹地址，留空用默认 ~/.dsone
+async function newProject() {
+  const root = prompt("工作空间文件夹地址（留空则使用默认 ~/.dsone）：", "");
+  if (root === null) return;
+  try {
+    const body = root.trim() ? { root: root.trim() } : {};
+    const data = await (await fetch("/api/projects", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    })).json();
+    if (data.error) { toast(data.error); return; }
+    await refreshTree();
+    wsCollapsed.delete(data.path);
+    localStorage.setItem(WS_COLLAPSE_KEY, JSON.stringify([...wsCollapsed]));
+    renderTree();
+    toast("已打开工作空间：" + (data.name || ""));
+  } catch (e) { toast("新建工作空间失败：" + e.message); }
+}
+
+// 设置面板里指定文件夹地址打开：不存在则创建，并在其中初始化 .dsone/
+async function openWorkspaceRoot() {
+  const raw = (document.getElementById("wsRootInput").value || "").trim();
+  if (!raw) { toast("请先填写工作空间文件夹地址"); return; }
+  try {
+    const data = await (await fetch("/api/projects", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ root: raw }),
+    })).json();
+    if (data.error) { toast(data.error); return; }
+    await refreshTree();
+    wsCollapsed.delete(data.path);
+    localStorage.setItem(WS_COLLAPSE_KEY, JSON.stringify([...wsCollapsed]));
+    renderTree();
+    configTarget = data.path;
+    fillProjectConfig(data);
+    document.getElementById("wsRootInput").value = "";
+    toast("已打开工作空间：" + (data.name || raw));
+  } catch (e) { toast("打开工作空间失败：" + e.message); }
+}
+
+// 选中某个工作空间下的某个会话（树形排版的统一入口）
+async function selectSession(wsPath, sid) {
+  abortActiveStreams();   // 切会话前先断掉在途流，避免旧回复串进新会话
+  const ws = treeData.find((p) => p.path === wsPath);
+  if (!ws) { toast("工作空间不存在"); return; }
+  const data = await (await fetch("/api/session?project=" + encodeURIComponent(wsPath) +
+    "&id=" + encodeURIComponent(sid))).json();
+  if (data.error) { toast(data.error); return; }
+  const sess = data.session;
+  currentProject = ws;
+  currentSession = { id: sess.id, name: sess.name };
+  loadWorkspaceSettings();
+  localStorage.setItem("chat_project_path", wsPath);
+  localStorage.setItem("chat_session_id", sess.id);
+  const msgs = sess.messages && sess.messages.length ? sess.messages
+    : [{ id: SYSTEM_MSG_ID, role: "system", content: SYSTEM_PROMPT, include_in_context: true }];
+  currentSessionId = sess.session_id || null;
+  messages = msgs;
+  let traceByMsg = null;
+  try {
+    const h = await (await fetch("/api/agent_history?workspace=" + encodeURIComponent(currentProject.path))).json();
+    if (h && h.history && h.history.by_message) traceByMsg = h.history.by_message;
+  } catch (e) { /* 痕迹缺失不影响对话加载 */ }
+  renderMessages(messages, traceByMsg);
+  wsCollapsed.delete(wsPath);   // 选中会话时自动展开其工作空间
+  localStorage.setItem(WS_COLLAPSE_KEY, JSON.stringify([...wsCollapsed]));
+  renderTree();
+  updateSessionUI();
+}
+
+// 在指定工作空间新建会话（时间命名的文件夹），并切换过去
+async function newSession(wsPath) {
+  const p = wsPath || (currentProject ? currentProject.path : null);
+  if (!p) { toast("请先选择或新建工作空间"); return; }
+  const data = await (await fetch("/api/sessions", {
+    method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ project: p }),
+  })).json();
+  if (data.error) { toast(data.error); return; }
+  await refreshTree();
+  await selectSession(p, data.id);
+  toast("已新建会话：" + (data.name || ""));
+}
+
+async function renameSession(wsPath, sid) {
+  const ws = treeData.find((x) => x.path === wsPath);
+  const s = ws ? (ws.sessions || []).find((x) => x.id === sid) : null;
+  const name = prompt("重命名会话：", s ? s.name : "");
+  if (name === null) return;
+  await (await fetch("/api/session/rename", {
+    method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ project: wsPath, id: sid, name }),
+  })).json();
+  if (currentSession && currentSession.id === sid &&
+      currentProject && currentProject.path === wsPath) {
+    currentSession.name = name;
+  }
+  await refreshTree();
+  updateSessionUI();
+}
+
+async function deleteSession(wsPath, sid) {
+  if (!confirm("删除该会话（含其全部消息与产物文件）？此操作不可恢复。")) return;
+  await (await fetch("/api/session/delete", {
+    method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ project: wsPath, id: sid }),
+  })).json();
+  if (currentSession && currentSession.id === sid &&
+      currentProject && currentProject.path === wsPath) {
+    currentSession = null;
+    await loadTree();     // 重新选择一个会话（必要时自动新建）
+  } else {
+    await refreshTree();
+  }
+}
+
+// ---- 工作空间设置面板（容器 = 文件夹地址；重命名 / 删除 / 指定地址打开） ----
+let configTarget = null;   // 设置面板当前编辑的工作空间 path（由会话行的 ⚙ 设定）
+function fillProjectConfig(ws) {
+  const p = ws || treeData.find((x) => x.path === configTarget) || currentProject;
+  if (!p) return;
+  configTarget = p.path;
+  document.getElementById("projName").value = p.name || "";
+  const tag = p.external ? "📁 外部文件夹" : "🏠 默认位置";
+  document.getElementById("wsPathText").textContent =
+    tag + "：" + (p.path || "—");
+  document.getElementById("wsPathText").title = p.path || "";
+}
+function setProjStatus(text, ok) {
+  const s = document.getElementById("projStatus");
+  s.textContent = text || "";
+  s.className = "status" + (ok === true ? " ok" : ok === false ? " bad" : "");
+}
+async function saveProjectConfig() {
+  if (!configTarget) { setProjStatus("请先在会话列表点工作空间行的 ⚙", false); return; }
+  const name = document.getElementById("projName").value;
+  const data = await (await fetch("/api/project/update", {
+    method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ path: configTarget, name }),
+  })).json();
+  if (data.ok) {
+    await refreshTree();
+    if (currentProject && currentProject.path === configTarget) {
+      currentProject.name = data.project.name;
+    }
+    fillProjectConfig();
+    setProjStatus("✓ 已保存工作空间名称", true);
+  } else setProjStatus(data.error || "保存失败", false);
+}
+async function deleteProject() {
+  if (!configTarget) { setProjStatus("请先在会话列表点工作空间行的 ⚙", false); return; }
+  const p = treeData.find((x) => x.path === configTarget) || currentProject;
+  if (!p) return;
+  const external = !!p.external;
+  const where = "\n\n路径：" + p.path;
+  const msg = external
+    ? "将只删除该工作空间的 .dsone 数据目录（含全部会话），文件夹内其它文件会保留。" + where + "\n\n确认删除？"
+    : "这是默认工作空间（~/.dsone），将清空其中全部会话，此操作不可恢复。" + where + "\n\n确认清空？";
+  if (!confirm(msg)) return;
+  await (await fetch("/api/project/delete", {
+    method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ path: p.path }),
+  })).json();
+  if (currentProject && currentProject.path === p.path) {
+    currentProject = null; currentSession = null;
+    localStorage.removeItem("chat_project_path");
+    localStorage.removeItem("chat_session_id");
+  }
+  configTarget = null;
+  await loadTree();
+}
+function openProjectConfig(wsPath) {
+  configTarget = wsPath || (currentProject ? currentProject.path : null);
+  // 工作空间配置已移到左下角设置弹框（会话 → 工作空间）
+  openSettings("workspace");
+  fillProjectConfig();
+}
+
+// ===================== 保存 / 导出 =====================
+async function saveProduct(content, defaultName) {
+  if (!currentProject) { toast("尚未选择工作空间"); return; }
+  const fn = prompt("保存到当前工作空间，文件名：", defaultName);
+  if (!fn) return;
+  try {
+    const data = await (await fetch("/api/save_product", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ workspace: currentProject.path, filename: fn, content }),
+    })).json();
+    if (data.error) { alert(data.error); return; }
+    toast("已保存：" + data.path);
+  } catch (e) { alert("保存失败：" + e.message); }
+}
+async function exportConversation() {
+  if (!currentProject) { toast("尚未选择工作空间"); return; }
+  const projName = currentProject ? currentProject.name : "未命名工作空间";
+  const sessName = currentSession ? currentSession.name : "";
+  let md = "# 对话记录（工作空间：" + projName + " / 会话：" + sessName + "）\n\n";
+  md += "> 导出时间：" + new Date().toLocaleString() + "\n\n---\n\n";
+  for (const m of messages) {
+    if (m.role === "system") md += "**系统提示**\n\n" + m.content + "\n\n";
+    else if (m.role === "user") md += "**用户**\n\n" + m.content + "\n\n";
+    else if (m.role === "tool") {
+      md += "> 工具输出（call_id=" + (m.tool_call_id || "?") + "）\n\n```\n"
+          + (m.content || "") + "\n```\n\n";
+    } else if (m.role === "assistant" && m.tool_calls && m.tool_calls.length) {
+      const names = m.tool_calls.map(tc => (tc.function && tc.function.name) || "?").join("、");
+      md += "**工具调用：" + names + "**\n\n" + (m.content || "") + "\n\n";
+    } else if (m.role === "assistant") md += "**助手**\n\n" + m.content + "\n\n";
+  }
+  await saveProduct(md, "对话记录_" + tsName() + ".md");
+}
+
+// ===================== 模型配置 =====================
+function setCfgStatus(text, ok) {
+  const s = document.getElementById("cfgStatus");
+  s.textContent = text || "";
+  s.className = "status" + (ok === true ? " ok" : ok === false ? " bad" : "");
+}
+async function loadModelConfig() {
+  const def = await getServerConfig();
+  let saved = null;
+  try { saved = JSON.parse(localStorage.getItem(CONFIG_KEY)); } catch (e) {}
+  const cfg = saved && saved.model_id
+    ? { model_id: saved.model_id, api_base: saved.api_base, api_key: saved.api_key }
+    : { model_id: def.model_id, api_base: def.api_base, api_key: def.api_key };
+  modelConfig = cfg;
+  document.getElementById("modelId").value = cfg.model_id || "";
+  document.getElementById("apiBase").value = cfg.api_base || "";
+  document.getElementById("apiKey").value = cfg.api_key || "";
+  setCfgStatus("");
+  // 已配置 api_base 时后台静默拉取模型列表，实现"打开就在下拉里可选"
+  if ((cfg.api_base || "").trim()) fetchModelList(true);
+}
+
+// 一键设置模型：从 api_base 拉取服务端可用模型，填充下拉框
+async function fetchModelList(silent) {
+  const btn = document.getElementById("cfgFetchModels");
+  const sel = document.getElementById("modelSelect");
+  if (!silent) setCfgStatus("正在获取模型列表…");
+  btn.disabled = true;
+  try {
+    const data = await (await fetch("/api/models", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        api_base: document.getElementById("apiBase").value.trim(),
+        api_key: document.getElementById("apiKey").value.trim(),
+      }),
+    })).json();
+    if (!data.ok) throw new Error(data.error || "获取失败");
+    const models = (data.models || []).filter(Boolean);
+    sel.innerHTML = "";
+    const ph = document.createElement("option");
+    ph.value = "";
+    ph.textContent = models.length ? "选择模型（共 " + models.length + " 个）…" : "（服务未返回模型）";
+    sel.appendChild(ph);
+    models.forEach(m => {
+      const op = document.createElement("option");
+      op.value = m; op.textContent = m;
+      sel.appendChild(op);
+    });
+    const cur = document.getElementById("modelId").value.trim();
+    if (cur && models.indexOf(cur) !== -1) sel.value = cur;
+    if (!silent) {
+      setCfgStatus(models.length
+        ? "✓ 已获取 " + models.length + " 个模型，选中即一键设置"
+        : "服务可达但未返回模型", !!models.length);
+    }
+  } catch (e) {
+    sel.innerHTML = "";
+    const op = document.createElement("option");
+    op.value = ""; op.textContent = "（获取失败，请检查 api_base）";
+    sel.appendChild(op);
+    if (!silent) setCfgStatus("✗ " + e.message, false);
+  } finally {
+    btn.disabled = false;
+  }
+}
+// 下拉选中即填入 model_id 并保存
+function applySelectedModel() {
+  const v = document.getElementById("modelSelect").value;
+  if (!v) return;
+  document.getElementById("modelId").value = v;
+  saveModelConfig();
+  setCfgStatus("✓ 已切换模型：" + v, true);
+}
+function readCfgInputs() {
+  return {
+    model_id: document.getElementById("modelId").value.trim(),
+    api_base: document.getElementById("apiBase").value.trim(),
+    api_key: document.getElementById("apiKey").value.trim(),
+  };
+}
+function saveModelConfig() {
+  modelConfig = readCfgInputs();
+  localStorage.setItem(CONFIG_KEY, JSON.stringify(modelConfig));
+  setCfgStatus("✓ 已保存（本浏览器生效）", true);
+}
+async function resetModelConfig() {
+  let def = {};
+  try { def = await (await fetch("/api/config")).json(); } catch (e) {}
+  modelConfig = { model_id: def.model_id || "", api_base: def.api_base || "", api_key: def.api_key || "" };
+  localStorage.setItem(CONFIG_KEY, JSON.stringify(modelConfig));
+  document.getElementById("modelId").value = modelConfig.model_id;
+  document.getElementById("apiBase").value = modelConfig.api_base;
+  document.getElementById("apiKey").value = modelConfig.api_key;
+  setCfgStatus("✓ 已恢复默认", true);
+  fetchModelList(true); // 刷新下拉，尽量选中默认模型
+}
+async function testModelConfig() {
+  setCfgStatus("测试中…");
+  try {
+    const data = await (await fetch("/api/llm_test", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(readCfgInputs()),
+    })).json();
+    if (data.ok) {
+      const n = (data.models || []).length;
+      setCfgStatus("✓ 连接成功" + (n ? "（共 " + n + " 个模型）" : ""), true);
+    } else {
+      setCfgStatus("✗ " + (data.error || "连接失败"), false);
+    }
+  } catch (e) { setCfgStatus("✗ " + e.message, false); }
+}
+
+// ===================== 上下文策略配置 =====================
+function setCtxStatus(text, ok) {
+  const s = document.getElementById("ctxStatus");
+  s.textContent = text || "";
+  s.className = "status" + (ok === true ? " ok" : ok === false ? " bad" : "");
+}
+function mergeCtx(base, over) {
+  const out = JSON.parse(JSON.stringify(base || {}));
+  for (const k of ["strategy", "truncate", "summary", "passthrough"]) {
+    if (over && over[k] !== undefined) {
+      if (k === "strategy") out.strategy = over[k];
+      else out[k] = Object.assign({}, base && base[k], over[k]);
+    }
+  }
+  return out;
+}
+async function loadContextConfig() {
+  const def = await getServerConfig();
+  const srvCtx = def.context || { strategy: "passthrough", truncate: {}, summary: {} };
+  let saved = null;
+  try { saved = JSON.parse(localStorage.getItem(CTX_KEY)); } catch (e) {}
+  contextConfig = saved && saved.strategy ? mergeCtx(srvCtx, saved) : JSON.parse(JSON.stringify(srvCtx));
+  document.getElementById("ctxStrategy").value = contextConfig.strategy || "passthrough";
+  const t = contextConfig.truncate || {};
+  const s = contextConfig.summary || {};
+  const p = contextConfig.passthrough || {};
+  document.getElementById("ctxMaxTurns").value = t.max_history_turns ?? "";
+  document.getElementById("ctxMaxTokens").value = t.max_history_tokens ?? "";
+  document.getElementById("ctxReserve").value = t.reserve_response_tokens ?? "";
+  document.getElementById("ctxKeepHead").value = t.keep_head_turns ?? 4;
+  document.getElementById("ctxTrigTurns").value = s.trigger_turns ?? "";
+  document.getElementById("ctxTrigTokens").value = s.trigger_tokens ?? "";
+  document.getElementById("ctxKeepRecent").value = s.keep_recent_turns ?? "";
+  document.getElementById("ctxSumRole").value = s.summary_role || "system";
+  document.getElementById("ctxFreeze").checked = s.freeze !== false;
+  document.getElementById("ctxExcludeMode").value = p.exclude_mode || "annotate";
+  renderBackendProfile(def.backend_profile);
+  toggleCtxPanels();
+  setCtxStatus("");
+}
+function renderBackendProfile(p) {
+  const box = document.getElementById("backendProfileBox");
+  if (!box) return;
+  if (!p || !p.backend) { box.textContent = "未获取到后端档案（按严格前缀保守处理）。"; return; }
+  const mode = { retrieval: "检索式复用", slot_prefix: "slot 级严格前缀", strict_prefix: "严格前缀" }[p.match_mode] || p.match_mode;
+  box.innerHTML = "";
+  const rows = [
+    ["后端", (p.label || p.backend) + "（" + p.backend + "）"],
+    ["匹配语义", mode],
+    ["缓存作用域", p.scope || "unknown"],
+    ["上下文窗口", p.max_context ? Number(p.max_context).toLocaleString() + " token" : "未暴露（可用 config.json 覆盖）"],
+    ["并发槽位", p.total_slots == null ? "未知" : String(p.total_slots)],
+    ["推荐策略", p.recommended_strategy || "passthrough"],
+    ["置信度", p.confidence || "low"],
+    ["判定依据", p.reason || "—"],
+  ];
+  rows.forEach(([k, v]) => {
+    const d = document.createElement("div");
+    d.textContent = k + "：" + v;
+    box.appendChild(d);
+  });
+}
+function toggleCtxPanels() {
+  const s = document.getElementById("ctxStrategy").value;
+  document.getElementById("summaryCfg").style.display = s === "summary" ? "flex" : "none";
+  document.getElementById("truncateCfg").style.display = s === "truncate" ? "flex" : "none";
+  const p = document.getElementById("passthroughCfg");
+  if (p) p.style.display = s === "passthrough" ? "flex" : "none";
+  const a = document.getElementById("autoCfg");
+  if (a) a.style.display = s === "auto" ? "flex" : "none";
+}
+function readCtxInputs() {
+  const num = (id) => {
+    const el = document.getElementById(id);
+    if (!el) return 0;
+    const v = el.value.trim();
+    const n = Number(v);
+    return v === "" || isNaN(n) ? 0 : n;
+  };
+  return {
+    strategy: document.getElementById("ctxStrategy").value,
+    passthrough: {
+      exclude_mode: document.getElementById("ctxExcludeMode").value,
+    },
+    truncate: {
+      max_history_turns: num("ctxMaxTurns"),
+      max_history_tokens: num("ctxMaxTokens"),
+      reserve_response_tokens: num("ctxReserve"),
+      keep_head_turns: num("ctxKeepHead"),
+    },
+    summary: {
+      trigger_turns: num("ctxTrigTurns"),
+      trigger_tokens: num("ctxTrigTokens"),
+      keep_recent_turns: num("ctxKeepRecent"),
+      summary_role: document.getElementById("ctxSumRole").value,
+      freeze: document.getElementById("ctxFreeze").checked,
+    },
+  };
+}
+function saveContextConfig() {
+  contextConfig = readCtxInputs();
+  localStorage.setItem(CTX_KEY, JSON.stringify(contextConfig));
+  setCtxStatus("✓ 已保存（本浏览器生效，下次对话起生效）", true);
+}
+async function resetContextConfig() {
+  const def = await getServerConfig();
+  const srvCtx = def.context || { strategy: "passthrough", truncate: {}, summary: {} };
+  contextConfig = JSON.parse(JSON.stringify(srvCtx));
+  localStorage.removeItem(CTX_KEY);
+  await loadContextConfig();
+  setCtxStatus("✓ 已恢复服务端默认", true);
+}
+
+// ===================== 侧边栏（移动端抽屉） =====================
+function openSidebar() {
+  document.getElementById("sidebar").classList.add("open");
+  document.getElementById("mask").classList.add("show");
+}
+function closeSidebar() {
+  document.getElementById("sidebar").classList.remove("open");
+  document.getElementById("mask").classList.remove("show");
+}
+
+// ===================== 设置弹框（左下角「⚙ 设置」打开） =====================
+// 左侧目录只保留会话；所有配置项集中在弹框内，按左侧分类标签切换右侧面板。
+// 各面板内部容器 id（grp-*）保持不变，原有表单逻辑与事件绑定无需改动。
+let settingsPane = "model";
+
+function switchSettingsPane(paneId) {
+  const panes = document.querySelectorAll(".settings-pane");
+  let found = false;
+  panes.forEach(p => {
+    const on = p.dataset.pane === paneId;
+    if (on) found = true;
+    p.classList.toggle("active", on);
+  });
+  if (!found) return;
+  settingsPane = paneId;
+  document.querySelectorAll(".settings-tab").forEach(t => {
+    t.classList.toggle("active", t.dataset.pane === paneId);
+  });
+  const box = document.getElementById("settingsPanes");
+  if (box) box.scrollTop = 0;
+  // Skills 跟工作空间走：每次切进该 pane 都按 currentProject 重新拉一次，
+  // 避免切换工作空间后还显示上一个空间的技能（其它 pane 是启动时预加载的）。
+  if (paneId === "skills" && typeof loadSkills === "function") loadSkills();
+}
+
+function openSettings(paneId) {
+  closeSidebar();  // 移动端先收起会话抽屉，避免两层遮罩叠加
+  const overlay = document.getElementById("settingsOverlay");
+  if (!overlay) return;
+  switchSettingsPane(paneId || settingsPane);  // 不带参数打开时停留在上次的分类
+  overlay.classList.add("open");
+  const btn = document.getElementById("settingsClose");
+  if (btn) btn.focus();
+}
+
+function closeSettings() {
+  const overlay = document.getElementById("settingsOverlay");
+  if (overlay) overlay.classList.remove("open");
+}
+
+document.querySelectorAll(".settings-tab").forEach(t => {
+  t.addEventListener("click", () => switchSettingsPane(t.dataset.pane));
+});
+// 桌面端在侧栏底部（左下角），窄屏另有左下角圆形浮标
+["settingsFab", "settingsFabMobile"].forEach(id => {
+  const btn = document.getElementById(id);
+  if (btn) btn.addEventListener("click", () => openSettings());
+});
+document.getElementById("settingsClose").addEventListener("click", closeSettings);
+document.getElementById("settingsOverlay").addEventListener("click", (e) => {
+  if (e.target.id === "settingsOverlay") closeSettings();  // 只响应遮罩空白处
+});
+document.addEventListener("keydown", (e) => {
+  const ov = document.getElementById("settingsOverlay");
+  if (e.key === "Escape" && ov && ov.classList.contains("open")) closeSettings();
+});
+
+// ===================== 目录：工作空间权限设置区 =====================
+// 对齐 Claude Code：工作空间根 + 子树自动可写，只有工作空间之外的目录才需要
+// 显式授权（additionalDirectories）；读写分离、规则优先级与权限模式在全局
+// permissions 段。保存时分别写 .dsone/settings.json 与 config.json。
+async function loadWorkspaceSettings() {
+  const wrap = document.getElementById("grp-ws-settings");
+  const hint = document.getElementById("wsSettingsHint");
+  if (hint) hint.remove();
+  if (!wrap) return;
+  if (!currentProject) {
+    wrap.appendChild(el("p", "hint", "尚未选择工作空间，无法加载设置"));
+    return;
+  }
+  let settings = {}, perm = {};
+  try {
+    const [a, b] = await Promise.all([
+      fetch("/api/workspace_settings?path=" + encodeURIComponent(currentProject.path))
+        .then(r => r.json()),
+      fetch("/api/config").then(r => r.json()),
+    ]);
+    settings = (a && a.settings) || {};
+    perm = (b && b.permissions) || {};
+  } catch (e) {
+    wrap.appendChild(el("p", "hint", "加载失败：" + e.message));
+    return;
+  }
+  wrap.querySelectorAll(".ws-settings-card").forEach((n) => n.remove());
+
+  const card = el("div", "ws-settings-card cfg-card");
+  const head = el("div", "tool-cfg-head cfg-card-toggle");
+  head.appendChild(el("span", "cfg-card-chev", "▸"));
+  head.appendChild(el("span", "tool-cfg-name", "目录权限（工作空间边界）"));
+  const status = el("span", "tool-cfg-status");
+  const saveBtn = el("button", "btn primary tool-cfg-save", "保存");
+  head.appendChild(status);
+  head.appendChild(saveBtn);
+  card.appendChild(head);
+
+  const body = el("div", "cfg-card-body");
+  body.appendChild(el("p", "hint",
+    "对齐 Claude Code：当前工作空间及其所有子文件夹自动可写，不需要逐层添加。" +
+    "只有工作空间之外的目录才需在下方显式授权，授权父目录即覆盖其所有子目录。" +
+    "只读引用（JDK、Maven、命令参数）不再被当成写目标连坐拒绝。"));
+  body.appendChild(el("div", "hint", "自动可写：" + (currentProject.path || "当前工作空间")));
+
+  const lines = (v) => (Array.isArray(v) ? v : []).map(String);
+  const mkArea = (label, value, rows) => {
+    const box = el("div", "perm-field");
+    box.appendChild(el("div", "hint", label));
+    const ta = document.createElement("textarea");
+    ta.className = "tool-param-input tool-param-area";
+    ta.rows = rows || 3;
+    ta.value = value.join("\n");
+    box.appendChild(ta);
+    body.appendChild(box);
+    return ta;
+  };
+
+  const extra = [...new Set([
+    ...lines(settings.additionalDirectories), ...lines(settings.allowed_roots),
+  ])].filter(Boolean);
+  const extraArea = mkArea("额外可写目录（每行一个绝对路径，保存在本工作空间）", extra, 4);
+
+  const modeBox = el("div", "perm-field");
+  modeBox.appendChild(el("div", "hint", "权限模式（全局，对应 permissions.defaultMode）"));
+  const modeSel = document.createElement("select");
+  modeSel.className = "tool-param-input";
+  [["acceptEdits", "acceptEdits（推荐）：工作空间内写自动放行，越界先询问"],
+   ["manual", "manual：所有写操作都先询问"],
+   ["dontAsk", "dontAsk：需要询问的一律直接拒绝"],
+   ["bypassPermissions", "bypassPermissions：除 deny 外全部放行（慎用）"]]
+    .forEach(([v, label]) => {
+      const o = document.createElement("option");
+      o.value = v; o.textContent = label;
+      modeSel.appendChild(o);
+    });
+  modeSel.value = perm.defaultMode || "acceptEdits";
+  modeBox.appendChild(modeSel);
+  body.appendChild(modeBox);
+
+  const fs = perm.filesystem || {};
+  const mkSelect = (label, value, options) => {
+    const box = el("div", "perm-field");
+    box.appendChild(el("div", "hint", label));
+    const sel = document.createElement("select");
+    sel.className = "tool-param-input";
+    options.forEach(([v, text]) => {
+      const o = document.createElement("option");
+      o.value = v; o.textContent = text;
+      sel.appendChild(o);
+    });
+    sel.value = value || options[0][0];
+    box.appendChild(sel);
+    body.appendChild(box);
+    return sel;
+  };
+  const secOpts = [
+    ["log", "log（推荐）：只记审计日志，不改行为"],
+    ["off", "off：不检查"],
+    ["ask", "ask：命中时先询问"],
+    ["deny", "deny：命中即拒绝"],
+  ];
+  const readModeSel = mkSelect("工作空间外的读取（filesystem.readMode）",
+    fs.readMode || "log", secOpts);
+  const opaqueSel = mkSelect(
+    "不透明命令：python -c / pip / curl / git 等（opaqueCommands.mode）",
+    (perm.opaqueCommands || {}).mode || "log", secOpts);
+  const readRootsArea = mkArea("严格读模式额外可读根（readRoots，每行一条）", lines(fs.readRoots), 2);
+  const allowArea = mkArea("allow 规则（每行一条，如 Bash(git status:*)）", lines(perm.allow), 2);
+  const askArea = mkArea("ask 规则（命中时先询问）", lines(perm.ask), 2);
+  const denyArea = mkArea("deny 规则（优先级最高，命中即拒绝）", lines(perm.deny), 2);
+  const denyWriteArea = mkArea("禁止写入的路径 / glob（denyWrite）", lines(fs.denyWrite), 2);
+  const denyReadArea = mkArea("禁止读取的路径 / glob（denyRead）", lines(fs.denyRead), 2);
+  body.appendChild(el("div", "hint",
+    "规则优先级：deny > ask > allow。另有不可配置的危险动词硬拒绝（format / diskpart / del /s / icacls 等）作为纵深防御；以上均为应用层预检，不是 OS 级沙箱。配置写入全局 config.json。"));
+  card.appendChild(body);
+
+  if (_cfgOpenCards.wssettings.has("main")) card.classList.add("expanded");
+  head.addEventListener("click", () => {
+    if (card.classList.toggle("expanded")) _cfgOpenCards.wssettings.add("main");
+    else _cfgOpenCards.wssettings.delete("main");
+  });
+
+  // 保存：工作空间级额外目录 + 全局权限模式/规则，两处都成功才算成功
+  saveBtn.addEventListener("click", async (e) => {
+    e.stopPropagation();
+    saveBtn.disabled = true;
+    status.textContent = "保存中…";
+    status.className = "tool-cfg-status";
+    const vals = (ta) => ta.value.split("\n").map(s => s.trim()).filter(Boolean);
+    try {
+      const r1 = await fetch("/api/workspace_settings", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          workspace: currentProject.path,
+          settings: { additionalDirectories: vals(extraArea) },
+        }),
+      });
+      const d1 = await r1.json().catch(() => ({}));
+      if (!r1.ok || d1.ok === false) throw new Error(d1.error || "工作空间设置保存失败");
+      const r2 = await fetch("/api/permissions", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ permissions: {
+          defaultMode: modeSel.value,
+          allow: vals(allowArea), ask: vals(askArea), deny: vals(denyArea),
+          filesystem: {
+            denyWrite: vals(denyWriteArea), denyRead: vals(denyReadArea),
+            readMode: readModeSel.value, readRoots: vals(readRootsArea),
+          },
+          opaqueCommands: { mode: opaqueSel.value },
+        } }),
+      });
+      const d2 = await r2.json().catch(() => ({}));
+      if (!r2.ok || d2.ok === false) throw new Error(d2.error || "权限配置保存失败");
+      status.textContent = "✓ 已保存（本工作空间 + 全局权限）";
+      status.className = "tool-cfg-status ok";
+    } catch (err) {
+      status.textContent = "✗ " + err.message;
+      status.className = "tool-cfg-status bad";
+    } finally {
+      saveBtn.disabled = false;
+    }
+  });
+
+  wrap.appendChild(card);
+}
+
+// ===================== 上下文：逐条开关的持久化 =====================
+// 例行持久化一律走 merge=true（按 message id 与磁盘去重合并追加）：
+// 同会话并行任务各自只追加自己的新消息，不会把并发对方的消息覆盖丢失。
+async function persistContext() {
+  if (!currentProject) return;
+  try {
+    await fetch("/api/context", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ workspace: currentProject.path, messages, merge: true }),
+    });
+  } catch (e) { /* 后台静默保存，失败不阻断交互 */ }
+}
+// 主动“写入/清空”类操作走覆盖写（merge=false）：用户清空后旧消息不得残留
+async function persistContextOverwrite() {
+  if (!currentProject) return;
+  try {
+    await fetch("/api/context", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ workspace: currentProject.path, messages, merge: false }),
+    });
+  } catch (e) { /* 后台静默保存，失败不阻断交互 */ }
+}
+
+// “清空上下文”：将全部历史标记为“不带入下次上下文”（保留显示与存档）
+async function clearContextFlags() {
+  if (busy) return;
+  if (!confirm("将全部历史对话标记为“不带入下次上下文”（仍保留显示与存档）。继续？")) return;
+  for (const m of messages) {
+    if (m.role !== "system") m.include_in_context = false;
+  }
+  renderMessages(messages);
+  await persistContextOverwrite();
+  toast("已标记全部历史不带入上下文");
+}
+
+// “清空”（会话窗清空按钮）：归档当前上下文为 context-history-时间戳，并新建对话
+async function clearConversation() {
+  if (busy) return;
+  if (!confirm("将当前对话归档为新文件（context-history-时间戳）并新建对话。继续？")) return;
+  abortActiveStreams();   // 归档即新会话，旧流不得继续写页面或落盘
+  if (currentProject) {
+    try {
+      const data = await (await fetch("/api/context/archive", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ workspace: currentProject.path }),
+      })).json();
+      if (data.error) { toast(data.error); return; }
+      currentSessionId = data.session_id;
+      toast("已归档：" + data.archived_to);
+    } catch (e) { toast("归档失败：" + e.message); }
+  }
+  messages = [{ id: SYSTEM_MSG_ID, role: "system", content: SYSTEM_PROMPT, include_in_context: true }];
+  logEl.innerHTML = "";
+  typingEl.textContent = "";
+  typingEl.title = "";
+  // 归档 / 清空会话：空闲时一并清掉上一个会话的命中率与速度，避免残留
+  if (tasks.size === 0 && !taskBusy) { lastUsage = null; resetLive(); }
+  renderMessages(messages);
+}
+
+// ===================== 任务分解执行（拆分成任务执行） =====================
+function setTaskStatus(t) {
+  const s = document.getElementById("taskStatus");
+  if (s) s.textContent = t || "";
+}
+
+// ---------- 任务执行状态：两条路径共用的单一数据源 ----------
+// 手动拆分（planTasks → /api/tasks）与 Agent 自动拆分（run_tasks → /api/chat）
+// 的事件最终都汇入 handleTaskChunk 消费 task_start / task_done / error——
+// 用这一份统计派生任务抽屉的状态行，避免两条路径各写一套收尾文案、
+// 互相覆盖或漏更新（实测漏更新：agent 路径曾永远停在"执行中…"，
+// 模式徽标也被 applyTaskModeUI 覆盖回"待规划"）。
+const taskRunStats = { total: 0, done: 0, stopped: 0, failed: 0, truncated: 0 };
+const taskRunCounted = new Set();  // 已计入终态的 task_index（error + 兜底 task_done 不重复计）
+
+function resetTaskRunStats(total) {
+  taskRunStats.total = total || 0;
+  taskRunStats.done = 0; taskRunStats.stopped = 0;
+  taskRunStats.failed = 0; taskRunStats.truncated = 0;
+  taskRunCounted.clear();
+}
+
+// 汇总文案：未完成 → 进度；全部进入终态 → 分类计数
+function taskRunSummary(interrupted) {
+  const t = taskRunStats;
+  if (!t.total) return "";
+  const finished = t.done + t.stopped + t.failed;
+  if (interrupted && finished < t.total) return "⏸ 已中断（" + finished + "/" + t.total + "）";
+  if (finished < t.total) return "执行中…（" + finished + "/" + t.total + "）";
+  const parts = [];
+  if (t.done) parts.push("✓ " + t.done + " 个完成");
+  if (t.truncated) parts.push("⚠ " + t.truncated + " 个截断");
+  if (t.stopped) parts.push("⏸ " + t.stopped + " 个停止");
+  if (t.failed) parts.push("✗ " + t.failed + " 个失败");
+  return parts.join(" · ") || "✓ 全部完成";
+}
+
+// task_done / error 收尾时调用：计入终态并刷新状态行（同索引只计一次）
+function countTaskFinish(i, kind, truncated) {
+  if (i == null || taskRunCounted.has(i)) return;
+  taskRunCounted.add(i);
+  if (kind === "stopped") taskRunStats.stopped++;
+  else if (kind === "failed") taskRunStats.failed++;
+  else taskRunStats.done++;
+  if (truncated) taskRunStats.truncated++;
+  setTaskStatus(taskRunSummary());
+  updateSubtaskBar();
+}
+// 右侧抽屉：显示 / 隐藏 / 切换
+function showTaskDrawer() { document.getElementById("taskDrawer").classList.add("open"); }
+function hideTaskDrawer() { document.getElementById("taskDrawer").classList.remove("open"); }
+function toggleTaskDrawer() { document.getElementById("taskDrawer").classList.toggle("open"); }
+
+// 按开关调整抽屉形态：
+//   confirmBefore=true  → 显示勾选/执行操作条（用户先在面板里选任务）
+//   confirmBefore=false → 隐藏操作条（全自动，面板仅展示任务链与完成状态）
+function applyTaskModeUI(confirmBefore) {
+  const actions = document.getElementById("taskActions");
+  if (actions) actions.hidden = !confirmBefore;
+  const mode = document.getElementById("taskMode");
+  // 具体是串行还是含并行批次，由 renderTaskList 根据 group 分布实时标注
+  if (mode) mode.textContent = "待规划";
+}
+
+// 第一步：把当前输入拆成多个子任务（调用 /api/plan）
+//   - 开关“执行前确认”开启：弹面板，用户勾选后再执行（默认）；
+//   - 开关关闭：拆分后直接自动执行全部任务，不弹面板。
+async function planTasks() {
+  const text = inputEl.value.trim();
+  if (!text || busy || taskBusy || planning) return;
+  planning = true;
+  inputEl.value = "";
+  autoGrow();
+  const confirmBefore = document.getElementById("taskConfirm").checked;
+
+  // 抽屉立即展示：顶部原始需求 + 规划中占位，并按模式调整 UI
+  document.getElementById("taskReq").textContent = text;
+  document.getElementById("taskList").innerHTML = '<div class="task-desc">规划中…</div>';
+  showTaskDrawer();
+  applyTaskModeUI(confirmBefore);
+  setTaskStatus("正在规划任务…");
+
+  try {
+    const data = await (await fetch("/api/plan", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        prompt: text, messages,
+        model: modelConfig ? modelConfig.model_id : undefined,
+        api_base: modelConfig ? modelConfig.api_base : undefined,
+        api_key: modelConfig ? modelConfig.api_key : undefined,
+      }),
+    })).json();
+
+    if (data.error || !data.ok) {
+      alert(data.error || "规划失败");
+      hideTaskDrawer();
+      return;
+    }
+
+    if (confirmBefore) {
+      renderTaskList(data.tasks || [], true);
+      setTaskStatus("共 " + (data.tasks || []).length + " 个任务，选择后执行");
+    } else {
+      // 全自动：无任务则提示并收起，否则渲染任务链后直接执行全部
+      if (!(data.tasks || []).length) {
+        hideTaskDrawer(); toast("未规划出可执行的任务"); return;
+      }
+      renderTaskList(data.tasks, false);
+      await executeTasks(data.tasks, text);
+    }
+  } catch (e) {
+    alert("规划失败：" + e.message);
+    hideTaskDrawer();
+  } finally {
+    planning = false;
+  }
+}
+
+// 渲染任务链：任务卡之间用“↓ 串行”连接器表示依次执行；每张卡右上角为完成状态徽标。
+// confirmMode=true 时提供勾选框（供用户在执行前选择要跑哪些任务）。
+// 构建单个任务节点卡（右上角为完成状态徽标）
+function buildTaskCard(t, i, confirmMode) {
+  const card = el("div", "task-card" + (confirmMode ? "" : " nocb"));
+  const hr = el("div", "task-head-row");
+  if (confirmMode) {
+    const cb = document.createElement("input");
+    cb.type = "checkbox"; cb.checked = true; cb.dataset.idx = String(i);
+    hr.appendChild(cb);
+  }
+  hr.appendChild(el("span", "task-title", (i + 1) + ". " + (t.title || "")));
+  hr.appendChild(el("span", "task-status", "待执行"));
+  card.appendChild(hr);
+  card.appendChild(el("div", "task-desc", t.instruction || ""));
+  return card;
+}
+
+// 刷新顶部“执行方式”徽标：有并行批次就显示并行批数量
+function updateModeLabel(lanes) {
+  const modeEl = document.getElementById("taskMode");
+  if (!modeEl) return;
+  const pc = lanes.filter(l => l.items.length > 1).length;
+  modeEl.textContent = pc ? ("并行批 ×" + pc) : "全串行";
+}
+
+// 渲染成流程图：按 group（执行批次）分层，
+// 单任务批次 = 串行链（上下箭头相连）；多任务批次 = 并行分支（左右并排，之后汇聚继续）。
+function renderTaskList(tasks, confirmMode) {
+  currentPlanTasks = tasks;
+  const list = document.getElementById("taskList");
+  list.innerHTML = "";
+  taskCards = {}; // 按“整体任务清单索引”建立映射，供状态更新定位节点
+
+  // 聚成批次（后端已按 group 升序排好，相邻同 group 即同一批）
+  const lanes = [];
+  tasks.forEach((t, i) => {
+    const g = t.group || 1;
+    if (!lanes.length || lanes[lanes.length - 1].group !== g) lanes.push({ group: g, items: [] });
+    lanes[lanes.length - 1].items.push({ t, i });
+  });
+
+  lanes.forEach((lane, li) => {
+    if (li > 0) {
+      const prevParallel = lanes[li - 1].items.length > 1;
+      const arrow = el("div", "flow-arrow");
+      arrow.appendChild(el("span", "flow-arrow-icon", "↓"));
+      arrow.appendChild(el("span", null, prevParallel ? "汇聚后继续" : "下一步"));
+      list.appendChild(arrow);
+    }
+    const laneEl = el("div", "flow-lane" + (lane.items.length > 1 ? " parallel" : ""));
+    const head = el("div", "lane-head");
+    head.appendChild(el("span", "lane-idx", "第 " + lane.group + " 批"));
+    head.appendChild(el("span", "lane-tag",
+      lane.items.length > 1 ? ("并行 ×" + lane.items.length) : "串行"));
+    laneEl.appendChild(head);
+
+    const row = el("div", "lane-nodes");
+    lane.items.forEach(({ t, i }) => {
+      const card = buildTaskCard(t, i, confirmMode);
+      row.appendChild(card);
+      taskCards[i] = card; // 全自动模式下后端下发整体任务索引，可直接命中节点
+    });
+    laneEl.appendChild(row);
+    list.appendChild(laneEl);
+  });
+
+  updateModeLabel(lanes);
+}
+
+// 执行期间禁用面板内的「选择 / 执行」控件，避免重复触发或中途改动执行集。
+// 注意：禁用的是表单控件本身，不影响已渲染任务项的状态展示与实时刷新。
+function setTaskActionsEnabled(enabled) {
+  ["taskRun", "taskAll", "taskNone", "planBtn"].forEach(id => {
+    const b = document.getElementById(id);
+    if (b) b.disabled = !enabled;
+  });
+  document.querySelectorAll("#taskList input[type=checkbox]").forEach(c => {
+    c.disabled = !enabled;
+  });
+}
+
+// 第二步（面板模式）：从勾选的任务构建执行清单，交给 executeTasks
+async function runSelectedTasks() {
+  if (taskBusy || busy) { toast("任务正在执行中，请等待完成或点击“停止”中断"); return; }
+  const cbs = [...document.querySelectorAll("#taskList input[type=checkbox]")];
+  const sel = cbs.filter(c => c.checked);
+  if (!sel.length) { toast("请至少选择一个任务"); return; }
+
+  const execTasks = [];
+  taskCards = {};
+  sel.forEach((cb, k) => {
+    const i = Number(cb.dataset.idx);
+    execTasks.push(currentPlanTasks[i]);
+    taskCards[k] = cb.closest(".task-card");
+  });
+  const promptText = document.getElementById("taskReq").textContent;
+  await executeTasks(execTasks, promptText);
+}
+
+// 真正的执行循环（SSE 流式）：runSelectedTasks（面板勾选）与 planTasks（全自动）共用
+async function executeTasks(execTasks, promptText) {
+  if (taskBusy || busy) { toast("任务正在执行中，请等待完成或点击“停止”中断"); return; }
+  if (!execTasks || !execTasks.length) { toast("没有可执行的任务"); return; }
+  const priorMessages = messages.slice(); // 快照：已有对话（不含本次需求），发给后端作为执行上下文
+
+  taskBusy = true; busy = true; setBusyUI(true);
+  setTaskActionsEnabled(false); // 执行中：禁止再勾选 / 再点执行
+  taskBubbles = {}; taskAcc = {}; taskGroupBlocks = {}; taskCols = {};
+  taskGroupHolder = null;   // 手动 /api/tasks 路径没有父气泡，分栏块按普通顺序直接进会话流
+  currentExecTasks = Array.isArray(execTasks) ? execTasks : [];
+  controller = new AbortController();
+  currentReqId = (crypto.randomUUID && crypto.randomUUID()) || String(Date.now());
+  resetLive();          // /api/tasks 拆分执行同样走实时指标
+  renderLiveStatus();   // taskBusy 已置 true：显示「等待首 token」+ 上轮命中率
+  resetTaskRunStats(currentExecTasks.length);
+  setTaskStatus("任务执行中…");
+
+  // 本地把原始需求渲染成一条 user 消息（后端也会将其作为首个 user 轮次）
+  const promptMsg = { id: newId(), role: "user", content: promptText, include_in_context: true };
+  messages.push(promptMsg);
+  addMessage("user", promptText, promptMsg);
+
+  try {
+    const resp = await fetch("/api/tasks", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Request-Id": currentReqId },
+      body: JSON.stringify({
+        prompt: promptText,
+        tasks: execTasks,
+        messages: priorMessages, // 不含本次需求的已有对话快照
+        workspace: currentProject ? currentProject.path : null,
+        project: currentProject ? currentProject.path : null,
+        session: currentSession ? currentSession.id : null,
+        // max_tokens 必须 ≥1；用户若输入 0（非法）回落默认 10240，避免把 0 发给模型报错。
+        // temperature 的 0 是合法「确定性」设定，不能用 || 吞掉（见 readNum）。
+        max_tokens: readNum("maxTokens", DEFAULT_MAX_TOKENS) || DEFAULT_MAX_TOKENS,
+        temperature: readNum("temperature", 0.7),
+        model: modelConfig ? modelConfig.model_id : undefined,
+        api_base: modelConfig ? modelConfig.api_base : undefined,
+        api_key: modelConfig ? modelConfig.api_key : undefined,
+        context_config: contextConfig || undefined,
+      }),
+      signal: controller.signal,
+    });
+    if (!resp.ok) throw new Error("HTTP " + resp.status);
+    const reader = resp.body.getReader();
+    const decoder = new TextDecoder();
+    let buf = "";
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      buf += decoder.decode(value, { stream: true });
+      let idx;
+      while ((idx = buf.indexOf("\n\n")) !== -1) {
+        const block = buf.slice(0, idx);
+        buf = buf.slice(idx + 2);
+        handleTaskBlock(block);
+      }
+    }
+    if (buf.trim()) handleTaskBlock(buf);
+  } catch (e) {
+    if (e.name === "AbortError") {
+      typingEl.textContent = "⏸ 已停止"; setTaskStatus("⏸ 已停止");
+    } else {
+      typingEl.textContent = "⚠️ 出错"; setTaskStatus("⚠️ " + e.message);
+    }
+  } finally {
+    taskBusy = false; busy = false; setBusyUI(false);
+    finishLiveIfIdle();          // 冻结本轮平均输出速度，停掉刷新定时器
+    setTaskActionsEnabled(true); // 恢复勾选 / 执行按钮可用
+    // 无论正常结束还是被中断，移除所有残留的任务专属停止按钮
+    Object.values(taskStopBtns).forEach(b => { if (b) b.remove(); });
+    taskStopBtns = {};
+    // 任务结果已通过引用写入 messages，统一持久化一次
+    await persistContext();
+    if (!/停止|出错/.test(typingEl.textContent)) {
+      typingEl.textContent = "✓ 任务完成" + statusMetricsSuffix();
+      typingEl.title = liveStatusTitle();
+      setTaskStatus(taskRunSummary() || "✓ 任务完成");
+    } else {
+      // 中断 / 出错：用统计给出“完成了几个 / 共几个”，比单一文案信息量大
+      setTaskStatus(taskRunSummary(true));
+    }
+    scrollToBottom();
+  }
+}
+
+function handleTaskBlock(block) {
+  const line = block.split("\n").find(l => l.startsWith("data:"));
+  if (!line) return;
+  let obj;
+  try { obj = JSON.parse(line.slice(5).trim()); } catch { return; }
+  handleTaskChunk(obj);
+}
+
+// 构造一个“并行任务分栏列”：标题 + 状态 + 用户指令 + AI 回答 + 操作（保存 / 带入上下文）。
+// opts: { title, status, statusClass, stop }
+// 返回 column DOM，并挂 col._body（AI 回答气泡）/ col._status（状态徽标）便于后续更新。
+function buildTaskCol(instruction, aMsg, opts = {}) {
+  const col = el("div", "task-col");
+  const head = el("div", "task-col-head");
+  head.appendChild(el("span", "task-col-title", opts.title || "任务"));
+  const status = el("span", "task-col-status", opts.status || "");
+  if (opts.statusClass) status.className = "task-col-status " + opts.statusClass;
+  head.appendChild(status);
+  if (opts.stop) {
+    const sb = el("button", "mini stop-task", "⏹ 停止");
+    sb.addEventListener("click", opts.stop);
+    head.appendChild(sb);
+  }
+  col.appendChild(head);
+  if (instruction) col.appendChild(el("div", "task-col-instr", instruction));
+  const body = el("div", "bubble task-col-body", "");
+  setBubble(body, aMsg.content || "");
+  col.appendChild(body);
+  const acts = el("div", "actions");
+  const saveBtn = el("button", "mini", "⤓ 保存");
+  saveBtn.addEventListener("click", () => saveProduct(aMsg.content, "产物_" + tsName() + ".md"));
+  acts.appendChild(saveBtn);
+  acts.appendChild(includeToggle(aMsg));
+  col.appendChild(acts);
+  col._body = body; col._status = status;
+  return col;
+}
+
+// ---------- 会话流里的「子任务明细」区 ----------
+// 一个容器包住本次拆分产生的全部分栏块，顶部标题条可整体折叠。
+// **默认收起**：执行期间会话流只占一行「⚡ 子任务明细 0/3 · 展开 ▾」，
+// 想看每个任务的实时分栏输出再点开（右侧抽屉里的任务链/分栏始终在看）。
+// 完成后同样保持收起，避免长会话被历史明细刷屏。
+function buildSubtaskHolder(taskCount) {
+  const holder = el("div", "tasks-holder collapsed");
+  const total = Number(taskCount) || 0;
+  const bar = el("div", "tasks-holder-bar");
+  bar.appendChild(el("span", "tasks-holder-title", "⚡ 子任务明细"));
+  bar.appendChild(el("span", "tasks-holder-count", total ? "0/" + total : ""));
+  const btn = el("button", "tasks-holder-toggle", "展开 ▾");
+  btn.type = "button";
+  bar.appendChild(btn);
+  // 整条可点（标题条本身），按钮点击不冒泡即可，避免和内部滚动冲突
+  bar.addEventListener("click", () => {
+    const collapsed = holder.classList.toggle("collapsed");
+    btn.textContent = collapsed ? "展开 ▾" : "收起 ▴";
+  });
+  holder.appendChild(bar);
+  return holder;
+}
+
+// 刷新标题条右侧计数（完成 / 停止 / 失败都算进入终态），与抽屉状态行同源
+function updateSubtaskBar() {
+  const holder = taskGroupHolder;
+  if (!holder) return;
+  const cnt = holder.querySelector(".tasks-holder-count");
+  const bar = holder.querySelector(".tasks-holder-bar");
+  if (!cnt || !bar) return;
+  const t = taskRunStats;
+  const finished = t.done + t.stopped + t.failed;
+  cnt.textContent = t.total ? (finished + "/" + t.total) : "";
+  bar.classList.toggle("all-done", t.total > 0 && finished >= t.total);
+}
+
+// Agent 自动拆分（run_tasks 工具）：模型判断需求可拆成多个子任务后，
+// 后端先下发本事件——前端据此在抽屉里画任务链、在会话里准备分栏执行环境，
+// 随后的 task_start/delta/task_done 等事件即按 task_index 分栏渲染。
+function handleTasksPlan(obj, bubble) {
+  const tasks = (obj.tasks || []).map(t => ({
+    title: t.title || "任务",
+    instruction: t.instruction || "",
+    group: (typeof t.group === "number" && t.group > 0) ? t.group : 1,
+  }));
+  if (!tasks.length) return;
+  // 与 executeTasks 相同的地基（只是触发方由“用户点拆分执行”变为“Agent 自主判断”）
+  currentExecTasks = tasks;
+  taskBubbles = {}; taskAcc = {}; taskGroupBlocks = {}; taskCols = {};
+  document.getElementById("taskReq").textContent = obj.prompt || "";
+  // 顺序有讲究：先 applyTaskModeUI（含把模式徽标复位），再 renderTaskList——
+  // 后者末尾的 updateModeLabel 会用真实的并行/串行批次覆盖徽标。若顺序反了
+  // （历史 bug），徽标会永远停在"待规划"。
+  applyTaskModeUI(false);
+  renderTaskList(tasks, false);  // 抽屉任务链（无勾选框：Agent 已决定执行全部）
+  showTaskDrawer();
+  resetTaskRunStats(tasks.length);
+  setTaskStatus("Agent 已拆分 " + tasks.length + " 个子任务，执行中…");
+  taskBusy = true;               // 阻止手动「拆分执行」重复触发
+  agentSplitReqId = obj.request_id || null;  // 分栏列单任务停止用
+
+  // —— 会话流里的顺序定位（在这一刻一次性定死，后续不再移动）——
+  // run_tasks 的 tool_call 事件早于本事件到达，工具卡片已插在父气泡行的 .col 里、
+  // 汇总气泡之前。把「过程区」容器插进同一个 .col、紧跟工具卡片之后（bubble 之前），
+  // 此后所有分栏块一律 append 进容器（见 handleTaskChunk），阅读顺序恒为：
+  //   用户提问 → ⚡ run_tasks 拆分卡片 → ⚡ 子任务明细 → 🤖 汇总答案
+  // 旧做法是把容器 append 到 logEl 顶层、再把父行整体挪到它之后 —— 明细区因此
+  // 排在 run_tasks 卡片**上方**（用户反馈的顺序问题），已修正。
+  const holder = buildSubtaskHolder(tasks.length);
+  taskGroupHolder = holder;
+  const parentRow = bubble && bubble.closest(".msg");
+  const col = bubble && bubble.parentElement;
+  if (col) {
+    col.insertBefore(holder, bubble);
+    if (parentRow) parentRow.classList.add("final-answer");
+  } else {
+    // 兜底：DOM 结构异常时仍退回顶层容器 + 父行置后，保证明细不丢
+    logEl.appendChild(holder);
+    if (parentRow) {
+      parentRow.classList.add("final-answer");
+      logEl.appendChild(parentRow);
+    }
+  }
+  scrollToBottom();
+}
+
+function handleTaskChunk(obj) {
+  // 对话日志：/api/tasks（拆分执行）路径的模型调用同样收入面板
+  if (obj.type === "llm_log") { applyLlmLogEntry(obj.entry, obj.task_index); return; }
+  if (obj.type === "workspace") {
+    if (obj.project_path) {
+      // 基于原对象浅拷贝，保留 external / system_prompt / files 等字段；
+      // 旧写法重建对象会丢掉 external，把外部工作空间误标成「默认位置」。
+      currentProject = Object.assign({}, currentProject || {}, {
+        id: obj.project, name: obj.project_name, path: obj.project_path,
+      });
+      localStorage.setItem("chat_project_path", currentProject.path);
+      loadWorkspaceSettings();
+    }
+    currentSession = obj.session
+      ? { id: obj.session, name: obj.session_name || obj.name }
+      : { id: obj.id, name: obj.name };
+    if (obj.session) localStorage.setItem("chat_session_id", obj.session);
+    updateSessionUI();
+  } else if (obj.type === "task_start") {
+    const i = obj.index;
+    const t = obj.task || {};
+    // 分组依据优先级：① 前端本次执行清单 currentExecTasks[i].group（最可靠，客户端自选分组）；
+    // ② 后端 task_start 回显的 group；③ 退化为 i+1（每任务独占一块，绝不串块）。
+    // 同一 group 的任务分栏并排展示；不同 group 各成一块（按批次先后出现）。
+    const _t = currentExecTasks[i];
+    const _gv = (_t && _t.group != null) ? _t.group : (t && t.group != null ? t.group : null);
+    const g = (typeof _gv === "number" && _gv > 0) ? _gv : (i + 1);
+    const card = taskCards[i];
+    if (card) {
+      card.classList.add("running");
+      const st = card.querySelector(".task-status");
+      if (st) { st.textContent = "执行中…"; st.className = "task-status running"; }
+    }
+    // 持久化用的消息仍按“用户指令 + AI 回答”成对写入 messages（保证上下文延续），
+    // 但渲染不走单列 .msg，而是按 group 汇总到同一个“分栏对话块”里左右并排（而非上下堆叠）。
+    // 消息 id 优先用后端下发的（user_msg_id / msg_id）：后端按同一批 id 落盘，
+    // 前端事后 persist 时按 id 合并去重，两边不会重复；子任务痕迹也按 msg_id 回放。
+    const uMsg = { id: obj.user_msg_id || newId(), role: "user", content: t.instruction || "", include_in_context: true, _group: g };
+    const aMsg = { id: obj.msg_id || newId(), role: "assistant", content: "", include_in_context: true, _group: g, _title: t.title };
+    messages.push(uMsg, aMsg);
+
+    // —— 渲染：按 group 归属到同一个分栏块 ——
+    let block = taskGroupBlocks[g];
+    if (!block) {
+      block = el("div", "msg tasks-group");
+      block.dataset.group = g;
+      block.appendChild(el("div", "avatar", "⚡"));
+      const colWrap = el("div", "col");
+      colWrap.style.flex = "1";
+      const split = el("div", "task-split");
+      colWrap.appendChild(split);
+      block.appendChild(colWrap);
+      // 放进「过程区」容器：它挂在父气泡行的 .col 内、run_tasks 卡片之后、
+      // 汇总气泡之前。直接 appendChild 到 logEl 会落到汇总之后（历史倒序 bug）。
+      (taskGroupHolder || logEl).appendChild(block);
+      taskGroupBlocks[g] = block;
+    }
+    const split = block.querySelector(".task-split");
+    const col = buildTaskCol(t.instruction || "", aMsg, {
+      title: t.title || ("任务 " + (i + 1)),
+      status: "执行中…", statusClass: "running",
+      // 该任务专属的「停止」按钮：只中断这一条任务（并行批次里其余任务不受影响）。
+      // 点击调 /api/cancel 带 task_index，后端仅置位该任务的停止信号。
+      // request_id 用 tasks_plan 下发的（本次 SSE 连接自己的）：并发多条对话时不会指错。
+      stop: () => {
+        fetch("/api/cancel", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ request_id: agentSplitReqId || currentReqId, task_index: i }),
+        }).then(() => {
+          // 该列内的后台化 bash 已被 kill_bash_by_task 杀掉，但不会有 tool_result
+          // 收尾，这里兜底把列内仍在运行态的 bash 卡片标成「已停止」
+          if (col && col._body) finalizeRunningBashCards(col._body);
+        }).catch(() => {});
+      },
+    });
+    split.appendChild(col);
+    taskBubbles[i] = col._body; taskAcc[i] = ""; col._body._msg = aMsg;
+    taskStopBtns[i] = col.querySelector(".stop-task");
+    taskCols[i] = col;
+    scrollToBottom();
+  } else if (obj.type === "delta") {
+    const i = obj.task_index;
+    taskAcc[i] = (taskAcc[i] || "") + obj.content;
+    noteDelta(obj.content);  // 子任务输出同样计入实时速度
+    const b = taskBubbles[i];
+    if (b) { setBubble(b, taskAcc[i]); if (b._msg) b._msg.content = taskAcc[i]; }
+    scrollToBottom();
+  } else if (obj.type === "delta_retract") {
+    // 子任务流式期间误按“答案”推送的文本（本轮实际发起了工具调用）：
+    // 从该分栏列的答案区撤回到列内思考块（仅当正好以它结尾才撤）
+    const i = obj.task_index;
+    const c = obj.content || "";
+    const cur = taskAcc[i] || "";
+    if (c && cur.endsWith(c)) {
+      taskAcc[i] = cur.slice(0, cur.length - c.length);
+      const b = taskBubbles[i];
+      if (b) { setBubble(b, taskAcc[i]); if (b._msg) b._msg.content = taskAcc[i]; }
+    }
+    // 无论 endsWith 是否成立都要收进思考块：分片边界不一致时
+    // 旧写法既不撤回也不累加，这段模型输出会在分栏里凭空消失。
+    if (c) {
+      const col = taskCols[i];
+      if (col) {
+        col._reasoning = (col._reasoning || "") + c;
+        updateReasoningBoxIn(col, col._reasoning);
+      }
+    }
+    scrollToBottom();
+  } else if (obj.type === "task_done") {
+    const i = obj.index;
+    const b = taskBubbles[i];
+    if (b && b._msg) { b._msg.content = obj.content || taskAcc[i] || ""; setBubble(b, b._msg.content); }
+    const card = taskCards[i];
+    if (card) {
+      card.classList.remove("running");
+      const stopped = obj.stopped === true;
+      card.classList.add(stopped ? "stopped" : "done");
+      const st = card.querySelector(".task-status");
+      if (st) { st.textContent = stopped ? "⏸ 已停止" : "✓ 完成"; st.className = "task-status " + (stopped ? "stopped" : "done"); }
+    }
+    // 同步更新分栏列状态
+    const col = taskCols[i];
+    if (col) {
+      const stopped = obj.stopped === true;
+      const truncated = obj.truncated === true;
+      col.classList.remove("running");
+      col.classList.add(stopped ? "stopped" : truncated ? "truncated" : "done");
+      const label = stopped ? "⏸ 已停止" : truncated ? "⚠️ 已截断" : "✓ 完成";
+      const cls = stopped ? "stopped" : truncated ? "truncated" : "done";
+      if (col._status) { col._status.textContent = label; col._status.className = "task-col-status " + cls; }
+      // 自动续写多轮后仍被 max_tokens 截断：给列内加一条可见提示，避免用户误以为输出完整
+      if (truncated && !col.querySelector(".task-trunc-note")) {
+        const note = el("div", "task-trunc-note",
+          "⚠️ 回答达到单次生成长度上限（max_tokens），自动续写 3 轮后仍未完，内容可能不完整。可在「采样参数」调大 max_tokens 后重试。");
+        col.appendChild(note);
+      }
+    }
+    // 该任务完成后移除其专属停止按钮（并行批次里其余任务仍可单独停）
+    if (taskStopBtns[i]) { taskStopBtns[i].remove(); delete taskStopBtns[i]; }
+    // 状态行统计（两条路径共用）：完成 / 停止 / 截断分类计数
+    countTaskFinish(i, obj.stopped === true ? "stopped" : "done", obj.truncated === true);
+  } else if (obj.type === "task_continue") {
+    // 后端自动续写中（上一条因 max_tokens 被截断）：列状态改为“续写中”，让用户知道还在继续
+    const col = taskCols[obj.task_index];
+    if (col && col._status) {
+      col.classList.remove("done", "truncated"); col.classList.add("running");
+      col._status.textContent = "续写中…（第 " + (obj.round || 1) + " 轮）";
+      col._status.className = "task-col-status running";
+    }
+  } else if (obj.type === "agent_continue") {
+    // 子任务内部（agent loop）最终答案被截断后的自动续写：与 task_continue 同效
+    const col = taskCols[obj.task_index];
+    if (col && col._status) {
+      col.classList.remove("done", "truncated"); col.classList.add("running");
+      col._status.textContent = "续写中…（第 " + (obj.round || 1) + " 轮）";
+      col._status.className = "task-col-status running";
+    }
+  } else if (obj.type === "reasoning") {
+    // 子任务的思考过程：折叠块展示在该分栏列内（与父任务气泡相互独立）
+    const col = taskCols[obj.task_index];
+    if (col) {
+      col._reasoning = (col._reasoning || "") + (obj.content || "");
+      updateReasoningBoxIn(col, col._reasoning);
+    }
+  } else if (obj.type === "tool_call") {
+    // 子任务内部的工具调用（如子任务自己跑 run_bash）：卡片渲染在分栏列内
+    addToolCallCardIn(taskCols[obj.task_index], obj);
+  } else if (obj.type === "tool_progress") {
+    updateToolProgressIn(taskCols[obj.task_index], obj);
+  } else if (obj.type === "approval_required") {
+    showApprovalIn(taskCols[obj.task_index], obj);
+  } else if (obj.type === "approval_resolved") {
+    resolveApprovalIn(taskCols[obj.task_index], obj);
+  } else if (obj.type === "tool_result") {
+    updateToolCallCardIn(taskCols[obj.task_index], obj);
+  } else if (obj.type === "file_diff") {
+    // 子任务内的文件改动：带 task_index，渲染进对应分栏列
+    addDiffCardIn(taskCols[obj.task_index], obj);
+  } else if (obj.type === "context") {
+    updateCtxBadge(obj);
+  } else if (obj.type === "usage") {
+    lastUsage = Object.assign({}, obj.usage || {});
+    if (live) live.hitReady = true;
+    renderLiveStatus();
+  } else if (obj.type === "error") {
+    typingEl.textContent = "⚠️ 出错"; setTaskStatus("⚠️ " + obj.message);
+    toast("执行出错：" + obj.message);
+    // 仅标记仍处于“执行中”的任务卡为失败；若带了 task_index 则只标那一条，
+    // 避免并行批次里正常的任务被误伤。
+    const list = obj.task_index != null ? [taskCards[obj.task_index]] : Object.values(taskCards);
+    list.forEach(c => {
+      if (!c || !c.classList.contains("running")) return;
+      c.classList.remove("running"); c.classList.add("failed");
+      const st = c.querySelector(".task-status");
+      if (st) { st.textContent = "⚠️ 失败"; st.className = "task-status failed"; }
+    });
+    // 同步标记分栏列（仅标仍处于“执行中”的，避免误伤并行批次里正常的任务）
+    const cols = obj.task_index != null ? [taskCols[obj.task_index]] : Object.values(taskCols);
+    cols.forEach(col => {
+      if (!col || !col.classList.contains("running")) return;
+      col.classList.remove("running"); col.classList.add("failed");
+      if (col._status) { col._status.textContent = "⚠️ 失败"; col._status.className = "task-col-status failed"; }
+    });
+    // 状态行统计：带 task_index 的错误只计这一条（未计过才计；
+    // agent 路径随后兜底补发的 task_done 不会重复计数）
+    if (obj.task_index != null) countTaskFinish(obj.task_index, "failed", false);
+  }
+  // type === "done" 由 finally 统一收尾
+}
+
+// ===================== 对话日志面板（查看实际与大模型的交互） =====================
+// 数据来源：
+//   1) SSE 实时事件 {"type":"llm_log","entry":{...}}（对话进行中，随流推送）；
+//   2) GET /api/llm_log（打开面板 / 点「刷新」时从服务端内存拉取，刷新页面后可回看）。
+// 仅存内存、不持久化。展示规则：最新请求在最上方；请求内按执行顺序
+// （第 1 轮 → 第 N 轮）画时间轴，🔁 = 本轮发起工具调用、带着结果进入下一轮。
+const llmLog = {
+  groups: new Map(),      // requestKey -> 请求组 {at, model, mode, prompt, status, context, rounds}
+  openCards: new Set(),   // 展开着的请求卡 key（重渲染后保持展开/收起）
+  openRounds: new Set(),  // 展开着的轮次 id（重渲染后保持展开/收起）
+  builtRounds: new Set(), // 已惰性构建过内容的轮次 id（重渲染时按最新数据重建）
+  max: 300,               // 服务端环形缓冲上限（GET /api/llm_log 返回）
+  loaded: false,
+};
+let llmLogSuppress = false;   // 批量加载快照时暂停逐条重渲染
+const LOG_PRE_MAX = 2400;     // 单个文本块默认展示长度，超出折叠 + “展开全文”
+const LOG_GROUPS_RENDER = 40; // 单次渲染的请求组上限，更早的折叠为一行提示
+
+function llmGroup(key) {
+  let g = llmLog.groups.get(key);
+  if (!g) {
+    g = { key: key, at: "", model: "", mode: "", prompt: "", status: "running",
+          context: null, tools: [], temperature: null, max_tokens: null,
+          rounds: [], roundById: new Map() };
+    llmLog.groups.set(key, g);
+  }
+  return g;
+}
+
+function llmRoundOf(g, entry, taskIndex) {
+  // 优先按 round_id 精确匹配；失败按“轮次号 + 任务号”找；再失败落到最后一轮兜底
+  let r = entry.round_id ? g.roundById.get(entry.round_id) : null;
+  if (!r && entry.round != null) {
+    for (let i = g.rounds.length - 1; i >= 0; i--) {
+      const x = g.rounds[i];
+      if (x.round === entry.round
+          && (x.taskIndex == null || x.taskIndex === taskIndex)) { r = x; break; }
+    }
+  }
+  if (!r) r = g.rounds[g.rounds.length - 1] || null;
+  if (!r) {
+    r = { id: "stub-" + (g.rounds.length + 1), round: entry.round || 1, taskIndex: taskIndex,
+          model: entry.model || g.model, params: {}, messages: [], response: null,
+          tools: [], at: entry.at || "", status: "running" };
+    g.rounds.push(r);
+    g.roundById.set(r.id, r);
+  }
+  return r;
+}
+
+function applyLlmLogEntry(entry, taskIndex) {
+  if (!entry || !entry.kind) return;
+  const ti = (taskIndex != null) ? taskIndex : entry.task_index;
+  if (entry.kind === "request") {
+    const g = llmGroup(entry.request_id || entry.id);
+    g.at = entry.at || g.at;
+    if (entry.model) g.model = entry.model;
+    if (entry.mode) g.mode = entry.mode;
+    if (entry.prompt) g.prompt = entry.prompt;
+    if (entry.tools) g.tools = entry.tools;
+    if (entry.temperature != null) g.temperature = entry.temperature;
+    if (entry.max_tokens != null) g.max_tokens = entry.max_tokens;
+    if (entry.cache_profile) g.cacheProfile = entry.cache_profile;
+    if (entry.identity) g.identity = entry.identity;
+    if (entry.strategy) g.strategyChosen = entry.strategy;
+    if (entry.strategy_reason) g.strategyReason = entry.strategy_reason;
+    g.status = "running";
+  } else if (entry.kind === "llm_call") {
+    const g = llmGroup(entry.request_id || entry.id);
+    const r = { id: entry.id, round: entry.round || 1, taskIndex: ti,
+                model: entry.model || g.model, params: entry.params || {},
+                messages: entry.messages || [], response: null, tools: [],
+                at: entry.at || "", status: "running" };
+    g.rounds.push(r);
+    g.roundById.set(entry.id, r);
+    g.status = "running";
+    // 实时对话中自动展开“正在跑”的最新一轮，便于直接看循环；用户收起后不打扰
+    if (!llmLogSuppress) llmLog.openRounds.add(r.id);
+  } else if (entry.kind === "llm_response") {
+    const g = llmGroup(entry.request_id || entry.id);
+    const r = llmRoundOf(g, entry, ti);
+    r.response = { content: entry.content || "", tool_calls: entry.tool_calls || [],
+                   finish_reason: entry.finish_reason || "",
+                   duration_ms: entry.duration_ms || 0, error: entry.error || "",
+                   note: (entry.extra && entry.extra.note) || "",
+                   cache: entry.cache || (entry.extra && entry.extra.cache) || null };
+    r.status = entry.error ? "failed" : "done";
+  } else if (entry.kind === "tool_exec") {
+    const g = llmGroup(entry.request_id || entry.id);
+    const r = llmRoundOf(g, entry, ti);
+    let t = null;
+    for (const x of r.tools) { if (x.call_id === entry.call_id) { t = x; break; } }
+    if (!t) { t = { call_id: entry.call_id }; r.tools.push(t); }
+    Object.assign(t, entry);  // running → done/failed 都是整条覆盖，字段最全
+  } else if (entry.kind === "context") {
+    llmGroup(entry.request_id || entry.id).context = entry.info || null;
+  } else if (entry.kind === "agent_end") {
+    llmGroup(entry.request_id || entry.id).status = entry.reason || "completed";
+  }
+  if (!llmLogSuppress && logDrawerOpen()) renderLlmLog();
+}
+
+// ---------- 日志面板：渲染 ----------
+function logDrawerOpen() {
+  const d = document.getElementById("logDrawer");
+  return !!(d && d.classList.contains("open"));
+}
+
+function fmtLogTime(at) {
+  if (!at) return "";
+  const s = String(at);
+  return s.length >= 19 ? s.slice(5, 19).replace("T", " ") : s;
+}
+function fmtDur(ms) {
+  ms = Number(ms) || 0;
+  return ms >= 1000 ? (ms / 1000).toFixed(1) + "s" : ms + "ms";
+}
+function fmtChars(n) {
+  n = Number(n) || 0;
+  if (n >= 10000) return (n / 1000).toFixed(0) + "k";
+  if (n >= 1000) return (n / 1000).toFixed(1) + "k";
+  return String(n);
+}
+function logModeLabel(m) {
+  if (m === "agent") return "Agent 工具循环";
+  if (m === "tasks") return "任务拆分执行";
+  if (m === "plan") return "任务规划";
+  return "普通对话";
+}
+function logStatusLabel(s) {
+  if (s === "running") return "执行中…";
+  if (s === "completed") return "✓ 完成";
+  if (s === "max_rounds") return "⚠ 轮数上限";
+  if (s === "stopped") return "⏸ 已停止";
+  return s || "…";
+}
+function logStatusClass(s) {
+  if (s === "completed") return "ok";
+  if (s === "max_rounds" || s === "stopped") return "warn";
+  return "";
+}
+function fmtCtxInfo(c) {
+  if (!c) return "";
+  const parts = ["上下文：" + (c.requested_strategy === "auto" ? "自动 → " : "")
+    + (c.strategy || "truncate")];
+  if (c.original_total != null && c.managed_total != null) {
+    parts.push("原始 " + c.original_total + " 条 → 实际发出 " + c.managed_total + " 条");
+  }
+  if (c.excluded) parts.push("排除 " + c.excluded + " 条（未勾选带入上下文）");
+  if (c.dropped_turns) parts.push("丢弃中间 " + c.dropped_turns + " 条");
+  if (c.summarized) parts.push("摘要分叉 " + (c.compressed_turns || 0) + " 条");
+  if (c.frozen && !c.summarized) parts.push("复用冻结摘要");
+  if (c.fallback) parts.push("摘要失败，回退裁剪");
+  if (c.guard) parts.push("⚠ 窗口保护强制裁剪");
+  if (c.managed_tokens != null) parts.push("约 " + c.managed_tokens + " tokens");
+  return parts.join(" · ");
+}
+
+// 可折叠长文本块：超出 LOG_PRE_MAX 只展示开头，“展开全文”后替换为完整内容
+function logPreBox(text, max) {
+  const t = text == null ? "" : String(text);
+  const box = el("div", "log-pre-box");
+  const pre = el("pre", "log-pre");
+  const short = t.length > max;
+  const shortText = short ? (t.slice(0, max) + "\n…[已折叠，共 " + t.length + " 字符]") : t;
+  pre.textContent = shortText;
+  box.appendChild(pre);
+  if (short) {
+    const btn = el("button", "mini", "展开全文");
+    btn.addEventListener("click", () => {
+      const expand = btn.textContent === "展开全文";
+      btn.textContent = expand ? "收起" : "展开全文";
+      pre.textContent = expand ? t : shortText;
+    });
+    box.appendChild(btn);
+  }
+  return box;
+}
+
+// 📤 发给模型的消息列表（每条默认收起：角色徽标 + 字数 + 预览，点开看全文）
+// system 提示词 / 历史 user / assistant 往往很长，平铺会把轮次详情撑爆；
+// 收起后先看结构（几条、各多少字、开头是什么），需要哪条点哪条。
+function renderLogMessages(messages) {
+  const wrap = el("div", "log-msgs");
+  (messages || []).forEach((m) => {
+    const content = m.content == null ? "" : String(m.content);
+    const d = el("details", "log-msg");
+    const head = el("summary", "log-msg-head");
+    head.appendChild(el("span", "log-role role-" + (m.role || "?"), m.role || "?"));
+    head.appendChild(el("span", "log-msg-len", content.length + " 字"));
+    if (m.tool_calls && m.tool_calls.length) {
+      head.appendChild(el("span", "log-chip warn", "🔧 tool_calls ×" + m.tool_calls.length));
+    }
+    head.appendChild(el("span", "log-msg-preview",
+      content.slice(0, 90).replace(/\s+/g, " ") || "(空)"));
+    d.appendChild(head);
+    const body = el("div", "log-msg-body");
+    if (m.tool_calls && m.tool_calls.length) {
+      const tc = el("div", "log-msg-tc");
+      tc.textContent = m.tool_calls.map((t) =>
+        "🔧 " + ((t.function && t.function.name) || "?") + "  " + ((t.function && t.function.arguments) || "")
+      ).join("\n");
+      body.appendChild(tc);
+    }
+    body.appendChild(logPreBox(content, LOG_PRE_MAX));
+    d.appendChild(body);
+    wrap.appendChild(d);
+  });
+  return wrap;
+}
+
+// 🔧 工具执行块（默认收起：summary 上有名称 + 状态/耗时/exit 徽标，
+// 点开才看命令与输出；running → done/failed 整条更新）
+function renderLogTool(t) {
+  const box = el("details", "log-tool" + (t.status === "failed" ? " failed" : ""));
+  const head = el("summary", "log-tool-head");
+  head.appendChild(el("span", "log-tool-name", "🔧 " + (t.name || "tool")));
+  const st = t.status === "running" ? "执行中…" : (t.ok ? "✓ 成功" : "✗ 失败");
+  head.appendChild(el("span", "log-chip " + (t.status === "running" ? "" : (t.ok ? "ok" : "bad")), st));
+  if (t.status !== "running" && t.duration_ms != null) head.appendChild(el("span", "log-chip", fmtDur(t.duration_ms)));
+  if (t.exit_code != null) head.appendChild(el("span", "log-chip", "exit " + t.exit_code));
+  if (t.truncated) head.appendChild(el("span", "log-chip warn", "输出已截断"));
+  box.appendChild(head);
+  if (t.command) box.appendChild(logPreBox("$ " + t.command, LOG_PRE_MAX));
+  if (t.stdout) box.appendChild(logPreBox(t.stdout, LOG_PRE_MAX));
+  if (t.stderr) {
+    const e = logPreBox(t.stderr, LOG_PRE_MAX);
+    const p = e.querySelector(".log-pre");
+    if (p) p.style.color = "var(--err)";
+    box.appendChild(e);
+  }
+  if (!t.command && !t.stdout && !t.stderr && t.result) {
+    box.appendChild(logPreBox(JSON.stringify(t.result, null, 2), LOG_PRE_MAX));
+  }
+  return box;
+}
+
+// 轮次内容惰性构建：details 展开时才生成（messages 可能很大，全部预渲染会卡）
+// 轮次内的三大区块（📋 上下文 / 📤 发给模型 / 📥 模型返回）均为默认收起的
+// <details>：展开轮次先看结构概览，需要哪块点哪块；工具执行块保持可见——
+// 命令与输出是循环里最关键的现场信息。
+function materializeRoundBody(d, r, g) {
+  const old = d.querySelector(".log-round-body");
+  if (old) old.remove();
+  const body = el("div", "log-round-body");
+  // 📋 上下文（请求级信息：这一轮实际发出的 messages 是上下文策略处理后的结果，
+  // 处理掉哪些 / 摘要替换情况在这里看；每轮详情都放一份，打开任一轮都能看到）
+  if (g && g.context) {
+    const sec0 = el("details", "log-sec");
+    sec0.appendChild(el("summary", "log-sec-title", "📋 上下文（实际发出 " +
+      ((g.context.managed_total != null) ? g.context.managed_total + " 条" : "?") + "）"));
+    sec0.appendChild(logPreBox(fmtCtxInfo(g.context), LOG_PRE_MAX));
+    const prof = (g.context && g.context.profile) || g.cacheProfile || {};
+    if (prof.backend || g.identity) {
+      const meta = [
+        "后端档案：" + (prof.label || prof.backend || "unknown")
+          + " · " + (prof.match_mode || "?") + " · "
+          + (prof.max_context ? prof.max_context + " token" : "窗口未知"),
+        "计算身份指纹：" + (g.identity || g.context.identity || "—"),
+        "策略选择理由：" + (g.context.strategy_reason || "—"),
+      ];
+      sec0.appendChild(logPreBox(meta.join("\n"), LOG_PRE_MAX));
+    }
+    const raw = el("details", "log-raw");
+    raw.appendChild(el("summary", null, "原始 context 信息（JSON）"));
+    raw.appendChild(logPreBox(JSON.stringify(g.context, null, 2), LOG_PRE_MAX));
+    sec0.appendChild(raw);
+    body.appendChild(sec0);
+  }
+  const p = r.params || {};
+  // 📤 发给模型（默认收起）
+  const sec1 = el("details", "log-sec");
+  const title1 = "📤 发给模型（" + (r.messages || []).length + " 条消息"
+    + (p.temperature != null ? " · temperature=" + p.temperature : "")
+    + (p.max_tokens != null ? " · max_tokens=" + p.max_tokens : "")
+    + ((p.tools && p.tools.length) ? " · tools=[" + p.tools.join(", ") + "]" : "")
+    + (p.note ? " · " + p.note : "") + "）";
+  sec1.appendChild(el("summary", "log-sec-title", title1));
+  sec1.appendChild(renderLogMessages(r.messages));
+  body.appendChild(sec1);
+  // 📥 模型返回（默认收起）
+  if (r.response) {
+    const resp = r.response;
+    const sec2 = el("details", "log-sec");
+    const c = resp.cache;
+    const cacheTxt = (c && typeof c.hit_ratio === "number")
+      ? " · 缓存命中 " + Math.round(c.hit_ratio * 100) + "% (" +
+        c.hit_tokens + "/" + (c.hit_tokens + c.miss_tokens) + " tokens)" : "";
+    const title2 = "📥 模型返回（" + fmtDur(resp.duration_ms)
+      + (resp.finish_reason ? " · finish_reason=" + resp.finish_reason : "")
+      + cacheTxt
+      + (resp.error ? " · ⚠️ 出错" : "") + (resp.note ? " · " + resp.note : "") + "）";
+    sec2.appendChild(el("summary", "log-sec-title", title2));
+    if (resp.error) {
+      const e = el("pre", "log-pre");
+      e.style.color = "var(--err)";
+      e.textContent = resp.error;
+      sec2.appendChild(e);
+    }
+    if (resp.content) sec2.appendChild(logPreBox(resp.content, LOG_PRE_MAX));
+    (resp.tool_calls || []).forEach((tc) => {
+      const line = el("div", "log-msg-tc");
+      line.textContent = "🔧 " + (tc.name || "?") + "  " + (tc.arguments || "");
+      sec2.appendChild(line);
+    });
+    body.appendChild(sec2);
+  }
+  // 🔧 工具执行
+  (r.tools || []).forEach((t) => body.appendChild(renderLogTool(t)));
+  d.appendChild(body);
+}
+
+function renderLlmRound(g, r, idx) {
+  const d = el("details", "log-round " + (r.status || "running"));
+  d.dataset.id = r.id;
+  d.open = llmLog.openRounds.has(r.id);
+  const sum = el("summary");
+  sum.appendChild(el("span", "log-round-no",
+    r.round === 0 ? "辅助调用" : ("第 " + (r.round || (idx + 1)) + " 轮")));
+  if (r.taskIndex != null) sum.appendChild(el("span", "log-chip mode-tasks", "子任务 #" + (r.taskIndex + 1)));
+  const chars = (r.messages || []).reduce(
+    (s, m) => s + String((m && m.content) || "").length, 0);
+  sum.appendChild(el("span", "log-chip", "📤 " + (r.messages || []).length + " 条 · " + fmtChars(chars) + " 字"));
+  if (r.params && r.params.note) sum.appendChild(el("span", "log-chip", r.params.note));
+  const resp = r.response;
+  if (!resp) {
+    sum.appendChild(el("span", "log-chip", "📥 等待返回…"));
+  } else if (resp.error) {
+    sum.appendChild(el("span", "log-chip bad", "📥 ⚠️ 出错"));
+  } else {
+    const tcN = (resp.tool_calls || []).length;
+    if (tcN) sum.appendChild(el("span", "log-chip", "📥 tool_calls ×" + tcN + " · " + fmtDur(resp.duration_ms)));
+    else sum.appendChild(el("span", "log-chip ok", "📥 最终答案 · " + fmtDur(resp.duration_ms)));
+    if (resp.finish_reason === "length") sum.appendChild(el("span", "log-chip warn", "⚠ 生成长度截断"));
+  }
+  // 🔁 循环标记：本轮发起了工具调用 → 结果会进上下文，继续下一轮
+  if (resp && !resp.error && (resp.tool_calls || []).length) {
+    sum.appendChild(el("span", "log-chip loop", "🔁 循环"));
+  }
+  d.appendChild(sum);
+  d.addEventListener("toggle", () => {
+    if (d.open) {
+      llmLog.openRounds.add(r.id);
+      if (!llmLog.builtRounds.has(r.id)) {
+        materializeRoundBody(d, r, g);
+        llmLog.builtRounds.add(r.id);
+      }
+    } else {
+      llmLog.openRounds.delete(r.id);
+    }
+  });
+  if (d.open) {
+    materializeRoundBody(d, r, g);   // 已构建过的也重建：响应/工具结果可能已更新
+    llmLog.builtRounds.add(r.id);
+  }
+  return d;
+}
+
+function renderLlmGroup(g) {
+  // 请求卡是最外层容器：默认收起只露摘要行（时间/模式/模型/轮数/状态）；
+  // 执行中的请求自动展开，便于实时看循环；结束后回到默认收起；
+  // 用户手动展开/收起记入 openCards，重渲染与刷新后保持
+  const card = el("details", "log-req" + (g.status === "running" ? " running" : ""));
+  card.dataset.id = g.key;
+  card.open = g.status === "running" || llmLog.openCards.has(g.key);
+  const head = el("summary", "log-req-head");
+  head.appendChild(el("span", "log-time", fmtLogTime(g.at)));
+  head.appendChild(el("span", "log-chip mode-" + (g.mode || "chat"), logModeLabel(g.mode)));
+  if (g.model) head.appendChild(el("span", "log-chip", g.model));
+  if (g.cacheProfile && g.cacheProfile.backend) {
+    head.appendChild(el("span", "log-chip", "缓存=" + g.cacheProfile.backend));
+  }
+  head.appendChild(el("span", "log-chip", g.rounds.length + " 轮"));
+  if (g.tools && g.tools.length) {
+    head.appendChild(el("span", "log-chip", "tools=[" + g.tools.join(", ") + "]"));
+  }
+  head.appendChild(el("span", "log-chip " + logStatusClass(g.status), logStatusLabel(g.status)));
+  card.appendChild(head);
+  const params = [];
+  if (g.temperature != null) params.push("temperature=" + g.temperature);
+  if (g.max_tokens != null) params.push("max_tokens=" + g.max_tokens);
+  if (params.length) card.appendChild(el("div", "log-req-params", params.join(" · ")));
+  if (g.prompt) {
+    const p = el("div", "log-req-prompt");
+    p.textContent = "用户需求：" + g.prompt;
+    card.appendChild(p);
+  }
+  if (g.context) card.appendChild(el("div", "log-req-ctx", fmtCtxInfo(g.context)));
+  const tl = el("div", "log-timeline");
+  g.rounds.forEach((r, i) => tl.appendChild(renderLlmRound(g, r, i)));
+  card.appendChild(tl);
+  card.addEventListener("toggle", () => {
+    if (card.open) llmLog.openCards.add(g.key);
+    else llmLog.openCards.delete(g.key);
+  });
+  return card;
+}
+
+function renderLlmLog() {
+  const list = document.getElementById("logList");
+  if (!list) return;
+  const keepScroll = list.scrollTop;
+  list.textContent = "";
+  const groups = [...llmLog.groups.values()]
+    .sort((a, b) => String(b.at || "").localeCompare(String(a.at || "")));
+  const countEl = document.getElementById("logCount");
+  if (countEl) countEl.textContent = groups.length + " 次请求";
+  if (!groups.length) {
+    list.appendChild(el("p", "hint",
+      "暂无日志。发送一条对话后，这里会显示实际发给大模型的内容、模型返回与工具调用（含循环轮次）。"));
+    return;
+  }
+  let shown = 0;
+  for (const g of groups) {
+    if (shown >= LOG_GROUPS_RENDER) {
+      list.appendChild(el("div", "log-empty",
+        "……还有 " + (groups.length - shown) + " 次更早的请求未展示（服务端内存缓冲上限 "
+        + llmLog.max + " 条，点「刷新」可重新加载）"));
+      break;
+    }
+    list.appendChild(renderLlmGroup(g));
+    shown++;
+  }
+  list.scrollTop = keepScroll;
+}
+
+// ---------- 日志面板：拉取 / 清空 / 开关 ----------
+async function loadLlmLog() {
+  llmLogSuppress = true;
+  try {
+    const data = await (await fetch("/api/llm_log?limit=500")).json();
+    llmLog.max = data.max || 300;
+    llmLog.groups.clear();
+    llmLog.builtRounds.clear();
+    // 快照是“新的在前”，倒序应用成“旧的先建组”，保证组内时间轴顺序正确
+    (data.entries || []).slice().reverse().forEach((e) => applyLlmLogEntry(e));
+    llmLog.loaded = true;
+  } catch (e) {
+    toast("日志拉取失败：" + e.message);
+  } finally {
+    llmLogSuppress = false;
+  }
+  renderLlmLog();
+}
+
+async function clearLlmLog() {
+  llmLog.groups.clear();
+  llmLog.openCards.clear();
+  llmLog.openRounds.clear();
+  llmLog.builtRounds.clear();
+  renderLlmLog();
+  try {
+    await fetch("/api/llm_log/clear", { method: "POST" });
+  } catch (e) { /* 服务端不在也无所谓，前端已清 */ }
+}
+
+function showLogDrawer() {
+  document.getElementById("logDrawer").classList.add("open");
+  if (!llmLog.loaded) loadLlmLog();
+  else renderLlmLog();
+}
+function hideLogDrawer() { document.getElementById("logDrawer").classList.remove("open"); }
+function toggleLogDrawer() {
+  if (logDrawerOpen()) hideLogDrawer();
+  else showLogDrawer();
+}
+
+// ===================== 事件绑定 =====================
+function autoGrow() {
+  inputEl.style.height = "auto";
+  inputEl.style.height = Math.min(inputEl.scrollHeight, 160) + "px";
+}
+inputEl.addEventListener("input", autoGrow);
+inputEl.addEventListener("keydown", (e) => {
+  if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); send(); }
+});
+sendBtn.addEventListener("click", send);
+stopBtn.addEventListener("click", stopGeneration);
+document.getElementById("clearBtn").addEventListener("click", clearConversation);
+document.getElementById("clearCtxBtn").addEventListener("click", clearContextFlags);
+document.getElementById("projNew").addEventListener("click", () => { if (!busy) newProject(); });
+document.getElementById("sessSearch").addEventListener("input", renderTree);
+document.getElementById("projSave").addEventListener("click", saveProjectConfig);
+document.getElementById("wsOpen").addEventListener("click", openWorkspaceRoot);
+document.getElementById("wsRootInput").addEventListener("keydown", (e) => {
+  if (e.key === "Enter") openWorkspaceRoot();
+});
+document.getElementById("projDelete").addEventListener("click", deleteProject);
+document.getElementById("exportBtn").addEventListener("click", () => { if (!busy) exportConversation(); });
+
+document.getElementById("cfgSave").addEventListener("click", saveModelConfig);
+document.getElementById("cfgReset").addEventListener("click", resetModelConfig);
+document.getElementById("cfgTest").addEventListener("click", testModelConfig);
+document.getElementById("cfgFetchModels").addEventListener("click", () => fetchModelList(false));
+document.getElementById("modelSelect").addEventListener("change", applySelectedModel);
+
+document.getElementById("ctxStrategy").addEventListener("change", toggleCtxPanels);
+document.getElementById("ctxSave").addEventListener("click", saveContextConfig);
+document.getElementById("ctxReset").addEventListener("click", resetContextConfig);
+document.getElementById("backendProfileToggle").addEventListener("click", () => {
+  document.getElementById("backendProfileToggle").closest(".cfg-card")
+    .classList.toggle("expanded");
+});
+
+document.getElementById("sidebarToggle").addEventListener("click", openSidebar);
+document.getElementById("sidebarClose").addEventListener("click", closeSidebar);
+document.getElementById("mask").addEventListener("click", closeSidebar);
+
+// 任务分解执行面板
+document.getElementById("planBtn").addEventListener("click", planTasks);
+document.getElementById("taskToggleBtn").addEventListener("click", toggleTaskDrawer);
+document.getElementById("taskClose").addEventListener("click", hideTaskDrawer);
+document.getElementById("taskAll").addEventListener("click", () => {
+  document.querySelectorAll("#taskList input[type=checkbox]").forEach(c => { c.checked = true; });
+});
+document.getElementById("taskNone").addEventListener("click", () => {
+  document.querySelectorAll("#taskList input[type=checkbox]").forEach(c => { c.checked = false; });
+});
+document.getElementById("taskRun").addEventListener("click", runSelectedTasks);
+
+// 对话日志面板（实际与大模型的交互时间轴）
+document.getElementById("logToggleBtn").addEventListener("click", toggleLogDrawer);
+document.getElementById("logClose").addEventListener("click", hideLogDrawer);
+document.getElementById("logRefresh").addEventListener("click", loadLlmLog);
+document.getElementById("logClear").addEventListener("click", clearLlmLog);
+
+// ===================== 启动 =====================
+async function initApp() {
+  try {
+    const data = await (await fetch("/api/prompt")).json();
+    if (data.system_prompt) SYSTEM_PROMPT = data.system_prompt;
+  } catch (e) {}
+  await loadContextConfig();
+  await loadModelConfig();
+  loadSampling();
+  loadTaskConfirm();
+  await loadAgentTools();
+  await loadMcpServers();
+  await loadSkills();
+  await loadPrompts();
+  await loadWorkspaceSettings();
+  loadTree();
+}
+
+// 任务执行开关：是否执行前先弹面板确认（默认开启）
+function loadTaskConfirm() {
+  const cb = document.getElementById("taskConfirm");
+  if (!cb) return;
+  const saved = localStorage.getItem("task_confirm_before_run");
+  if (saved !== null) cb.checked = saved === "1";
+  cb.addEventListener("change", () => {
+    localStorage.setItem("task_confirm_before_run", cb.checked ? "1" : "0");
+  });
+}
+
+// 采样参数（max_tokens / temperature）：刷新页面后保留上次设定，但「页面当前输入」始终优先。
+// 监听 input/change 实时落盘；发送时由 readNum 以页面输入框的值为准。
+function loadSampling() {
+  const mt = document.getElementById("maxTokens");
+  const tp = document.getElementById("temperature");
+  if (!mt || !tp) return;
+  const persist = () => {
+    try {
+      localStorage.setItem(SAMPLING_KEY, JSON.stringify({
+        _v: SAMPLING_VERSION,
+        max_tokens: readNum("maxTokens", DEFAULT_MAX_TOKENS),
+        temperature: readNum("temperature", 0.7),
+      }));
+    } catch (e) {}
+  };
+  let migrated = false;
+  try {
+    const saved = JSON.parse(localStorage.getItem(SAMPLING_KEY) || "null");
+    if (saved && typeof saved === "object") {
+      // v1 → v2：旧版把 1024 写死成默认值，多数人从未主动改过。只提升
+      // 「恰好等于旧默认且尚未迁移」的记录，保留 HTML 里的新默认值 10240；
+      // 迁移后用户自己再设回 1024 会被正常记住，不会被反复改写。
+      if (saved._v !== SAMPLING_VERSION &&
+          Number(saved.max_tokens) === LEGACY_MAX_TOKENS) {
+        migrated = true;
+      } else if (saved.max_tokens != null) {
+        mt.value = saved.max_tokens;
+      }
+      if (saved.temperature != null) tp.value = saved.temperature;
+    }
+  } catch (e) {}
+  if (migrated) persist();   // 立刻写入新版本，刷新后不再重复判断
+  mt.addEventListener("input", persist);
+  tp.addEventListener("input", persist);
+  mt.addEventListener("change", persist);
+  tp.addEventListener("change", persist);
+}
+
+initApp();

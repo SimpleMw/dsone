@@ -1,0 +1,38 @@
+# Python
+__pycache__/
+*.py[cod]
+
+# IDE / 编辑器
+.idea/
+.vscode/
+*.swp
+
+# 本机配置覆盖层：config.json 含个人绝对路径 / 密钥占位 / 内网地址，
+# 不入库；共享模板是 config.example.json（首次部署复制一份即可）。
+config.json
+config.local.json
+config.json.bak-*
+
+# 工作空间数据 / 会话 / 审计日志
+.dsone/
+.workbuddy/
+
+# 本地测试 / 浏览器 CDP 产物
+.edge-cdp-profile/
+_edge-cdp-profile/
+_cdp_profile*/
+_md_test.js
+nul
+_scan1.py
+_searx_*
+# 只忽略仓库根目录的下划线临时文件；不能写成 _*.py（会误伤 app/__init__.py）
+/_*.py
+/_*.html
+/_*.json
+
+# 一次性调试脚本（scripts/ 下的 test_/demo_ 仍保留入库）
+scripts/_*
+
+# 临时文件与本次修复的备份
+*.tmp
+.workbuddy/backup-*/

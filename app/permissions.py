@@ -1,0 +1,713 @@
+"""文件系统权限模型（对齐 Claude Code 的 permissions / sandbox.filesystem）。
+
+设计要点
+--------
+旧实现是「正则扫命令里的所有绝对路径 → 任一不在白名单就整条拒绝」，问题有三：
+  1. 工作空间根没进白名单（隐式根只有 cwd=会话目录），子目录反而不可写；
+  2. 只读引用（JDK / Maven / cp 的源）被当成写目标，误伤整条命令；
+  3. 相对路径 / ``~`` / ``$HOME`` 完全不检查，能写穿出工作空间。
+
+这里改成 Claude Code 那套「以工作空间为边界」的模型：
+
+  * **工作空间根及其子树自动可写**：不需要用户再把子目录一个个加进白名单；
+  * **额外目录显式授权**：``permissions.additionalDirectories``（旧名
+    ``tools.bash.allowed_roots`` 继续兼容），目录自动覆盖其所有子孙；
+  * **读写分离**：只校验「写目标」，只读引用默认放行；另有
+    ``filesystem.denyWrite / denyRead / allowRead / allowWrite``；
+  * **规则优先级 deny > ask > allow**，规则形如 ``Bash(git status:*)``、
+    ``Read(./.env)``、``Write(src/**)``；
+  * **权限模式** ``defaultMode``：``manual`` / ``acceptEdits`` / ``dontAsk`` /
+    ``bypassPermissions``；越界时按模式决定「询问 / 拒绝 / 放行」；
+  * **询问通道**：``ApprovalBroker`` 生成一次性 token，推 SSE 等用户决定。
+
+边界说明（重要）：这是**应用层字符串预检**，不是 OS 级沙箱。Claude Code 的
+sandbox 依赖 bubblewrap / sandbox-exec，官方明确「原生 Windows 无法运行」。所以
+本模块只防模型误操作，不防恶意绕过；动态构造的路径（``python -c "open(...)"``、
+变量展开、glob）无法静态解析，需要 OS 级隔离时请配合低权限进程 / 容器。
+"""
+from __future__ import annotations
+
+import fnmatch
+import os
+import re
+import shlex
+import threading
+import uuid
+from dataclasses import dataclass, field
+from typing import Any, Callable, Iterable
+
+from . import bash_sandbox
+
+# ---------------------------------------------------------------- 常量 / 默认值
+
+DEFAULT_MODE = "acceptEdits"
+VALID_MODES = ("manual", "acceptEdits", "dontAsk", "bypassPermissions")
+# 不透明命令 / 读侧越界的处理档位
+VALID_SECURITY_MODES = ("off", "log", "ask", "deny")
+
+# config.json 顶层 ``permissions`` 段的默认值。
+# 字段命名对齐 Claude Code：
+#   permissions.defaultMode / additionalDirectories / allow / ask / deny
+#   sandbox.filesystem.allowWrite / denyWrite / denyRead / allowRead
+# 这里把 sandbox.filesystem 收进 permissions.filesystem，减少一层配置与一套 API。
+DEFAULT_PERMISSIONS: dict[str, Any] = {
+    "defaultMode": DEFAULT_MODE,
+    "additionalDirectories": [],
+    "allow": [],
+    "ask": [],
+    "deny": [],
+    "filesystem": {
+        "allowWrite": [],
+        "denyWrite": [],
+        "denyRead": [],
+        "allowRead": [],
+        # 读侧边界：off / log（默认，只记审计）/ ask / deny。
+        # 只读引用（JDK / Maven / cp 源）本来就常在工作空间外，默认不能硬拦，
+        # 但需要严格模式时把 readMode 设成 deny，用 readRoots 放行系统工具目录。
+        "readMode": "log",
+        "readRoots": [],
+    },
+    # 不透明命令：首词是解释器 / 包管理器 / 下载器 / VCS 时，整段代码或参数
+    # 是单个 shlex token，无法静态解析写目标。按 mode 记日志 / 审批 / 拒绝。
+    # 库默认 log（保持老行为、不打断脚本调用）；实际部署在 config.json 里设 ask。
+    "opaqueCommands": {
+        "mode": "log", "extra": [], "exempt": [], "audit": True,
+    },
+    "approval_timeout_seconds": 60,
+}
+
+# 写类命令 -> 哪些操作数算写目标。
+# "last"：最后一个非选项操作数（cp / mv 的目标）；"all"：所有非选项操作数。
+# echo / cat / printf 本身不写，靠重定向识别；python -c 里的 open() 无法静态解析，
+# 现在由下面的「不透明命令分类」兜住，不再只靠这张字面命令表。
+_WRITE_COMMANDS: dict[str, str] = {
+    "cp": "last", "mv": "last", "install": "last", "ln": "last",
+    "tee": "all", "touch": "all", "mkdir": "all", "rmdir": "all",
+    "rm": "all", "unlink": "all", "truncate": "all", "sed": "all",
+    "dd": "all", "rename": "last",
+}
+
+# 不透明命令：能执行任意代码 / 往任意位置写盘 / 走网络，路径提取对它们无效。
+_OPAQUE_COMMANDS = {
+    "python", "python3", "pythonw", "pypy", "node", "nodejs", "deno", "bun",
+    "perl", "php", "ruby", "lua", "java", "javac", "scala", "kotlin",
+    "bash", "sh", "zsh", "fish", "dash", "cmd", "pwsh", "powershell",
+    "pip", "pip3", "conda", "mamba", "uv", "poetry", "npm", "npx", "pnpm",
+    "yarn", "gem", "bundle", "cargo", "go", "mvn", "gradle", "make", "cmake",
+    "msbuild", "dotnet", "docker", "podman", "kubectl", "terraform",
+    "apt", "apt-get", "yum", "dnf", "brew", "choco", "winget",
+    "curl", "wget", "nc", "ncat", "netcat", "ssh", "scp", "rsync", "ftp",
+    "git", "svn", "hg", "tar", "unzip", "zip", "7z", "gzip", "mysql",
+    "psql", "sqlite3", "redis-cli", "openssl", "eval", "xargs",
+}
+# 只读子命令白名单：避免 `git status` / `python --version` 这类纯查询也被弹审批。
+_OPAQUE_READONLY: dict[str, set[str]] = {
+    "git": {"status", "diff", "log", "show", "branch", "remote", "rev-parse",
+            "ls-files", "describe", "tag", "config", "stash", "blame",
+            "grep", "cat-file", "rev-list", "--version"},
+    "pip": {"list", "show", "freeze", "check", "--version", "-v"},
+    "pip3": {"list", "show", "freeze", "check", "--version", "-v"},
+    "npm": {"list", "ls", "view", "info", "--version", "-v"},
+    "npx": {"--version", "-v"},
+    "conda": {"list", "info", "--version", "-v"},
+    "mvn": {"-v", "--version"},
+    "gradle": {"-v", "--version"},
+    "docker": {"ps", "images", "version", "info", "logs"},
+    "go": {"version", "env"},
+    "java": {"-version", "--version"},
+    "node": {"--version", "-v"},
+    "python": {"--version", "-v", "-V"},
+    "python3": {"--version", "-v", "-V"},
+    "curl": {"--version", "-V"},
+    "wget": {"--version", "-V"},
+    "bash": {"--version"},
+    "sh": {"--version"},
+    "ssh": {"-V"},
+    "rsync": {"--version"},
+}
+# 包装器：剥掉后再看真正的首词；timeout 5 / nice -n 5 的数值参数一并跳过。
+_OPAQUE_WRAPPERS = {"nohup", "env", "sudo", "timeout", "nice", "time",
+                    "command", "builtin", "setsid", "exec"}
+_NUMERIC_ARG_RE = re.compile(r"^-{1,2}\d+(?:\.\d+)?[smhd]?$|^-n\d+$")
+
+
+def find_opaque_commands(command: str, extra: Iterable[str] = (),
+                         exempt: Iterable[str] = ()) -> list[str]:
+    """找出命令里「无法静态解析写目标」的首词，去重保序。"""
+    universe = set(_OPAQUE_COMMANDS) | {
+        os.path.basename(str(x)).lower().removesuffix(".exe") for x in extra}
+    exempt_set = {
+        os.path.basename(str(x)).lower().removesuffix(".exe") for x in exempt}
+    hits: list[str] = []
+    for segment in _SEG_SPLIT_RE.split(str(command or "")):
+        try:
+            toks = shlex.split(segment, posix=True)
+        except ValueError:
+            toks = segment.strip().split()
+        i = 0
+        while i < len(toks):
+            head = os.path.basename(toks[i]).lower().removesuffix(".exe")
+            if head in _OPAQUE_WRAPPERS:
+                i += 1
+                while i < len(toks) and _NUMERIC_ARG_RE.match(toks[i]):
+                    i += 1
+                continue
+            break
+        toks = toks[i:]
+        if not toks:
+            continue
+        cmd = os.path.basename(toks[0]).lower().removesuffix(".exe")
+        if cmd not in universe or cmd in exempt_set:
+            continue
+        sub = ""
+        for tok in toks[1:]:
+            if tok.startswith("-"):
+                continue
+            sub = tok.lower()
+            break
+        readonly = _OPAQUE_READONLY.get(cmd, set())
+        # `python --version` 没有子命令，只读标记藏在选项里；有子命令时
+        # 只认子命令，避免 `pip install --version` 之类被误豁免。
+        if sub in readonly or (not sub and any(
+                str(t).lower() in readonly for t in toks[1:])):
+            continue
+        if cmd not in hits:
+            hits.append(cmd)
+    return hits
+
+
+# 伪路径：不作为文件边界判断（/dev/null、/dev/stdout 等）
+_PSEUDO_PATHS = {"/dev/null", "/dev/stdout", "/dev/stderr", "/dev/zero",
+                 "nul", "-", "/dev/clipboard"}
+
+_MSYS_RE = re.compile(r"^/([A-Za-z])/(.*)$")
+_DRIVE_RE = re.compile(r"^([A-Za-z]):[\\/](.*)$")
+_SEG_SPLIT_RE = re.compile(r"&&|\|\||;|\|")
+_REDIRECT_RE = re.compile(r"(?:\d?&?>{1,2})\s*(\"[^\"]*\"|'[^']*'|[^\s;&|<>]+)")
+_RULE_RE = re.compile(r"^([A-Za-z_*]+)\((.*)\)$", re.S)
+
+
+@dataclass
+class Decision:
+    """一次命令的权限判定结果。"""
+    action: str = "allow"                    # allow | deny | ask
+    reason: str = ""
+    mode: str = DEFAULT_MODE
+    rule: str = ""
+    violations: list[dict[str, str]] = field(default_factory=list)
+    write_targets: list[str] = field(default_factory=list)
+    read_paths: list[str] = field(default_factory=list)
+    opaque_hits: list[str] = field(default_factory=list)
+    out_of_scope_reads: list[str] = field(default_factory=list)
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "action": self.action, "reason": self.reason, "mode": self.mode,
+            "rule": self.rule, "violations": list(self.violations),
+            "write_targets": list(self.write_targets),
+            "read_paths": list(self.read_paths),
+            "opaque_hits": list(self.opaque_hits),
+            "out_of_scope_reads": list(self.out_of_scope_reads),
+        }
+
+
+# ---------------------------------------------------------------- 路径归一化
+
+def normalize_path(token: str, cwd: str | None) -> str | None:
+    """把命令里的路径片段解析成本机绝对路径（允许目标尚不存在）。
+
+    覆盖 ``~`` / ``$HOME`` / ``${HOME}`` / ``%USERPROFILE%``、Git Bash 的
+    ``/c/...``、Windows 盘符、以及带 ``..`` 的相对路径。返回值统一用
+    ``realpath + normcase``，Windows 上大小写与盘符写法差异不会误判。
+    """
+    t = (token or "").strip().strip("\"'")
+    t = re.sub(r"^\d?&?>+", "", t).strip()     # 剥掉 > / >> / 2> 前缀
+    if not t or t.lower() in _PSEUDO_PATHS:
+        return None
+    home = os.path.expanduser("~")
+    if t.startswith("~"):
+        t = home + t[1:]
+    elif t.startswith("${HOME}"):
+        t = home + t[len("${HOME}"):]
+    elif t.startswith("$HOME"):
+        t = home + t[len("$HOME"):]
+    elif t.upper().startswith("%USERPROFILE%"):
+        t = home + t[len("%USERPROFILE%"):]
+    m = _MSYS_RE.match(t)
+    if m and os.name == "nt":
+        t = f"{m.group(1).upper()}:/{m.group(2)}"
+    m = _DRIVE_RE.match(t)
+    if m:
+        t = f"{m.group(1).upper()}:/{m.group(2)}"
+    t = t.replace("\\", "/")
+    base = os.path.abspath(str(cwd or os.getcwd()))
+    if not os.path.isabs(t):
+        t = os.path.join(base.replace("\\", "/"), t)
+    try:
+        return os.path.normcase(os.path.realpath(os.path.normpath(t)))
+    except (OSError, ValueError):
+        return None
+
+
+def normalize_root(root: str | None) -> str | None:
+    """配置里的根目录：允许不存在（可写目录可能还没建），但必须能规范化。"""
+    if not root:
+        return None
+    return normalize_path(str(root).strip(), os.getcwd())
+
+
+def is_within(path: str, root: str) -> bool:
+    """path 是否等于 root 或位于 root 的子树内（用 commonpath，避开前缀误判）。"""
+    try:
+        return os.path.commonpath([path, root]) == root
+    except (ValueError, OSError):
+        return False
+
+
+def is_within_any(path: str, roots: Iterable[str]) -> bool:
+    return any(is_within(path, r) for r in roots if r)
+
+
+def path_matches(path: str, pattern: str) -> bool:
+    """路径 glob 匹配：绝对路径按 fnmatch，相对模式同时匹配尾部与 basename。"""
+    p = str(pattern or "").strip()
+    if not p:
+        return False
+    if fnmatch.fnmatch(path, p):
+        return True
+    norm = p.replace("\\", "/").lstrip("./")
+    if fnmatch.fnmatch(path.replace("\\", "/"), f"*/{norm}"):
+        return True
+    return fnmatch.fnmatch(os.path.basename(path), norm)
+
+
+def dedupe_roots(roots: Iterable[str]) -> list[str]:
+    """去掉被其它根包含的嵌套根（如 D:/work 与 D:/work/maven/...）。"""
+    norm: list[str] = []
+    for r in roots:
+        p = normalize_root(r)
+        if p and p not in norm:
+            norm.append(p)
+    out: list[str] = []
+    for p in sorted(norm, key=len):
+        if not any(p == q or is_within(p, q) for q in out):
+            out.append(p)
+    return out
+
+
+# ---------------------------------------------------------------- 命令解析
+
+def _looks_like_path(token: str) -> bool:
+    """粗筛路径 token：排除选项、变量/命令替换、glob、URL。"""
+    t = (token or "").strip().strip("\"'")
+    if not t or t.startswith("-") or t.lower() in _PSEUDO_PATHS:
+        return False
+    if t.startswith(("http://", "https://", "git@")):
+        return False
+    if any(ch in t for ch in "*?$`"):
+        return False
+    if t.startswith(("~", "$HOME", "${HOME}", "%USERPROFILE%")):
+        return True
+    if "/" in t or "\\" in t:
+        return True
+    return bool(re.search(r"\.[A-Za-z0-9]{1,8}$", t))
+
+
+def _tokens(segment: str) -> list[str]:
+    """按 shell 词法切一段命令；解析失败时退回空白分隔。"""
+    try:
+        return shlex.split(segment, posix=True)
+    except ValueError:
+        return [t for t in re.split(r"\s+", segment.strip()) if t]
+
+
+def extract_command_paths(command: str, cwd: str | None) -> tuple[list[str], list[str]]:
+    """从命令中解析 (写目标, 读路径)。
+
+    写目标来源：重定向 ``>`` / ``>>`` 右侧、写类命令的操作数（cp 的最后一个、
+    touch/mkdir/rm/tee 的全部）。其余看起来像路径的 token 一律归为「读」，
+    默认不受可写目录限制——这修掉了旧版「只读引用连坐」的误伤。
+
+    ``cd`` 会更新后续相对路径的解析基准，因此 ``cd /outside && echo x > a``
+    也能被识别出越界。
+    """
+    base = os.path.abspath(str(cwd or os.getcwd()))
+    writes: list[str] = []
+    reads: list[str] = []
+    current = base
+
+    def add(target_list: list[str], token: str, here: str) -> None:
+        if not _looks_like_path(token):
+            return
+        p = normalize_path(token, here)
+        if p and p not in target_list:
+            target_list.append(p)
+
+    for segment in _SEG_SPLIT_RE.split(str(command or "")):
+        seg = segment.strip()
+        if not seg:
+            continue
+        # 重定向目标：无论命令是什么，右侧都是写目标
+        for m in _REDIRECT_RE.finditer(seg):
+            add(writes, m.group(1), current)
+        # 去掉重定向片段后再分词，避免把 "> out.txt" 当成两个操作数
+        clean = _REDIRECT_RE.sub(" ", seg)
+        toks = _tokens(clean)
+        if not toks:
+            continue
+        cmd = os.path.basename(toks[0]).lower()
+        if cmd == "cd":
+            if len(toks) > 1:
+                p = normalize_path(toks[1], current)
+                if p:
+                    current = p
+            continue
+        operands = [t for t in toks[1:] if not t.startswith("-")]
+        mode = _WRITE_COMMANDS.get(cmd)
+        write_tokens: list[str] = []
+        if mode == "last" and operands:
+            write_tokens = [operands[-1]]
+        elif mode == "all":
+            write_tokens = operands
+        for t in write_tokens:
+            add(writes, t, current)
+        # 其余 token 归为读（cp 的源、cat 的文件、程序路径…）
+        for t in toks[1:]:
+            if t in write_tokens:
+                continue
+            add(reads, t, current)
+    return writes, reads
+
+
+# ---------------------------------------------------------------- 规则匹配
+
+def match_rule(rule: str, *, tool: str, command: str, path: str = "") -> bool:
+    """匹配 Claude Code 风格规则。
+
+    支持 ``Bash(git status:*)`` / ``Read(./.env)`` / ``Write(src/**)`` / ``Edit``
+    以及裸命令前缀（如 ``git status``）。``tool`` 为 bash / read / write。
+    """
+    r = str(rule or "").strip()
+    if not r:
+        return False
+    m = _RULE_RE.match(r)
+    if m:
+        rule_tool, pat = m.group(1).lower(), m.group(2).strip()
+    elif r.lower() in ("bash", "read", "write", "edit", "*"):
+        rule_tool, pat = r.lower(), "*"
+    else:
+        rule_tool, pat = "bash", r
+    if rule_tool in ("edit", "write") and tool not in ("write",):
+        return False
+    if rule_tool in ("read",) and tool not in ("read",):
+        return False
+    if rule_tool in ("bash", "*") and tool not in ("bash", "read", "write"):
+        return False
+    if pat in ("", "*"):
+        return True
+    target = command if tool == "bash" else path
+    if not target:
+        return False
+    if fnmatch.fnmatch(target, pat):
+        return True
+    # Claude 的 ``Bash(cmd:*)`` 是前缀语义（冒号属于语法糖，不是命令正文），
+    # 例如 ``Bash(rm -rf:*)`` 应命中 ``rm -rf D:/work``；裸规则同样按前缀匹配。
+    prefix = pat.rstrip("*").rstrip(":")
+    return bool(prefix) and (target.startswith(prefix)
+                             or command.startswith(prefix))
+
+
+def _rule_hit(rules: list[str], *, command: str,
+              writes: list[str], reads: list[str]) -> str:
+    for r in rules or []:
+        if match_rule(r, tool="bash", command=command):
+            return str(r)
+        for p in writes:
+            if match_rule(r, tool="write", command=command, path=p):
+                return str(r)
+        for p in reads:
+            if match_rule(r, tool="read", command=command, path=p):
+                return str(r)
+    return ""
+
+
+# ---------------------------------------------------------------- 配置归一化
+
+def normalize_permissions(raw: dict | None, bash_cfg: dict | None = None) -> dict:
+    """合并默认值 + 顶层 permissions + 旧版 tools.bash.allowed_roots 兼容。"""
+    out: dict[str, Any] = {
+        "defaultMode": DEFAULT_MODE,
+        "additionalDirectories": [],
+        "allow": [], "ask": [], "deny": [],
+        "filesystem": {k: [] for k in ("allowWrite", "denyWrite",
+                                       "denyRead", "allowRead", "readRoots")},
+        "opaqueCommands": {"mode": "log", "extra": [], "exempt": [], "audit": True},
+        "approval_timeout_seconds": 60,
+    }
+    src = raw if isinstance(raw, dict) else {}
+    mode = str(src.get("defaultMode") or DEFAULT_MODE)
+    out["defaultMode"] = mode if mode in VALID_MODES else DEFAULT_MODE
+    for key in ("additionalDirectories", "allow", "ask", "deny"):
+        v = src.get(key)
+        out[key] = [str(x) for x in v if str(x).strip()] if isinstance(v, list) else []
+    fs = src.get("filesystem") or {}
+    if isinstance(fs, dict):
+        for key in out["filesystem"]:
+            v = fs.get(key)
+            out["filesystem"][key] = ([str(x) for x in v if str(x).strip()]
+                                      if isinstance(v, list) else [])
+        rm = str(fs.get("readMode") or "log").lower()
+        out["filesystem"]["readMode"] = rm if rm in VALID_SECURITY_MODES else "log"
+    opq = src.get("opaqueCommands") or {}
+    if isinstance(opq, dict):
+        om = str(opq.get("mode") or "log").lower()
+        out["opaqueCommands"]["mode"] = om if om in VALID_SECURITY_MODES else "log"
+        for key in ("extra", "exempt"):
+            v = opq.get(key)
+            out["opaqueCommands"][key] = (
+                [str(x) for x in v if str(x).strip()] if isinstance(v, list) else [])
+        out["opaqueCommands"]["audit"] = bool(opq.get("audit", True))
+    try:
+        out["approval_timeout_seconds"] = max(5, min(600, int(
+            src.get("approval_timeout_seconds") or 60)))
+    except (TypeError, ValueError):
+        pass
+    # 旧字段兼容：config.json 的 tools.bash.allowed_roots + 工作空间 settings
+    legacy = (bash_cfg or {}).get("allowed_roots") or []
+    if isinstance(legacy, (list, tuple)):
+        for r in legacy:
+            if str(r).strip() and str(r) not in out["additionalDirectories"]:
+                out["additionalDirectories"].append(str(r))
+    return out
+
+
+def readable_roots(permissions: dict, workspace_root: str | None,
+                   cwd: str | None, write_roots: list[str]) -> list[str]:
+    """可读根 = 可写根 + filesystem.readRoots（严格读模式用）。"""
+    extra = [str(r) for r in (permissions.get("filesystem") or {}).get("readRoots") or []]
+    return dedupe_roots(list(write_roots) + extra)
+
+
+def writable_roots(permissions: dict, workspace_root: str | None,
+                   cwd: str | None) -> list[str]:
+    """本轮实际可写根 = 工作空间根 + cwd + 额外目录 + allowWrite 中的目录。"""
+    roots: list[str] = []
+    for r in (workspace_root, cwd):
+        n = normalize_root(r)
+        if n:
+            roots.append(n)
+    roots.extend(str(r) for r in permissions.get("additionalDirectories") or [])
+    roots.extend(str(r) for r in (permissions.get("filesystem") or {}).get("allowWrite") or [])
+    return dedupe_roots(roots)
+
+
+# ---------------------------------------------------------------- 核心判定
+
+def evaluate(command: str, *, cwd: str | None, workspace_root: str | None = None,
+             permissions: dict | None = None,
+             bash_cfg: dict | None = None) -> Decision:
+    """判定一条命令是否可执行。返回 Decision（allow / deny / ask）。"""
+    perm = normalize_permissions(permissions, bash_cfg)
+    mode = perm["defaultMode"]
+    dec = Decision(mode=mode)
+    ws = normalize_root(workspace_root) or normalize_root(cwd)
+    roots = writable_roots(perm, ws, cwd)
+    fs = perm["filesystem"]
+    opq = perm["opaqueCommands"]
+    # run_code 走的是「工作空间内临时脚本」这条受控路径，不需要再为 python
+    # 这个首词弹一次审批；_skip_opaque 是服务端内部字段，不写回 config.json。
+    if (bash_cfg or {}).get("_skip_opaque"):
+        opq = {**opq, "mode": "off"}
+    writes, reads = extract_command_paths(command, cwd)
+    dec.write_targets, dec.read_paths = writes, reads
+
+    def violation(path: str, kind: str, detail: str) -> None:
+        dec.violations.append({"path": path, "kind": kind, "detail": detail})
+
+    # 1) deny 规则优先级最高（Claude：deny > ask > allow）
+    hit = _rule_hit(perm["deny"], command=command, writes=writes, reads=reads)
+    if hit:
+        dec.action, dec.rule = "deny", hit
+        dec.reason = f"命令命中 deny 规则 {hit}，已拒绝执行"
+        return dec
+
+    # 2) 文件系统级 denyWrite / denyRead（allowRead 可重新放开 denyRead 区域）
+    allow_read = [str(x) for x in fs.get("allowRead") or []]
+    for p in writes:
+        for pat in fs.get("denyWrite") or []:
+            if path_matches(p, str(pat)):
+                violation(p, "denyWrite", str(pat))
+    for p in reads:
+        if any(path_matches(p, str(a)) for a in allow_read):
+            continue
+        for pat in fs.get("denyRead") or []:
+            if path_matches(p, str(pat)):
+                violation(p, "denyRead", str(pat))
+    if dec.violations:
+        dec.action = "deny"
+        shown = "、".join(v["path"] for v in dec.violations[:3])
+        dec.reason = (f"目标路径被 filesystem.denyWrite / denyRead 规则保护：{shown}。"
+                      "已拒绝执行；如确需访问请调整 permissions.filesystem 配置。")
+        return dec
+
+    # 3) 不透明命令分类：解释器 / 安装器 / 下载器 / VCS 的写目标无法静态解析，
+    #    整条命令按「含写」处理。audit 只旁路写盘，绝不回喂模型。
+    dec.opaque_hits = (find_opaque_commands(command, extra=opq["extra"],
+                                            exempt=opq["exempt"])
+                       if opq["mode"] != "off" else [])
+    if dec.opaque_hits:
+        if opq.get("audit", True):
+            bash_sandbox.audit_event(workspace_root, "opaque_command",
+                                     command=str(command)[:300],
+                                     commands=dec.opaque_hits,
+                                     mode=opq["mode"])
+        if opq["mode"] == "deny":
+            dec.action = "deny"
+            dec.reason = (f"命令含不透明命令 {'、'.join(dec.opaque_hits)}，"
+                          "其代码 / 参数可能写到工作空间之外；opaqueCommands.mode=deny 已拒绝。"
+                          "可改用 run_code（脚本落在工作空间内）或调整该策略。")
+            return dec
+
+    # 4) 读侧边界：默认 log（只记审计，只读引用不连坐）；严格模式可 ask / deny。
+    read_mode = str(fs.get("readMode") or "log").lower()
+    read_roots = readable_roots(perm, ws, cwd, roots)
+    dec.out_of_scope_reads = ([p for p in reads if not is_within_any(p, read_roots)]
+                              if read_mode != "off" else [])
+    if dec.out_of_scope_reads and read_mode != "off":
+        bash_sandbox.audit_event(workspace_root, "outside_read",
+                                 command=str(command)[:300],
+                                 paths=dec.out_of_scope_reads[:10], mode=read_mode)
+        if read_mode == "deny":
+            dec.action = "deny"
+            dec.reason = (f"只读目标超出可读范围（filesystem.readMode=deny）："
+                          f"{'、'.join(dec.out_of_scope_reads[:3])}。"
+                          "确需访问请把目录加入 filesystem.readRoots 或改回 log。")
+            return dec
+
+    # 5) bypassPermissions：除 deny 外一律放行
+    if mode == "bypassPermissions":
+        return dec
+
+    # 6) 越界写目标——这里只检查「写」，只读引用不再连坐
+    shown_roots = "、".join(roots[:4]) if roots else "(未配置)"
+    for p in writes:
+        if not is_within_any(p, roots):
+            violation(p, "outside", shown_roots)
+    out_of_scope = [v for v in dec.violations if v["kind"] == "outside"]
+
+    # 7) 规则：allow 可显式放行，ask 显式要求询问（优先级 ask > allow）
+    rule_ask = _rule_hit(perm["ask"], command=command, writes=writes, reads=reads)
+    rule_allow = _rule_hit(perm["allow"], command=command, writes=writes, reads=reads)
+    if rule_allow and not rule_ask and not out_of_scope and not dec.opaque_hits:
+        dec.rule = rule_allow
+        return dec
+
+    opaque_ask = bool(dec.opaque_hits and opq["mode"] == "ask")
+    read_ask = bool(dec.out_of_scope_reads and read_mode == "ask")
+    need_ask = bool(out_of_scope or rule_ask or opaque_ask or read_ask)
+    # manual：工作空间内的写也要确认（Claude 的 manual 是只读起步）
+    if mode == "manual" and writes and not rule_allow:
+        need_ask = True
+    if not need_ask:
+        return dec
+
+    dec.action = "ask"
+    dec.rule = rule_ask or ""
+    reasons: list[str] = []
+    if out_of_scope:
+        paths = "、".join(v["path"] for v in out_of_scope[:3])
+        reasons.append(f"写目标超出可写范围：{paths}。当前可写根：{shown_roots}。"
+                       "可授权本次执行，或把该目录加入 permissions.additionalDirectories。")
+    if opaque_ask:
+        reasons.append(f"含不透明命令 {'、'.join(dec.opaque_hits)}："
+                       "整段代码 / 参数无法静态解析写目标，需要确认后执行。")
+    if read_ask:
+        reasons.append("只读目标超出可读范围：" + "、".join(dec.out_of_scope_reads[:3]))
+    if rule_ask:
+        reasons.append(f"命令命中 ask 规则 {rule_ask}，需要用户确认后执行")
+    if not reasons:
+        reasons.append(f"权限模式 {mode} 要求确认写操作：" + "、".join(writes[:3]))
+    dec.reason = " ".join(reasons)
+
+    if mode == "dontAsk":
+        dec.action = "deny"
+        dec.reason += "（dontAsk 模式：需要确认的操作一律拒绝）"
+    return dec
+
+
+# ---------------------------------------------------------------- 审批通道
+
+class ApprovalBroker:
+    """一次性授权请求：推 SSE → 等待用户决定 → 放行 / 拒绝。
+
+    ThreadingHTTPServer 下 /api/approval 是另一条连接，可以安全地 set Event，
+    不会与正在等待的 /api/chat 线程互相阻塞。超时按拒绝处理，避免前端不响应
+    时把 Agent 线程永久挂住。
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._pending: dict[str, dict[str, Any]] = {}
+
+    def request(self, payload: dict, *, sse: Callable[[dict], None],
+                timeout: int = 60,
+                on_allow_always: Callable[[dict], None] | None = None) -> dict:
+        token = uuid.uuid4().hex
+        ev = threading.Event()
+        rec: dict[str, Any] = {
+            "event": ev, "decision": None, "sse": sse, "payload": payload,
+            "on_allow_always": on_allow_always,
+        }
+        with self._lock:
+            self._pending[token] = rec
+        try:
+            sse({"type": "approval_required", "token": token,
+                 "timeout_seconds": timeout, **payload})
+            if not ev.wait(max(5, timeout)):
+                return {"action": "deny", "reason": "授权等待超时，已自动拒绝"}
+            return rec["decision"] or {"action": "deny", "reason": "授权被取消"}
+        finally:
+            with self._lock:
+                self._pending.pop(token, None)
+
+    def resolve(self, token: str, action: str) -> tuple[bool, str]:
+        """用户点按钮后调用。action: allow_once / allow_always / deny。"""
+        if action not in ("allow_once", "allow_always", "deny"):
+            return False, "action 必须是 allow_once / allow_always / deny"
+        with self._lock:
+            rec = self._pending.get(token)
+        if not rec:
+            return False, "授权请求已结束或不存在"
+        payload = rec["payload"]
+        decision = {
+            "action": "allow" if action != "deny" else "deny",
+            "allow_always": action == "allow_always",
+            "reason": ("用户已授权本次执行" if action != "deny"
+                       else "用户拒绝了本次执行"),
+        }
+        rec["decision"] = decision
+        try:
+            rec["sse"]({"type": "approval_resolved", "token": token,
+                        "call_id": payload.get("call_id") or "",
+                        "task_index": payload.get("task_index"),
+                        "action": action})
+        except Exception:      # noqa: BLE001  SSE 断开不能影响授权结果
+            pass
+        if action == "allow_always" and rec["on_allow_always"]:
+            try:
+                rec["on_allow_always"](payload)
+            except Exception:  # noqa: BLE001  持久化失败不影响本次授权
+                pass
+        rec["event"].set()
+        return True, decision["reason"]
+
+    def cancel_all(self) -> None:
+        """服务关闭 / 请求取消时叫醒所有等待者。"""
+        with self._lock:
+            items = list(self._pending.values())
+        for rec in items:
+            rec["decision"] = {"action": "deny", "reason": "请求已取消"}
+            rec["event"].set()
+
+
+broker = ApprovalBroker()

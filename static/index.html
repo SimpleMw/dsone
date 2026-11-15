@@ -1,0 +1,395 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>本地大模型对话</title>
+<link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+<div class="app">
+  <!-- ===================== 左侧：会话目录（只放会话相关内容） ===================== -->
+  <aside class="sidebar" id="sidebar">
+    <div class="sidebar-head">
+      <div class="brand">
+        <div class="brand-logo">AI</div>
+        <div class="brand-name">本地大模型对话</div>
+      </div>
+      <button class="btn sidebar-close" id="sidebarClose">关闭</button>
+    </div>
+    <div class="sidebar-scroll">
+      <div class="nav-section-label">会话</div>
+
+      <div class="session-panel">
+        <input id="sessSearch" class="search" type="text" placeholder="🔍 搜索会话…" spellcheck="false" />
+        <!-- 工作空间树：工作空间作分组头（📁），会话列在其下（对标 WorkBuddy） -->
+        <div class="ws-tree" id="wsTree"></div>
+        <div class="row">
+          <button class="btn" id="projNew" title="新建工作空间：输入文件夹地址，留空则使用默认 ~/.dsone">➕ 工作空间</button>
+          <button class="btn" id="exportBtn">导出对话</button>
+        </div>
+        <p class="hint sidebar-hint">模型、上下文、Agent 工具与提示词等配置在左下角「⚙ 设置」中。</p>
+      </div>
+    </div>
+    <div class="sidebar-foot">
+      <button class="btn settings-foot-btn" id="settingsFab" title="设置：模型 / 上下文 / 采样 / Agent 工具 / 提示词 / 工作空间">⚙ 设置</button>
+      <span class="sidebar-foot-note">本地运行 · OpenAI 兼容 API</span>
+    </div>
+  </aside>
+
+  <!-- 窄屏专用：侧栏收起时仍可一键打开设置的左下角浮标 -->
+  <button class="settings-fab-mobile" id="settingsFabMobile" title="设置" aria-label="设置">⚙</button>
+
+  <!-- ===================== 右侧：会话 ===================== -->
+  <main class="main">
+    <div class="topbar">
+      <button class="btn sidebar-toggle" id="sidebarToggle">☰ 会话</button>
+      <div class="title">会话</div>
+      <div class="sp"></div>
+      <div class="ctx-badge" id="ctxBadge">上下文：默认</div>
+      <button class="btn" id="taskToggleBtn" title="显示 / 隐藏右侧任务执行面板">📋 任务</button>
+      <button class="btn" id="logToggleBtn" title="查看实际发给大模型的内容与真实返回（含 tool_call，内存中不持久化）">📜 日志</button>
+      <button class="btn" id="clearCtxBtn" title="将全部历史标记为“不带入下次上下文”（保留显示与存档）">清空上下文</button>
+      <button class="btn" id="clearBtn" title="归档当前对话为 context-history-时间戳 并新建对话">清空</button>
+    </div>
+
+    <div id="log"></div>
+    <div class="typing" id="typing"></div>
+
+    <div class="composer">
+      <textarea id="input" rows="1" placeholder="输入消息，Enter 发送 / Shift+Enter 换行（支持 Markdown）"></textarea>
+      <button class="send" id="sendBtn">发送</button>
+      <button class="send task" id="planBtn" title="把当前输入拆成多个子任务并依次执行">🔧 拆分执行</button>
+      <button class="send stop" id="stopBtn" style="display:none">停止</button>
+    </div>
+  </main>
+</div>
+
+<!-- ===================== 右侧：任务执行抽屉 ===================== -->
+<aside class="task-drawer" id="taskDrawer" aria-label="任务执行">
+  <div class="task-head">
+    <span class="task-title-main">🔧 任务执行</span>
+    <span class="task-mode" id="taskMode">串行</span>
+    <button class="btn" id="taskClose">关闭</button>
+  </div>
+  <div class="task-req-wrap">
+    <div class="task-req-label">原始需求</div>
+    <div class="task-req" id="taskReq"></div>
+  </div>
+  <div class="task-list" id="taskList"></div>
+  <div class="task-actions" id="taskActions">
+    <button class="btn" id="taskAll">全选</button>
+    <button class="btn" id="taskNone">全不选</button>
+    <button class="btn primary" id="taskRun">▶ 执行选中</button>
+  </div>
+  <div class="status" id="taskStatus"></div>
+</aside>
+
+<div class="mask" id="mask"></div>
+<div id="toast"></div>
+
+<!-- ===================== 右侧：对话日志抽屉 ===================== -->
+<aside class="log-drawer" id="logDrawer" aria-label="对话日志">
+  <div class="log-head">
+    <span class="log-title-main">📜 对话日志</span>
+    <span class="log-count" id="logCount">0 次请求</span>
+    <button class="btn" id="logRefresh" title="从服务端内存重新拉取（刷新页面后也可回看）">刷新</button>
+    <button class="btn" id="logClear" title="清空服务端内存中的全部日志">清空</button>
+    <button class="btn" id="logClose">关闭</button>
+  </div>
+  <p class="log-tip">
+    实际发给大模型的内容与真实返回（含 tool_call 与每轮循环）。最新请求在最上方；请求内按执行顺序展示（第 1 轮 → 第 N 轮），🔁 = 本轮发起工具调用、继续循环。仅存内存，刷新页面 / 重启服务即清空。
+  </p>
+  <div class="log-list" id="logList"></div>
+</aside>
+
+<!-- ===================== 设置弹框（左下角「⚙ 设置」打开） ===================== -->
+<div class="settings-overlay" id="settingsOverlay">
+  <div class="settings-modal" role="dialog" aria-modal="true" aria-label="设置">
+    <div class="settings-head">
+      <span class="settings-title">⚙ 设置</span>
+      <span class="settings-sub">模型 / 上下文 / Agent 工具 / MCP / Skills / 提示词 / 工作空间</span>
+      <button class="btn" id="settingsClose">关闭</button>
+    </div>
+    <div class="settings-body">
+      <nav class="settings-tabs" id="settingsTabs" aria-label="设置分类">
+        <div class="settings-group-label">会话</div>
+        <button class="settings-tab" data-pane="workspace">
+          <span class="tab-ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2 2 7l10 5 10-5-10-5z"/><path d="M2 17l10 5 10-5M2 12l10 5 10-5"/></svg></span>
+          工作空间
+        </button>
+
+        <div class="settings-group-label">模型与调用</div>
+        <button class="settings-tab active" data-pane="model">
+          <span class="tab-ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="5" y="5" width="14" height="14" rx="2"/><rect x="9" y="9" width="6" height="6"/><path d="M9 2v3M15 2v3M9 19v3M15 19v3M2 9h3M2 15h3M19 9h3M19 15h3"/></svg></span>
+          模型配置
+        </button>
+        <button class="settings-tab" data-pane="sample">
+          <span class="tab-ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6h10M18 6h2M4 12h4M12 12h8M4 18h12M20 18h0"/><circle cx="16" cy="6" r="2"/><circle cx="10" cy="12" r="2"/><circle cx="18" cy="18" r="2"/></svg></span>
+          采样参数
+        </button>
+        <button class="settings-tab" data-pane="context">
+          <span class="tab-ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2 2 7l10 5 10-5-10-5z"/><path d="m2 12 10 5 10-5"/><path d="m2 17 10 5 10-5"/></svg></span>
+          上下文策略
+        </button>
+
+        <div class="settings-group-label">Agent</div>
+        <button class="settings-tab" data-pane="tools">
+          <span class="tab-ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14.7 6.3a4 4 0 0 0-5.4 5.4L3 18v3h3l6.3-6.3a4 4 0 0 0 5.4-5.4l-2.6 2.6-2-2 2.6-2.6z"/></svg></span>
+          Agent 工具
+        </button>
+        <button class="settings-tab" data-pane="mcp">
+          <span class="tab-ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M8 3H5a2 2 0 0 0-2 2v3M16 3h3a2 2 0 0 1 2 2v3M8 21H5a2 2 0 0 1-2-2v-3M16 21h3a2 2 0 0 0 2-2v-3"/><rect x="8" y="8" width="8" height="8" rx="1"/><path d="M12 8V3M12 21v-5M8 12H3M21 12h-5"/></svg></span>
+          MCP 服务器
+        </button>
+        <button class="settings-tab" data-pane="skills">
+          <span class="tab-ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/><path d="M9 7h7M9 11h5"/></svg></span>
+          Skills
+        </button>
+        <button class="settings-tab" data-pane="prompts">
+          <span class="tab-ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4z"/></svg></span>
+          提示词
+        </button>
+
+        <div class="settings-group-label">工作空间</div>
+        <button class="settings-tab" data-pane="ws-settings">
+          <span class="tab-ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg></span>
+          工作空间设置
+        </button>
+      </nav>
+
+      <div class="settings-panes" id="settingsPanes">
+
+        <!-- 工作空间（纯容器：切换 / 新建 / 重命名 / 删除；由会话树组头的 ⚙ 直达） -->
+        <section class="settings-pane" id="pane-workspace" data-pane="workspace">
+          <div class="pane-head">
+            <div class="pane-title">工作空间</div>
+            <p class="pane-desc">工作空间就是一个文件夹：指定后会在其中创建 <code>.dsone/</code> 存放数据；不指定则默认用用户目录的 <code>.dsone/</code>。会话统一收在 <code>.dsone/sessions/</code> 下，按当前时间一个会话一个文件夹；其它模块与它平级，互不干扰。</p>
+          </div>
+          <div class="cfg-body" id="grp-project">
+            <div class="ws-path" id="wsPathText">当前：—</div>
+            <label>工作空间文件夹地址
+              <input id="wsRootInput" type="text" spellcheck="false" placeholder="如 D:/code/myapp（留空则使用默认 ~/.dsone）" />
+            </label>
+            <div class="row">
+              <button class="btn primary" id="wsOpen">📂 打开/创建为工作空间</button>
+            </div>
+            <div class="sep"></div>
+            <label>工作空间名称
+              <input id="projName" type="text" spellcheck="false" />
+            </label>
+            <div class="row">
+              <button class="btn" id="projSave">保存名称</button>
+            </div>
+            <div class="sep"></div>
+            <button class="btn danger" id="projDelete">🗑 删除当前工作空间</button>
+            <div class="status" id="projStatus"></div>
+          </div>
+        </section>
+
+        <!-- 模型配置 -->
+        <section class="settings-pane active" id="pane-model" data-pane="model">
+          <div class="pane-head">
+            <div class="pane-title">模型配置</div>
+            <p class="pane-desc">保存在浏览器 localStorage，仅本机生效；服务端默认值见 <code>config.json</code>。</p>
+          </div>
+          <div class="cfg-body" id="grp-model">
+            <label>model_id
+              <input id="modelId" type="text" spellcheck="false" />
+            </label>
+            <div class="row">
+              <select id="modelSelect" style="flex:1"></select>
+              <button class="btn" id="cfgFetchModels" title="从 api_base 拉取服务端可用模型，选中即一键填入并保存">🔄 获取列表</button>
+            </div>
+            <p class="hint">一键设置：点「获取列表」从模型服务拉取可用模型，在下拉中选中即自动填入并保存。</p>
+            <label>api_base
+              <input id="apiBase" type="text" spellcheck="false" placeholder="http://127.0.0.1:5757/v1" />
+            </label>
+            <label>api_key
+              <input id="apiKey" type="password" spellcheck="false" placeholder="本地服务可留默认" />
+            </label>
+            <div class="row">
+              <button class="btn" id="cfgTest">测试连接</button>
+              <button class="btn primary" id="cfgSave">保存</button>
+              <button class="btn" id="cfgReset">恢复默认</button>
+            </div>
+            <div class="status" id="cfgStatus"></div>
+          </div>
+        </section>
+
+        <!-- 采样参数 -->
+        <section class="settings-pane" id="pane-sample" data-pane="sample">
+          <div class="pane-head">
+            <div class="pane-title">采样参数</div>
+            <p class="pane-desc">每次发送时以输入框当前值为准，并自动记住上次设定。</p>
+          </div>
+          <div class="cfg-body" id="grp-sample">
+            <label>max_tokens
+              <input id="maxTokens" type="number" value="10240" min="1" />
+            </label>
+            <label>temperature
+              <input id="temperature" type="number" value="0.7" step="0.1" min="0" max="2" />
+            </label>
+            <label class="switch-row">
+              <input type="checkbox" id="taskConfirm" checked />
+              <span>执行前确认任务清单（取消勾选则拆分后自动执行全部，不再弹面板）</span>
+            </label>
+          </div>
+        </section>
+
+        <!-- 上下文策略 -->
+        <section class="settings-pane" id="pane-context" data-pane="context">
+          <div class="pane-head">
+            <div class="pane-title">上下文策略</div>
+            <p class="pane-desc">决定发送给模型的历史消息如何组织，直接影响前缀缓存命中率。</p>
+          </div>
+          <div class="cfg-body" id="grp-context">
+            <div class="cfg-card expanded">
+              <div class="tool-cfg-head cfg-card-toggle" id="backendProfileToggle">后端缓存能力档案 <span class="cfg-card-chev">▾</span></div>
+              <div class="cfg-card-body" id="backendProfileBody">
+                <div id="backendProfileBox" class="hint">读取中…</div>
+                <p class="hint">只读探测 /props、/v1/models 等端点；识别失败一律按「严格前缀」保守处理。需要强制指定时改服务端 config.json 的 <code>cache_profile</code> 段（改完需重启或调 POST /api/config）。</p>
+              </div>
+            </div>
+
+            <label>策略
+              <select id="ctxStrategy">
+                <option value="auto">自动：按后端档案自适应（跨后端推荐）</option>
+                <option value="passthrough">完整历史（前缀缓存命中，推荐本地 KVMem）</option>
+                <option value="truncate">固定前缀 + 尾部窗口（小上下文兜底）</option>
+                <option value="summary">一次性冻结摘要分叉（长会话压缩）</option>
+              </select>
+            </label>
+
+            <!-- 自动模式说明 -->
+            <div id="autoCfg" style="display:none">
+              <p class="hint">读取后端能力档案决定每轮实际策略：检索式 / 超大窗口后端保持完整历史；严格前缀后端在接近窗口上限时启用冻结摘要分叉；无论选哪种策略，历史超过后端窗口都会强制裁剪以免请求失败。</p>
+              <p class="hint">实际生效的策略、选择理由会在顶栏「上下文」徽标与「📜 日志」里逐轮回显。</p>
+            </div>
+
+            <!-- 固定前缀 + 尾部窗口 -->
+            <div id="truncateCfg">
+              <label>历史条数最大值（0=不限）
+                <input id="ctxMaxTurns" type="number" min="0" />
+              </label>
+              <label>历史 token 最大值（0=不限）
+                <input id="ctxMaxTokens" type="number" min="0" />
+              </label>
+              <label>为回复预留 token
+                <input id="ctxReserve" type="number" min="0" />
+              </label>
+              <label>固定保留的头部消息条数（稳定锚）
+                <input id="ctxKeepHead" type="number" min="0" />
+              </label>
+              <p class="hint">超出预算时只丢中间段，保留 system 之后最早的 N 条作为稳定前缀锚 + 最近的尾部窗口。</p>
+            </div>
+
+            <!-- 冻结摘要分叉 -->
+            <div id="summaryCfg" style="display:none">
+              <label>触发条数（近期消息超过即分叉，0=不限）
+                <input id="ctxTrigTurns" type="number" min="0" />
+              </label>
+              <label>触发 token（近期消息超过即分叉，0=不限）
+                <input id="ctxTrigTokens" type="number" min="0" />
+              </label>
+              <label>分叉后保留最近条数（不压缩）
+                <input id="ctxKeepRecent" type="number" min="0" />
+              </label>
+              <label>摘要消息角色
+                <select id="ctxSumRole">
+                  <option value="system">system</option>
+                  <option value="user">user</option>
+                </select>
+              </label>
+              <label class="check"><input id="ctxFreeze" type="checkbox" checked /> 冻结摘要（生成后落盘复用，不每轮重算）</label>
+              <p class="hint">摘要一旦生成就固定分叉点，之后每轮只追加新消息，前缀不再漂移；只有近期消息再次超阈值才生成新分叉（只损失一轮命中）。摘要状态存本会话目录的 <code>context-summary.json</code>。</p>
+            </div>
+
+            <!-- 完整历史 / 前缀缓存 -->
+            <div id="passthroughCfg" style="display:none">
+              <label>「不带入上下文」的处理方式
+                <select id="ctxExcludeMode">
+                  <option value="annotate">固定占位 + 冻结声明（前缀稳定，推荐）</option>
+                  <option value="drop">直接抽掉消息（会打断前缀）</option>
+                </select>
+              </label>
+              <p class="hint">不裁剪、不摘要，每轮把完整历史原样发给后端，由推理服务的 KV 前缀缓存自行检索与复用。工具指南、项目级设定、挂载文件清单、排除声明等运行说明统一<b>冻结在第一条 system 消息末尾</b>（只改浅拷贝、不写回存盘历史），位置不随轮次移动，跨轮前缀逐位一致；只有内容真变化时才会损失一次命中。</p>
+              <p class="hint">回答流式输出时，底部状态栏会实时显示输出速度（tok/s）、已输出 token 数与缓存命中率；本轮统计到达后立即切换为实测值，悬停状态栏可看服务端 prefill / decode 速度与命中口径，逐轮详情见「📜 日志」。切换模型 / 工具开关 / 提示词会让「计算身份」变化，本轮前缀失效一次属预期。</p>
+            </div>
+
+            <div class="row">
+              <button class="btn primary" id="ctxSave">保存策略</button>
+              <button class="btn" id="ctxReset">恢复默认</button>
+            </div>
+            <div class="status" id="ctxStatus"></div>
+          </div>
+        </section>
+
+        <!-- Agent 工具（动态：随服务端 config.json 的 tools.* 自动列出） -->
+        <section class="settings-pane" id="pane-tools" data-pane="tools">
+          <div class="pane-head">
+            <div class="pane-title">Agent 工具</div>
+            <p class="pane-desc">服务端总开关与参数写回 <code>config.json</code> 并热重载；「本会话启用」存浏览器，两层都开才生效。</p>
+          </div>
+          <div class="cfg-body" id="grp-tools">
+            <p class="hint" id="toolsHint">加载中…</p>
+            <!-- 各工具配置卡片由 app.js 动态渲染 -->
+          </div>
+        </section>
+
+        <!-- MCP 服务器（动态：外部工具接入，配置写回 config.json 顶层 mcp 段） -->
+        <section class="settings-pane" id="pane-mcp" data-pane="mcp">
+          <div class="pane-head">
+            <div class="pane-title">MCP 服务器</div>
+            <p class="pane-desc">接入 <code>Model Context Protocol</code> 服务器，把它的工具挂给 Agent。支持 <code>stdio</code>（本地进程）、<code>http</code>（Streamable HTTP）、<code>sse</code>（旧版 HTTP+SSE）。工具名统一为 <code>mcp__服务器__工具</code>；配置写回 <code>config.json</code> 并热重载。</p>
+          </div>
+          <div class="cfg-body" id="grp-mcp">
+            <p class="hint" id="mcpHint">加载中…</p>
+            <!-- 全局开关卡 + 每台服务器一张配置卡，由 app.js 动态渲染 -->
+          </div>
+        </section>
+
+        <!-- Skills（动态：技能清单 + 安装 / 启停 / 预览；文件落 .dsone/skills/） -->
+        <section class="settings-pane" id="pane-skills" data-pane="skills">
+          <div class="pane-head">
+            <div class="pane-title">Skills 技能</div>
+            <p class="pane-desc">每个技能是一个含 <code>SKILL.md</code> 的文件夹，安装到 <code>.dsone/skills/&lt;名称&gt;/</code>：全局技能在 <code>~/.dsone/skills/</code>，工作空间技能在 <code>&lt;工作空间&gt;/.dsone/skills/</code>。系统只把「名称 + 描述」注入提示词，模型需要时用 <code>load_skill</code> 工具读取完整说明。</p>
+          </div>
+          <div class="cfg-body" id="grp-skills">
+            <p class="hint" id="skillsHint">加载中…</p>
+            <!-- 全局设置卡 + 安装卡 + 技能卡片，由 app.js 动态渲染 -->
+          </div>
+        </section>
+
+        <!-- 提示词（可编辑：角色设定 + 工具使用指南；留空 = 恢复代码默认） -->
+        <section class="settings-pane" id="pane-prompts" data-pane="prompts">
+          <div class="pane-head">
+            <div class="pane-title">提示词</div>
+            <p class="pane-desc">保存即写入 <code>config.json</code>；清空文本框并保存 = 回落到代码默认。</p>
+          </div>
+          <div class="cfg-body" id="grp-prompts">
+            <p class="hint" id="promptsHint">加载中…</p>
+            <!-- 各提示词编辑卡片由 app.js 动态渲染 -->
+          </div>
+        </section>
+
+        <!-- 工作空间设置（当前工作空间的 .dsone/settings.json：可写目录白名单等） -->
+        <section class="settings-pane" id="pane-ws-settings" data-pane="ws-settings">
+          <div class="pane-head">
+            <div class="pane-title">工作空间设置</div>
+            <p class="pane-desc">当前工作空间 <code>.dsone/settings.json</code> 的可写目录白名单等。</p>
+          </div>
+          <div class="cfg-body" id="grp-ws-settings">
+            <p class="hint" id="wsSettingsHint">加载中…</p>
+            <!-- 工作空间设置卡片由 app.js 动态渲染 -->
+          </div>
+        </section>
+
+      </div>
+    </div>
+  </div>
+</div>
+
+<script src="app.js"></script>
+</body>
+</html>

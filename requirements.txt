@@ -1,0 +1,4 @@
+# llm.py / agent_loop.py 手工适配 smolagents 的 ChatMessage 形态与 prompt 转换，
+# 升级可能破坏兼容逻辑、进而改变缓存计算身份（前缀逐 token 失效）。
+# 已验证版本：smolagents 1.26.0（openai 3.37.0）。升级前请跑回归自测。
+smolagents==1.26.0

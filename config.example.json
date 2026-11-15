@@ -1,0 +1,162 @@
+{
+  "model": {
+    "model_id": "qwen3.8-27b",
+    "api_base": "http://127.0.0.1:5757/v1",
+    "api_key": "sk-no-key-required",
+    "disable_thinking": true
+  },
+  "context": {
+    "strategy": "passthrough",
+    "passthrough": {
+      "exclude_mode": "annotate"
+    },
+    "truncate": {
+      "max_history_turns": 40,
+      "max_history_tokens": 16000,
+      "reserve_response_tokens": 2048,
+      "keep_head_turns": 4
+    },
+    "summary": {
+      "trigger_turns": 30,
+      "trigger_tokens": 8000,
+      "keep_recent_turns": 20,
+      "summary_prompt": "请阅读下面的对话记录，用一段简洁、信息密度高的中文摘要提炼其中的关键事实、用户偏好、已完成的任务与待办事项，并保留对后续对话有用的细节；忽略寒暄与冗余内容。只输出摘要正文，不要加任何前缀或解释。",
+      "summary_role": "system",
+      "fallback_to_truncate": true,
+      "freeze": true
+    },
+    "tool_history": {
+      "enabled": true,
+      "max_result_chars": 2000,
+      "max_arguments_chars": 1000,
+      "keep_recent_rounds": 2,
+      "head_ratio": 0.6
+    }
+  },
+  "cache_profile": {},
+  "tools": {
+    "bash": {
+      "enabled": true,
+      "timeout_seconds": 30,
+      "max_output_chars": 40960,
+      "output_head_ratio": 0.7,
+      "live_output": true,
+      "live_interval_seconds": 1.0,
+      "job_kill_on_close": true,
+      "max_process_memory_mb": 4096,
+      "max_job_memory_mb": 8192,
+      "network_policy": "ask",
+      "network_allow_loopback": true,
+      "network_allow_hosts": [],
+      "env_mode": "filtered",
+      "env_allow": [],
+      "env_deny": [],
+      "max_rounds": 8,
+      "blocked_patterns": [
+        "rm -rf /",
+        "rm -rf /*",
+        "mkfs",
+        "dd if=",
+        ":(){",
+        "shutdown",
+        "reboot",
+        "halt",
+        "poweroff",
+        "> /dev/sd",
+        "chmod -r 777 /"
+      ],
+      "allowed_prefixes": [],
+      "allowed_roots": [],
+      "diff_roots": [],
+      "force_tool_call_on_action": true,
+      "bash_path": "",
+      "powershell_path": "",
+      "python_path": ""
+    },
+    "run_tasks": {
+      "enabled": true,
+      "max_tasks": 6
+    },
+    "websearch": {
+      "enabled": true,
+      "provider": "searxng",
+      "endpoint": "",
+      "engines": "",
+      "language": "zh-CN",
+      "fallback": "bing",
+      "max_results": 5,
+      "timeout_seconds": 20
+    },
+    "code": {
+      "enabled": true,
+      "timeout_seconds": 60,
+      "max_output_chars": 4000,
+      "runtimes": [
+        {
+          "id": "python",
+          "label": "Python（服务进程 / 已配置解释器）",
+          "kind": "interpreter",
+          "exe": "",
+          "ext": ".py",
+          "template": ""
+        },
+        {
+          "id": "java",
+          "label": "Java（PATH 自动探测）",
+          "kind": "interpreter",
+          "exe": "",
+          "ext": ".java",
+          "template": ""
+        }
+      ]
+    },
+    "webfetch": {
+      "enabled": true,
+      "max_chars": 100000,
+      "timeout_seconds": 20,
+      "max_bytes": 2000000,
+      "max_redirects": 3,
+      "allow_private": true,
+      "verify_ssl": true
+    }
+  },
+  "permissions": {
+    "defaultMode": "acceptEdits",
+    "additionalDirectories": [],
+    "allow": [],
+    "ask": [],
+    "deny": [],
+    "filesystem": {
+      "allowWrite": [],
+      "denyWrite": [],
+      "denyRead": [],
+      "allowRead": [],
+      "readMode": "log",
+      "readRoots": []
+    },
+    "opaqueCommands": {
+      "mode": "ask",
+      "extra": [],
+      "exempt": [],
+      "audit": true
+    },
+    "approval_timeout_seconds": 60
+  },
+  "mcp": {
+    "enabled": false,
+    "timeout_seconds": 30,
+    "max_result_chars": 20000,
+    "context_mode": "auto",
+    "inline_limit": 6,
+    "mcpServers": {}
+  },
+  "skills": {
+    "enabled": true,
+    "include_global": true,
+    "max_content_chars": 20000
+  },
+  "prompts": {
+    "system_prompt": "",
+    "bash_tool_prompt": ""
+  }
+}

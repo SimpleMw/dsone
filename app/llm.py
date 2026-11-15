@@ -1,0 +1,520 @@
+"""
+通过 smolagents 调用大模型的封装。
+
+默认对接本机 llama-server（OpenAI 兼容接口），地址/模型等默认值见 config.py
+（DEFAULT_CONFIG）。如需切换模型 / 地址，可在调用 call_llm 时传入 config 覆盖。
+
+用法：
+    from app.llm import call_llm
+
+    messages = [{"role": "user", "content": "你好"}]
+    text = call_llm(messages)            # 仅返回文本
+    msg  = call_llm(messages, return_full=True)  # 返回完整 ChatMessage
+"""
+from __future__ import annotations
+
+from typing import Any
+
+try:
+    from smolagents import OpenAIServerModel
+except ImportError as exc:  # pragma: no cover
+    raise ImportError(
+        "需要先安装 smolagents：pip install smolagents"
+    ) from exc
+
+from .config import DEFAULT_CONFIG  # noqa: E402
+
+
+# 模块级单例，避免每次调用都重建客户端
+_model: "OpenAIServerModel | None" = None
+
+
+def _build_model(config: dict[str, Any] | None = None) -> "OpenAIServerModel":
+    """根据配置构建 OpenAIServerModel。"""
+    cfg = {**DEFAULT_CONFIG, **(config or {})}
+    return OpenAIServerModel(
+        model_id=cfg["model_id"],
+        api_base=cfg["api_base"],
+        api_key=cfg["api_key"],
+    )
+
+
+def _get_model(config: dict[str, Any] | None = None) -> "OpenAIServerModel":
+    global _model
+    # 传了 config 就重建（允许切换模型 / 地址）；否则复用单例
+    if config or _model is None:
+        _model = _build_model(config)
+    return _model
+
+
+def usage_field(usage: Any, name: str, default=None):
+    """从 OpenAI SDK 的 usage 对象或普通 dict 里取字段（两种形态都兼容）。"""
+    if usage is None:
+        return default
+    if isinstance(usage, dict):
+        return usage.get(name, default)
+    return getattr(usage, name, default)
+
+
+def response_field(obj: Any, name: str, default=None):
+    """取响应对象上的字段，兼容 dict / pydantic 顶层字段 / model_extra 扩展字段。
+
+    llama.cpp 系把 timings 放在 OpenAI 协议之外的扩展字段里，SDK 会收进
+    model_extra（或在 model_dump 里），普通 getattr 取不到，所以统一走这里。
+    """
+    if obj is None:
+        return default
+    if isinstance(obj, dict):
+        return obj.get(name, default)
+    v = getattr(obj, name, None)
+    if v is None:
+        extra = getattr(obj, "model_extra", None)
+        if isinstance(extra, dict):
+            v = extra.get(name)
+    if v is None and hasattr(obj, "model_dump"):
+        try:
+            v = obj.model_dump().get(name)
+        except Exception:  # noqa: BLE001
+            v = None
+    return default if v is None else v
+
+
+def cache_stats(hit_tokens: Any, miss_tokens: Any, *,
+                source: str = "usage",
+                confidence: str = "exact") -> dict[str, Any] | None:
+    """把缓存命中 / 未命中 token 数换算成命中率。
+
+    旧入口保持兼容：cache_stats(hit, miss) 仍等价于 DeepSeek 口径。
+    多口径统一由 cache_stats_from_response() 调用本函数，额外带 source /
+    confidence，前端可据此说明「这个数字是实测还是推断」。
+
+    后端不提供字段、或两者皆为 0（例如空请求）时返回 None——前端据此不显示徽标，
+    避免把「没有数据」误报成「0% 命中」。
+    """
+    if hit_tokens is None and miss_tokens is None:
+        return None
+    try:
+        hit = int(hit_tokens or 0)
+        miss = int(miss_tokens or 0)
+    except (TypeError, ValueError):
+        return None
+    total = hit + miss
+    if total <= 0:
+        return None
+    return {"hit_tokens": hit, "miss_tokens": miss,
+            "hit_ratio": round(hit / total, 4),
+            "source": source, "confidence": confidence}
+
+
+def cache_stats_from_response(usage: Any, *, timings: Any = None) -> dict[str, Any] | None:
+    """多后端统一的命中观测，按口径可信度从高到低依次尝试。
+
+    1. usage.prompt_cache_hit_tokens / prompt_cache_miss_tokens
+       —— DeepSeek API 与 llama-kvmem-server 实测均返回，精确值；
+    2. usage.prompt_tokens_details.cached_tokens
+       —— OpenAI / vLLM 常见口径，miss = prompt_tokens - cached；
+    3. timings.cache_n / timings.prompt_n
+       —— llama.cpp 系（cache_n = 复用 token，prompt_n = 实际 prefill）；
+    4. timings.prompt_n 与总输入 token 的差值
+       —— 只剩 prompt_n 时做推断，标 confidence="low"，前端需注明「推断」。
+
+    全部取不到返回 None，绝不臆造 0%。
+    """
+    hit = usage_field(usage, "prompt_cache_hit_tokens")
+    miss = usage_field(usage, "prompt_cache_miss_tokens")
+    # 两个量必须同时存在：只给一个时另一个按 0 处理会臆造出 100% / 0% 命中率。
+    if hit is not None and miss is not None:
+        return cache_stats(hit, miss, source="usage.prompt_cache_*",
+                           confidence="exact")
+
+    details = usage_field(usage, "prompt_tokens_details")
+    cached = usage_field(details, "cached_tokens")
+    prompt_tokens = usage_field(usage, "prompt_tokens")
+    if cached is not None and prompt_tokens:
+        try:
+            return cache_stats(int(cached), max(0, int(prompt_tokens) - int(cached)),
+                               source="usage.prompt_tokens_details.cached_tokens",
+                               confidence="exact")
+        except (TypeError, ValueError):
+            pass
+
+    cache_n = usage_field(timings, "cache_n") if timings is not None else None
+    prompt_n = usage_field(timings, "prompt_n") if timings is not None else None
+    if prompt_n is not None and cache_n is not None:
+        return cache_stats(cache_n, prompt_n, source="timings.cache_n",
+                           confidence="medium")
+    if prompt_n is not None and prompt_tokens:
+        try:
+            inferred = max(0, int(prompt_tokens) - int(prompt_n))
+        except (TypeError, ValueError):
+            inferred = 0
+        if inferred:
+            return cache_stats(inferred, prompt_n, source="timings.prompt_n(diff)",
+                               confidence="low")
+    return None
+
+
+def perf_stats(timings: Any) -> dict[str, Any] | None:
+    """从 llama.cpp 系 timings 扩展字段提取生成 / 预填充速度。
+
+    KVMem / llama-server 在最后一个流式 chunk（或非流式响应）里返回：
+        predicted_per_second / predicted_n / predicted_ms —— 生成（decode）
+        prompt_per_second    / prompt_n    / prompt_ms    —— 预填充（prefill）
+    这些是服务端实测值，比前端按字数估算更准；DeepSeek / vLLM 等没有该
+    字段时返回 None，前端会退回本地估算速度。字段名统一成 gen_* / prefill_*，
+    避免和 usage.prompt_tokens（输入 token 数）混淆。
+    """
+    if timings is None:
+        return None
+    fields = {
+        "predicted_per_second": "gen_tokens_per_second",
+        "predicted_n": "gen_tokens",
+        "predicted_ms": "gen_ms",
+        "prompt_per_second": "prefill_tokens_per_second",
+        "prompt_n": "prefill_tokens",
+        "prompt_ms": "prefill_ms",
+    }
+    out: dict[str, Any] = {}
+    for src, dst in fields.items():
+        v = usage_field(timings, src)
+        if v is None:
+            continue
+        try:
+            out[dst] = round(float(v), 2)
+        except (TypeError, ValueError):
+            continue
+    return out or None
+
+
+def sanitize_messages(messages: Any) -> list[dict[str, str]]:
+    """
+    把消息列表清洗成标准 {"role": "content"} 形态后再发给模型。
+
+    本项目的消息对象带两个**内部记账字段**：
+      - id                  ：前端为每条消息生成的稳定 id；
+      - include_in_context  ："是否带入下次上下文"的逐条开关。
+    它们原本只服务于前端与上下文裁剪，如果原样透传给 OpenAI 兼容接口，
+    部分严格校验的服务端 / 网关会直接拒收整条请求（表现就是 400 或
+    “wrong content: <内容>” 这类把 content 回显出来的报错）。
+
+    这里统一：
+      1. 剥离内部字段，只保留 role / content；
+      2. 保证 content 是非空字符串——少数服务端（llama-server / LM Studio 系）
+         不接受空字符串，这里兜底为一个空格；
+      3. 兼容 dict 与 smolagents 的 ChatMessage 对象两种形态；
+      4. **合并相邻的同角色消息**（用空行连接）——smolagents 的
+         get_clean_message_list 遇到相邻同角色且 content 为字符串时会直接
+         assert 失败（"Error: wrong content:<内容>"），典型触发场景是
+         任务执行时 [.., user(原始需求), user(任务指令)] 连续两条 user。
+        OpenAI 协议本身允许相邻同角色，合并后语义也更自然（模型看到的是
+         一段完整意图，而不是被切成两条的碎片）。
+    """
+    cleaned: list[dict[str, str]] = []
+    for m in messages or []:
+        if isinstance(m, dict):
+            role = m.get("role")
+            content = m.get("content")
+        else:
+            role = getattr(m, "role", None)
+            content = getattr(m, "content", None)
+        if role is None:
+            continue
+        if content is None:
+            content = ""
+        elif isinstance(content, list):
+            # 多模态 content（文本片段列表）：拼接其中的文本部分，图片片段会被丢弃
+            content = " ".join(
+                str(p.get("text", "")) for p in content if isinstance(p, dict)
+            )
+        if not isinstance(content, str):
+            content = str(content)
+        if content == "":
+            content = " "  # 空 content 会让部分服务端拒绝请求
+        # ---- 普通 chat 模式下的工具轨迹降级 ----
+        # 历史里现在会有标准 assistant(tool_calls) / role=tool 消息。普通模式
+        # 不挂工具 schema，若原样剥成「一条空 assistant + 一堆没有 tool_call_id
+        # 的 tool 文本」，本机虽能容忍但语义退化，严格后端（vLLM / OpenAI）会 400。
+        # 统一转成带出处的普通文本附注：模型仍能看到上轮真实 stdout，不会瞎编。
+        # agent 模式不走 sanitize_messages（直接把 work 发给模型），协议字段不受影响。
+        calls = (m.get("tool_calls") if isinstance(m, dict)
+                 else getattr(m, "tool_calls", None))
+        if role == "tool":
+            cid = (m.get("tool_call_id") if isinstance(m, dict) else "") or ""
+            note = (f"【历史工具输出（call_id={cid}）】\n" if cid
+                    else "【历史工具输出】\n")
+            cleaned.append({"role": "user", "content": note + content})
+            continue
+        if calls:
+            names: list[str] = []
+            for tc in calls or []:
+                fn = tc.get("function") if isinstance(tc, dict) else None
+                nm = (fn or {}).get("name") if isinstance(fn, dict) else None
+                if nm:
+                    names.append(str(nm))
+            summary = "【历史工具调用】" + ("、".join(names) if names else "")
+            content = ("" if content == " " else content + "\n") + summary
+        cleaned.append({"role": str(role), "content": content})
+
+    # 合并相邻同角色消息；role 为空串的异常消息不参与合并
+    merged: list[dict[str, str]] = []
+    for msg in cleaned:
+        if (
+            merged
+            and msg["role"] == merged[-1]["role"]
+            # role=tool 的消息不合并：连续工具结果必须各自保留，
+            # 否则 tool_call_id 配对数量对不上，服务端会 400。
+            and msg["role"] != "tool"
+            and merged[-1]["content"] != " "
+            and msg["content"] != " "
+        ):
+            merged[-1] = {
+                "role": msg["role"],
+                "content": merged[-1]["content"] + "\n\n" + msg["content"],
+            }
+        elif merged and msg["role"] == merged[-1]["role"]:
+            # 一方是空 content 兜底空格：直接跳过这条占位，避免引入无意义空行
+            continue
+        else:
+            merged.append(msg)
+    return merged
+
+
+def _build_completion_kwargs(
+    model,
+    messages: list[dict[str, str]],
+    *,
+    temperature: float | None = None,
+    max_tokens: int | None = None,
+) -> dict[str, Any]:
+    """
+    复用 smolagents 的 prompt 转换逻辑构造底层 OpenAI 请求参数，
+    再统一附加本项目特有的出口控制。
+
+    与直接调 smolagents 的 model(...) 相比，自己持有 kwargs 的好处是：
+    能附加 extra_body（如关闭 qwen3 系 thinking）、失败时降级重试，
+    并在中断时显式关闭底层流。
+    """
+    kwargs = model._prepare_completion_kwargs(
+        messages=sanitize_messages(messages),
+        stop_sequences=None,
+        response_format=None,
+        tools_to_call_from=None,
+        model=model.model_id,
+        custom_role_conversions=model.custom_role_conversions,
+        convert_images_to_image_urls=True,
+    )
+    if temperature is not None:
+        kwargs["temperature"] = temperature
+    if max_tokens is not None:
+        kwargs["max_tokens"] = max_tokens
+    return kwargs
+
+
+def _thinking_extra_body() -> dict[str, Any] | None:
+    """
+    返回关闭 thinking 的 extra_body；配置禁用或无需关闭时返回 None。
+
+    背景：qwen3 系是 thinking 模型，默认会先输出一大段 reasoning_content，
+    轻则把 max_tokens 预算耗光导致 content 为空（用户看到空白回复），
+    重则任务执行/摘要这类短回复场景完全拿不到结果。
+    llama.cpp / vLLM 系服务端通过 chat_template_kwargs 透传模板参数，
+    不认该字段的服务端会报 400 —— 调用方需负责降级重试（见
+    _create_with_fallback）。
+    """
+    cfg = DEFAULT_CONFIG
+    if not cfg.get("disable_thinking", True):
+        return None
+    return {"chat_template_kwargs": {"enable_thinking": False}}
+
+
+def _create_with_fallback(client, kwargs: dict[str, Any]):
+    """
+    带 thinking 关闭参数发起请求；服务端不认 chat_template_kwargs
+    （报 400 / BadRequest）时自动去掉该参数重试一次。
+    """
+    extra = _thinking_extra_body()
+    if extra:
+        try:
+            return client.chat.completions.create(**kwargs, extra_body=extra)
+        except Exception as e:  # noqa: BLE001
+            msg = str(e).lower()
+            if "400" not in msg and "badrequest" not in msg and "unknown" not in msg:
+                raise
+    return client.chat.completions.create(**kwargs)
+
+
+def call_llm(
+    messages: list[dict[str, str]],
+    config: dict[str, Any] | None = None,
+    *,
+    return_full: bool = False,
+    temperature: float | None = None,
+    max_tokens: int | None = None,
+) -> Any:
+    """
+    调用大模型并返回其回复。
+
+    参数:
+        messages:    消息列表，格式为
+                     [{"role": "system", "content": "..."},
+                      {"role": "user",   "content": "..."}]
+                     也兼容 smolagents 的 ChatMessage 结构。
+        config:      可选，覆盖默认模型配置（model_id / api_base / api_key）。
+        return_full: 为 True 时返回完整响应 dict（含 role / content 等），
+                     否则仅返回生成的文本内容（str）。
+        temperature / max_tokens: 可选采样参数；传 None 时使用模型默认值。
+
+    返回:
+        大模型生成的文本（str），或完整响应（dict）。
+    """
+    model = _get_model(config)
+    kwargs = _build_completion_kwargs(
+        model, messages, temperature=temperature, max_tokens=max_tokens
+    )
+    response = _create_with_fallback(model.client, kwargs)
+    if return_full:
+        # 统一返回 dict，便于调用方按字段取用（兼容 pydantic 模型 / 普通对象 / dict）
+        if hasattr(response, "model_dump"):
+            return response.model_dump()
+        if isinstance(response, dict):
+            return response
+        if hasattr(response, "__dict__"):
+            return vars(response)
+        return response
+    # 提取文本：兼容 pydantic 模型与 dict 两种形态
+    if hasattr(response, "choices") and response.choices:
+        msg = response.choices[0].message
+        content = getattr(msg, "content", None)
+        if content is None and isinstance(msg, dict):
+            content = msg.get("content")
+        # thinking 模型在 thinking 未关闭时可能只回 reasoning_content，
+        # 此时兜底用思考内容，避免调用方拿到空回复
+        if not content:
+            reasoning = getattr(msg, "reasoning_content", None)
+            if not reasoning and isinstance(msg, dict):
+                reasoning = msg.get("reasoning_content")
+            content = reasoning or ""
+        return content
+    if hasattr(response, "content"):
+        return response.content
+    if isinstance(response, dict):
+        return response.get("content")
+    return response
+
+
+def stream_llm(
+    messages: list[dict[str, str]],
+    config: dict[str, Any] | None = None,
+    *,
+    temperature: float | None = None,
+    max_tokens: int | None = None,
+    stop_event=None,
+):
+    """
+    流式调用大模型，逐段 yield 数据（用于网页 SSE 对话）。
+
+    每次 yield 一个 dict，类型如下：
+        {"type": "delta", "content": "<新增文本片段>"}
+        {"type": "usage", "usage": {"input_tokens": int, "output_tokens": int,
+                                    "cache": {"hit_tokens", "miss_tokens", "hit_ratio",
+                                              "source", "confidence"},
+                                    "perf": {"gen_tokens_per_second", "gen_tokens",
+                                             "gen_ms", "prefill_tokens_per_second",
+                                             "prefill_tokens", "prefill_ms"}}}
+                                  # cache 仅在后端提供任一命中口径时出现；
+                                  # confidence=low 表示由 timings.prompt_n 推断；
+                                  # perf 仅在 llama.cpp 系返回 timings 时出现，
+                                  # 前端流式期间仍按 delta 估算实时速度，流结束后
+                                  # 用这里的服务端实测值作为最终平均速度
+        {"type": "finish", "reason": "<finish_reason>"}   # 流正常结束时透出结束原因
+        {"type": "error", "message": "<错误信息>"}   # 仅在异常时由调用方包装
+
+    finish 事件的 reason 取值（OpenAI 协议）：
+        stop    —— 自然结束（模型自行停止）；
+        length  —— 达到 max_tokens 上限，回答被**截断**（调用方应续写或提示用户）；
+        tool_calls / content_filter 等 —— 其他结束原因。
+    用户主动中断（stop_event 置位）时**不会**发 finish 事件。
+
+    参数与 call_llm 一致（config / temperature / max_tokens）。
+    """
+    model = _get_model(config)
+
+    # 复用 smolagents 的 prompt 转换逻辑，构造底层 OpenAI 请求参数
+    # （custom_role_conversions / 图片转 url 等），再自己持有流式对象，
+    # 便于在中断时显式关闭底层连接，真正停止 llama-server 继续生成。
+    # 注意：与 call_llm 一致，出口前先清洗，避免 id / include_in_context
+    # 这类内部字段流到服务端触发严格校验失败。
+    completion_kwargs = _build_completion_kwargs(
+        model, messages, temperature=temperature, max_tokens=max_tokens
+    )
+
+    stream = None
+    try:
+        stream = _create_with_fallback(
+            model.client,
+            completion_kwargs | {
+                "stream": True,
+                "stream_options": {"include_usage": True},
+            },
+        )
+        saw_content = False
+        reasoning_buf: list[str] = []
+        finish_reason: str | None = None
+        # 命中统计统一在流结束后发一次：usage 与 timings 可能分处不同 chunk
+        # （llama.cpp 把 timings 放在最后一个 chunk 的扩展字段里），
+        # 边读边发会漏掉后到的口径，也可能让前端收到两个互相覆盖的 usage 事件。
+        last_usage = None
+        last_timings = None
+        for event in stream:
+            # 外部取消信号（前端点“停止”）：立即退出，触发 finally 关闭底层流
+            if stop_event is not None and stop_event.is_set():
+                break
+            u = response_field(event, "usage")
+            if u is not None:
+                last_usage = u
+            t = response_field(event, "timings")
+            if t is not None:
+                last_timings = t
+            if event.choices:
+                choice = event.choices[0]
+                # 结束原因通常只在最后一个 chunk 带上（delta 为空、finish_reason 有值）
+                fr = getattr(choice, "finish_reason", None)
+                if fr:
+                    finish_reason = fr
+                if choice.delta and choice.delta.content:
+                    saw_content = True
+                    yield {"type": "delta", "content": choice.delta.content}
+                elif choice.delta:
+                    # thinking 模型：若服务端未关闭 thinking，先收集 reasoning，
+                    # 仅在整个流结束仍无正文时兜底转成 delta，避免用户看到空白回复
+                    rc = getattr(choice.delta, "reasoning_content", None)
+                    if rc:
+                        reasoning_buf.append(rc)
+        if not saw_content and reasoning_buf:
+            yield {"type": "delta", "content": "".join(reasoning_buf)}
+        if last_usage is not None or last_timings is not None:
+            cache = cache_stats_from_response(last_usage, timings=last_timings)
+            usage_obj = {
+                "input_tokens": usage_field(last_usage, "prompt_tokens") or 0,
+                "output_tokens": usage_field(last_usage, "completion_tokens") or 0,
+            }
+            if cache:
+                usage_obj["cache"] = cache
+            perf = perf_stats(last_timings)
+            if perf:
+                usage_obj["perf"] = perf
+            yield {"type": "usage", "usage": usage_obj}
+        # 流自然结束时透出结束原因；用户主动中断时不发（调用方按 stopped 处理）。
+        # 关键场景：reason=length 表示回答被 max_tokens 截断，若丢弃该信号，
+        # 上层无法感知“没输出完”，用户只会看到一段断在中途的文本。
+        if finish_reason and not (stop_event is not None and stop_event.is_set()):
+            yield {"type": "finish", "reason": finish_reason}
+    finally:
+        # 关键：无论正常结束、异常、还是被调用方 close()（GeneratorExit），
+        # 都显式关闭底层 OpenAI 流，真正断开与 llama-server 的连接，
+        # 否则服务端会一直把请求生成完。
+        if stream is not None:
+            try:
+                stream.close()
+            except Exception:
+                pass
