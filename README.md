@@ -559,8 +559,18 @@ Windows 找不到 Git Bash 时会**明确降级**为 cmd.exe，并把「当前�
 schema，因此不触发 `compute_identity()` 指纹变化、不用走「新增工具五处接线」。
 `run_code` 把 `code` 写进 `<会话目录>/.dsone/tmp/`（被 diff 的 INTERNAL_NAMES 排除）
 再交给解释器，结果与 `run_bash` 同结构，额外回告 `runtime` / `script`；`file` 参数
-可执行工作空间里已有脚本，`template` 可自定义 Java 编译 / classpath 之类的启动形式，
-Maven / Gradle 工程构建仍走 `run_bash`。
+可执行工作空间里已有脚本，`template` 可自定义启动形式，Maven / Gradle 工程构建仍走
+`run_bash`。
+
+**Java 单文件执行（2026-11-15）**：JDK 8 没有 source-file mode（JDK 11 才有
+`java Foo.java`），旧实现统一拼 `{java.exe} {临时脚本}`，JDK 8 会把 Windows 路径当类名，
+报「找不到或无法加载主类 C:.Users...」；而 javac 又要求 `public class` 名与文件名一致，
+所以也不能继续用 `run_code_<hash>.java`。现在 Java 运行时统一走「解析 package +
+主类名 → 写 `<ClassName>.java` 到 `<cwd>/.dsone/tmp/java_<call_id>/` →
+`javac -encoding UTF-8 -d .` → `java -Dfile.encoding=UTF-8 -cp . <全限定类名>`」，
+JDK 8 / 11 / 19 / 21 均实测通过（含中文输出、package、args、file 模式）。javac 取运行时
+`exe` 同目录，找不到时回落 PATH；两者都没有（纯 JRE）才回落旧 source-file mode。
+`template` 非空时完全尊重自定义，不走自动编译。
 
 三个桥接路径是**启动期平台剖面的内部兜底**，由服务端自动探测，**不再出现在设置面板**：
 `tools.bash.bash_path` / `powershell_path` / `python_path` 仍可在 `config.json` 里手工指定
@@ -574,7 +584,7 @@ Maven / Gradle 工程构建仍走 `run_bash`。
 **提示词职责收敛（2026-11-15）**：与执行相关、会进模型上下文的文本各有单一职责：
 | 位置 | 职责 |
 | --- | --- |
-| `tools.describe_shell_env()` → L3【命令环境】 | **环境数据**：启动期平台剖面、统一 shell、降级说明、已登记运行时 id。按配置组合缓存、冻结在 L0 |
+| `tools.describe_shell_env()` → L3【命令环境】 | **环境数据**：启动期平台剖面、统一 shell、降级说明，以及 `tools.code.runtimes` 的**全部可用环境**（id / label / 启动时探测一次的版本 / exe 路径）。明确写了「问有哪些环境直接按清单作答、不要逐个探测」——否则模型会绕开配置自己 `ls` / `where` / `-version`（会话 22-24-47 实测连跑 3 条探测命令，还把 4 Java + 1 Python 数成「5 个 Java」）。版本按 exe 缓存、按配置组合缓存整段文本，冻结在 L0 逐 token 稳定 |
 | `prompt.BASH_TOOL_PROMPT` / `CODE_TOOL_PROMPT` → `prompts.*` | **行为规则**：先执行再下结论、怎么读返回值、失败怎么改、权限、rounds_left。非空 config.json 覆写会整段替换 |
 | `bash_tool_schema()` / `code_tool_schema()` 的 description | **参数协议**：command / command_type / runtime / code / file 怎么填 |
 | `tool_history` 占位 hint、失败 hint、`_LAST_ROUND_PROMPT` | **单次结果的可操作补充**，不写进 system |
@@ -754,6 +764,12 @@ HTTP 状态、类型不支持、重定向过多、请求超时、HTTPS 证书链
 
 > `run_code` 的脚本固定落在 `<cwd>/.dsone/tmp/` 内，属于受控路径，内部标记
 > `_skip_opaque` 跳过上述首词审批；模型仍须通过 `run_bash` 的写边界校验。
+
+**结果判读**：`ok` 只等于「进程退出码为 0」。`;` / `&&` 串起来的探测命令，末段
+`grep` 无匹配会让整条命令返回 1（`ok=false`、`error=命令退出码 1`），但前几段
+stdout 完全有效、且 stderr 为空 —— 这不是整条命令失败。此时结果会带 `hint` 说明
+「无 stderr / 末段无匹配」，模型应直接采用已有输出。要整体返回 0，在末段加
+`|| true`。真正的失败（编译错误、找不到命令、越界拒绝）一定有 stderr 或 error。
 
 `tools.bash` 仍保留执行层限制，写入时经 `_TOOL_FIELD_SCHEMA` 白名单校验 + 范围钳制；
 单次 `/api/chat` 请求体**无法临时放宽**约束：

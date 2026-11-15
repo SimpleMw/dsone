@@ -852,6 +852,19 @@ def _build_argv(command: str, *, command_type: str | None = None,
 
 
 _SHELL_ENV_CACHE: dict[str, str] = {}
+# 运行时版本探测结果按 exe 缓存：L0 文本必须逐 token 稳定，不能每轮重跑进程。
+_RUNTIME_VERSION_CACHE: dict[str, str] = {}
+
+
+def _runtime_version(exe: str) -> str:
+    """探测一次运行时版本并缓存；探测失败返回空串，绝不让 L0 生成失败。"""
+    if not exe:
+        return ""
+    if exe in _RUNTIME_VERSION_CACHE:
+        return _RUNTIME_VERSION_CACHE[exe]
+    ver = _probe_version(exe) if os.path.isfile(exe) else ""
+    _RUNTIME_VERSION_CACHE[exe] = ver
+    return ver
 
 
 def describe_shell_env(*, bash_path: str | None = None,
@@ -866,9 +879,11 @@ def describe_shell_env(*, bash_path: str | None = None,
     或增删运行时才会变一次（损失一次 KV 命中），之后逐 token 稳定。
     """
     rt = [r for r in (runtimes or []) if isinstance(r, dict) and r.get("id")]
+    # exe 进 key：配置里改了解释器地址也要重新生成清单；版本探测结果本身按 exe 缓存。
     key = "\n".join([str(x or "") for x in
                      (bash_path, powershell_path, python_path)]
-                    + [f"{r.get('id')}:{r.get('label') or ''}" for r in rt])
+                    + [f"{r.get('id')}:{r.get('label') or ''}:{r.get('exe') or ''}"
+                       for r in rt])
     cached = _SHELL_ENV_CACHE.get(key)
     if cached is not None:
         return cached
@@ -892,8 +907,18 @@ def describe_shell_env(*, bash_path: str | None = None,
             "路径用反斜杠，不支持 ls / cat / grep / 管道。",
         ]
     if rt:
-        ids = "、".join(f"{r.get('id')}（{r.get('label') or r.get('id')}）" for r in rt[:12])
-        lines.append(f"- 已登记运行时（用 run_code 的 runtime 参数选择）：{ids}。")
+        lines.append(f"- 已登记运行时：以下 {len(rt)} 条是设置 → Agent 工具 → 代码执行里"
+                     "登记的**全部可用环境**，run_code 的 runtime 填其中的 id。")
+        for r in rt[:12]:
+            rid = str(r.get("id") or "").strip()
+            label = str(r.get("label") or rid).strip()
+            rec, _ = resolve_runtime(rid, runtimes, python_path=python_path)
+            exe = str((rec or {}).get("exe") or r.get("exe") or "").strip()
+            ver = _runtime_version(exe)
+            lines.append(f"    · {rid} — {label}｜{ver or '版本未探测到'}｜{exe or '路径未登记'}")
+        lines.append("- 用户问「有哪些环境 / 有哪些 Java / Python 版本 / 装在哪」时，"
+                     "**直接按上面清单作答**，不要再用 ls / where / -version 逐个探测；"
+                     "只有需要精确构建号或验证某环境是否真的可用时才执行一次。")
     lines.append("- 工具结果的 env 回告本次实际 shell，command_type 回告是否做过桥接；"
                  "跑 Python / Java 代码优先用 run_code，不要拼长串 python -c。")
     text = "\n".join(lines)
@@ -1347,6 +1372,14 @@ def run_bash(
             base["hint"] = (
                 f"本次 shell 为 {base['env']}；「命令未找到」通常是语法与 shell 不匹配。"
                 + extra + " 一条命令里不要混用两套语法。")
+        elif (proc.returncode == 1 and not err and base["stdout"].strip()
+              and any(k in command for k in ("grep", "|", ";", "&&"))):
+            # `;` 串起来的探测命令很常见：末段 grep 无匹配 → 整体 exit 1，
+            # 但前面几段的输出完全有效。不加说明时模型会把整条命令当失败重跑。
+            base["hint"] = (
+                "这是复合命令：退出码 1 通常来自末段 grep / 条件判断无匹配，"
+                "且本次没有任何 stderr，前面几段的 stdout 仍然有效，不要判成整条失败。"
+                "若希望整体返回 0，可在末段加 `|| true`。")
     return base
 
 
@@ -1510,6 +1543,77 @@ def resolve_runtime(rid: str, runtimes: Any = None,
             "template": ""}, ""
 
 
+# ----------------------- Java 单文件执行 -----------------------
+# JDK 8 没有 source-file mode（JDK 11 才支持 `java Foo.java`），旧实现统一拼
+# `{java.exe} {临时脚本}`：JDK 8 会把 Windows 路径当类名，报「找不到或无法加载
+# 主类 C:.Users...」；而 javac 又要求 public 类名与文件名一致，所以临时文件名
+# 也不能是 run_code_<hash>.java。这里统一走「写 <ClassName>.java → javac -d
+# 独立目录 → java -cp . <全限定类名>」，JDK 8/11/17/21 都能跑，中文也稳定。
+_JAVA_PKG_RE = re.compile(r"^\s*package\s+([\w.]+)\s*;", re.M)
+_JAVA_PUBLIC_TYPE_RE = re.compile(
+    r"\bpublic\s+(?:(?:final|abstract|sealed|non-sealed|static)\s+)*"
+    r"(?:class|interface|enum|record)\s+([A-Za-z_$][\w$]*)")
+_JAVA_ANY_TYPE_RE = re.compile(
+    r"\b(?:class|interface|enum|record)\s+([A-Za-z_$][\w$]*)")
+
+
+def _java_main_class(source: str) -> tuple[str, str]:
+    """从源码里取主类名与包名；注释 / 字符串里的伪 class 先剥掉。"""
+    src = re.sub(r"/\*.*?\*/", " ", source or "", flags=re.S)
+    src = re.sub(r"//[^\n]*", " ", src)
+    src = re.sub(r'"(?:\\.|[^"\\])*"', '""', src)
+    src = re.sub(r"'(?:\\.|[^'\\])*'", "''", src)
+    m = _JAVA_PUBLIC_TYPE_RE.search(src) or _JAVA_ANY_TYPE_RE.search(src)
+    pkg = _JAVA_PKG_RE.search(src)
+    return (m.group(1) if m else ""), (pkg.group(1) if pkg else "")
+
+
+def _build_java_command(*, exe: str, script: str, source: str, extra: str,
+                        prof: Any, cwd: str | None, call_id: str | None,
+                        from_file: bool = False) -> tuple[str, str]:
+    """构造 javac + java 命令，返回 (命令, 展示用的脚本路径)。
+
+    返回空命令表示条件不具备（无类名 / 无 javac / 写文件失败），调用方回落到
+    旧的 source-file mode，保证 JDK 11+ 的自定义用法不被破坏。
+    """
+    cls, pkg = _java_main_class(source)
+    if not cls:
+        return "", script
+    javac = os.path.join(os.path.dirname(exe),
+                         "javac.exe" if os.name == "nt" else "javac")
+    if not os.path.isfile(javac):
+        javac = shutil.which("javac") or ""
+    if not javac:
+        return "", script
+    safe = re.sub(r"[^A-Za-z0-9_-]", "_", str(call_id or "run"))[-12:]
+    workdir = os.path.join(os.path.abspath(str(cwd or os.getcwd())),
+                           ".dsone", "tmp", "java_" + safe)
+    try:
+        os.makedirs(workdir, exist_ok=True)
+    except OSError:
+        return "", script
+    display = script
+    if from_file:
+        src_q = _quote_shell_exe(script, prof)
+        srcdir_q = _quote_shell_exe(os.path.dirname(script), prof)
+    else:
+        try:
+            display = os.path.join(workdir, cls + ".java")
+            with open(display, "w", encoding="utf-8", newline="\n") as f:
+                f.write(source)
+        except OSError:
+            return "", script
+        src_q = shlex.quote(cls + ".java")
+        srcdir_q = "."
+    fqcn = f"{pkg}.{cls}" if pkg else cls
+    command = (f"cd {_quote_shell_exe(workdir, prof)} && "
+               f"{_quote_shell_exe(javac, prof)} -encoding UTF-8 "
+               f"-sourcepath {srcdir_q} -d . {src_q} && "
+               f"{_quote_shell_exe(exe, prof)} -Dfile.encoding=UTF-8 "
+               f"-cp . {fqcn}{extra}")
+    return command, display
+
+
 def _empty_exec_result(env: str = "") -> dict[str, Any]:
     """与 run_bash 同形的失败结果，前端卡片不需要为 run_code 写第二套渲染。"""
     return {"env": env, "command_type": "posix", "ok": False,
@@ -1591,10 +1695,27 @@ def run_code(runtime: str, code: str | None = None, file: str | None = None,
     path_q = shlex.quote(_msys_path(script) if prof.path_style == "msys"
                          else script.replace("\\", "/"))
     template = str(rec.get("template") or "").strip()
+    command = ""
     if template:
         command = (template.replace("{exe}", exe_q).replace("{file}", path_q)
                    .replace("{args}", extra.strip()))
-    else:
+    elif str(rec.get("ext") or "").lower() == ".java":
+        from_file = not (code and str(code).strip())
+        if from_file:
+            try:
+                with open(script, "r", encoding="utf-8", errors="replace") as f:
+                    java_source = f.read()
+            except OSError:
+                java_source = ""
+        else:
+            java_source = str(code)
+        command, java_display = _build_java_command(
+            exe=rec["exe"], script=script, source=java_source, extra=extra,
+            prof=prof, cwd=cwd, call_id=call_id, from_file=from_file)
+        if command:
+            script = java_display
+    if not command:
+        # JDK 11+ 的 source-file mode / 自定义 template / 无法解析类名时的回落。
         command = f"{exe_q} {path_q}{extra}"
 
     result = run_bash(command, cfg=bash_cfg, cwd=cwd,
