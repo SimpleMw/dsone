@@ -212,7 +212,9 @@ async function main() {
   const st0 = JSON.parse(initial);
   check("Agent 工具分组已展开", st0.groupVisible, true);
   check("Agent 工具卡已渲染", st0.toolCards > 0, true);
-  check("三张工具卡（bash / run_tasks / websearch）", st0.toolCards, 3);
+  // 面板随 config.json 的 tools.* 动态生成；当前 5 张：
+  // bash / run_tasks / websearch / code / webfetch（新增工具时同步此数）。
+  check("工具卡覆盖 5 个服务端工具", st0.toolCards, 5);
   check("工具卡折叠体默认不可见", st0.toolBodyVisible, 0);
   check("工具卡标题行可见", st0.toolHeadVisible, st0.toolCards);
   check("工具卡有本会话状态徽标", st0.toolChips.every((c) => /本会话/.test(c)), true);

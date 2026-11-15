@@ -10,6 +10,7 @@ from __future__ import annotations
 import os
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 
@@ -102,8 +103,11 @@ check("Job 常量齐全", S.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE == 0x2000
       and S.JOB_OBJECT_LIMIT_JOB_MEMORY == 0x200)
 check("SetInformationJobObject 已接线", "SetInformationJobObject" in
       (ROOT / "app" / "bash_sandbox.py").read_text(encoding="utf-8"))
-check("tools._win_create_job 传 cfg", "_win_create_job(cfg)" in
-      (ROOT / "app" / "tools.py").read_text(encoding="utf-8"))
+check("进程子系统已抽出独立模块", (ROOT / "app" / "bash_process.py").exists()
+      and "def _win_create_job" in (ROOT / "app" / "bash_process.py").read_text(encoding="utf-8"))
+check("作业对象创建接受 cfg 保护标志", all(s in
+      (ROOT / "app" / "bash_process.py").read_text(encoding="utf-8")
+      for s in ("def _win_create_job", "win_apply_job_limits")))
 if os.name == "nt":
     try:
         h = T._win_create_job({"job_kill_on_close": True,
@@ -143,6 +147,29 @@ check("实时输出不进入 tool_result 结构", "live" not in res)
 check("登记表已清理", "sandbox-live" not in T._active_bash)
 check("耗时符合预期", time.monotonic() - t0 < 12)
 
+# ---------------------------------------------------------------- kill 路径（job / 进程组）
+kill_box = {}
+kill_th = threading.Thread(
+    target=lambda: kill_box.update(r=T.run_bash(
+        "sleep 30", cfg={"timeout_seconds": 60}, cwd=CWD,
+        call_id="sandbox-kill", req_id="sandbox")),
+    daemon=True)
+kill_th.start()
+had_job = False
+for _ in range(100):
+    if "sandbox-kill" in T._active_bash:
+        had_job = bool(T._active_bash["sandbox-kill"].get("job"))
+        break
+    time.sleep(0.05)
+check("kill 用例进程已登记", "sandbox-kill" in T._active_bash)
+check("Windows 走作业对象路径", had_job if os.name == "nt" else True)
+check("kill_bash 找到目标", T.kill_bash("sandbox-kill"))
+kill_th.join(12)
+check("kill 后 run_bash 及时返回", not kill_th.is_alive())
+check("kill 后结果标记 killed_by_user",
+      bool((kill_box.get("r") or {}).get("killed_by_user")))
+check("kill 后登记表清空", "sandbox-kill" not in T._active_bash)
+
 # ---------------------------------------------------------------- 进程登记持久化
 old_path = S.get_persist_path()
 persist_file = os.path.join(tempfile.mkdtemp(prefix="dsone-persist-"), "active_bash.jsonl")
@@ -177,7 +204,8 @@ app_js = (ROOT / "static" / "app.js").read_text(encoding="utf-8")
 css = (ROOT / "static" / "styles.css").read_text(encoding="utf-8")
 readme = (ROOT / "README.md").read_text(encoding="utf-8")
 check("超时/停止走 job 感知 kill", tools_py.count("_kill_active_bash(call_id, proc)") >= 2
-      and "def _kill_active_bash" in tools_py)
+      and "def _kill_active_bash" in
+      (ROOT / "app" / "bash_process.py").read_text(encoding="utf-8"))
 check("Popen 传过滤后的 env", "env=sandbox.build_child_env(cfg)" in tools_py)
 check("Popen 用临时文件承接输出", "stdout=out_fh" in tools_py and "stderr=err_fh" in tools_py)
 check("check_command_safety 接硬拒绝", "sandbox.hard_deny_reason" in tools_py)

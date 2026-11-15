@@ -24,6 +24,8 @@ dsone/
 │   ├── agent_loop.py     # Agent 工具调用循环（ReAct 式 function calling）
 │   ├── llm_log.py        # LLM 对话日志（内存环形缓冲，供前端日志面板，不持久化）
 │   ├── tools.py          # 工具注册表 + 启动期平台剖面 + 内置工具（run_bash / run_code / run_tasks / websearch / webfetch）
+│   ├── bash_process.py   # 进程生命周期（登记表 / Job Object / 进程树终止 / 后台守护），从 tools.py 抽出
+│   ├── bash_sandbox.py   # bash 纵深防御（网络 / 环境变量 / 硬拒绝 / 审计 / 孤儿登记），纯函数无状态
 │   ├── permissions.py    # Claude Code 风格文件权限（工作空间边界 / 读写分离 / 规则 / 审批）
 │   ├── mcp.py            # MCP 客户端（stdio / http / sse，工具发现、调用、连接生命周期）
 │   ├── mcp_config.py     # 市面通用 mcpServers JSON ↔ 内部 servers 列表互转（纯函数）
@@ -44,6 +46,13 @@ dsone/
 │   └── test_ui_workspace.js   # 浏览器端到端：项目 + 会话侧栏（Edge + CDP，需本服务在跑）
 └── requirements.txt
 ```
+
+> **上帝文件治理（2026-11-15）**：`server.py` / `tools.py` / `agent_loop.py` 仍是
+> 单文件大模块。本轮把 `tools.py` 里内聚的「进程登记 + Windows Job Object + 进程树
+> 终止 + 后台守护」整段（436 行）抽到 `app/bash_process.py`，并把新增的边界安全逻辑
+> 放进 `app/bash_sandbox.py`；`tools.py` 通过同名别名保持全部旧调用点兼容，
+> 老会话回放与自测脚本无需改动。`server.py` 的路由拆成 `app/api/` 属于更大的
+> 结构性重构，需单开一轮（本轮安全改动不与大搬迁混在一起）。
 
 ## 安装
 

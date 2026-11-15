@@ -310,5 +310,41 @@ check("严格网络策略仍放行本机", ok, why)
 check("run_code 内部豁免不透明审批",
       ev("python /tmp/x.py", opq_ask, bash_cfg={"_skip_opaque": True}).action == "allow")
 
+# ---- P3：绕过回归（变量 / MSYS / ~ / junction / 同前缀目录） ----
+check("变量展开的动态写目标被标为不透明",
+      "dynamic_path" in P.find_opaque_commands("echo x > $OUT/a.txt"))
+check("命令替换的动态写目标被标为不透明",
+      "dynamic_path" in P.find_opaque_commands("touch $(date +%s).log"))
+check("纯读变量不误报动态写目标",
+      "dynamic_path" not in P.find_opaque_commands("echo $HOME"))
+d = ev("echo x > $OUT/a.txt", opq_ask)
+check("动态写目标在 ask 模式下要确认", d.action == "ask")
+if os.name == "nt":
+    check("MSYS /c/ 路径写越界被识别",
+          ev("echo hi > /c/Windows/x.txt", opq_off).action == "ask")
+check("cp 目标 ~ 越界被识别", ev("cp a ~/x.txt", opq_off).action == "ask")
+check("同前缀目录不放行（F:/project-evil）",
+      not P.is_within(os.path.normcase(os.path.realpath("F:/project-evil/a.txt")),
+                      P.normalize_root("F:/project")))
+# junction / 符号链接：realpath 必须穿透到真实目标，不能只看链接所在目录。
+link_root = tempfile.mkdtemp(prefix="dsone-link-outside-")
+link = WS + "/link_out"
+created_link = False
+try:
+    if os.path.lexists(link):
+        os.remove(link)
+    os.symlink(link_root, link, target_is_directory=True)
+    created_link = True
+except (OSError, NotImplementedError, AttributeError):
+    pass
+if created_link:
+    check("junction/符号链接穿透后判定越界",
+          not P.is_within(P.normalize_path(link + "/x.txt", CWD) or "",
+                          P.normalize_root(WS) or "")
+          and ev("echo hi > " + link + "/x.txt", opq_off).action == "ask")
+    os.remove(link)
+else:
+    check("当前系统不支持建符号链接，跳过 junction 用例", True)
+
 print(f"\n权限模型自测：PASS {PASS} / FAIL {FAIL}")
 sys.exit(1 if FAIL else 0)

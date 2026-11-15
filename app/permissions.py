@@ -129,11 +129,17 @@ _OPAQUE_READONLY: dict[str, set[str]] = {
 _OPAQUE_WRAPPERS = {"nohup", "env", "sudo", "timeout", "nice", "time",
                     "command", "builtin", "setsid", "exec"}
 _NUMERIC_ARG_RE = re.compile(r"^-{1,2}\d+(?:\.\d+)?[smhd]?$|^-n\d+$")
+# 动态路径：$VAR / ${…} / `cmd` / $(cmd) / glob——写目标无法静态解析。
+_DYNAMIC_PATH_RE = re.compile(r"[$\x60*?]")
 
 
 def find_opaque_commands(command: str, extra: Iterable[str] = (),
                          exempt: Iterable[str] = ()) -> list[str]:
-    """找出命令里「无法静态解析写目标」的首词，去重保序。"""
+    """找出命令里「无法静态解析写目标」的首词，去重保序。
+
+    除了解释器 / 安装器，还把「重定向右侧或写类命令操作数里出现变量、
+    命令替换、glob」的命令标成 ``dynamic_path``，一起按含写处理。
+    """
     universe = set(_OPAQUE_COMMANDS) | {
         os.path.basename(str(x)).lower().removesuffix(".exe") for x in extra}
     exempt_set = {
@@ -157,6 +163,21 @@ def find_opaque_commands(command: str, extra: Iterable[str] = (),
         if not toks:
             continue
         cmd = os.path.basename(toks[0]).lower().removesuffix(".exe")
+        # 写目标里出现动态片段：`echo x > $OUT/a.txt` / `touch $(date).log`
+        # 之类，路径提取会跳过它们，边界同样失效。这一项与首词是否在
+        # 不透明集合里无关，必须先判（否则 `echo`/`touch` 会提前 continue）。
+        write_tokens: list[str] = []
+        for m in _REDIRECT_RE.finditer(segment):
+            write_tokens.append(m.group(1))
+        mode = _WRITE_COMMANDS.get(cmd)
+        operands = [t for t in toks[1:] if not t.startswith("-")]
+        if mode == "last" and operands:
+            write_tokens.append(operands[-1])
+        elif mode == "all":
+            write_tokens.extend(operands)
+        if any(_DYNAMIC_PATH_RE.search(t) for t in write_tokens):
+            if "dynamic_path" not in hits:
+                hits.append("dynamic_path")
         if cmd not in universe or cmd in exempt_set:
             continue
         sub = ""
