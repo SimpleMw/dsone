@@ -57,6 +57,9 @@ def read_raw():
 def test_tools_config(tmpdir):
     # 起点：空配置 -> 全部回落代码默认（含 websearch 段）
     cfg.CONFIG_JSON_PATH = os.path.join(tmpdir, "config.json")
+    # 配置分两层后，save_* 恒写 USER_CONFIG_JSON_PATH：两层都指向同一临时文件，
+    # 读写闭环仍成立，也不会在真实的 ~/.dsone/config.json 里留下影子配置。
+    cfg.USER_CONFIG_JSON_PATH = cfg.CONFIG_JSON_PATH
     with open(cfg.CONFIG_JSON_PATH, "w", encoding="utf-8") as f:
         json.dump({}, f)
     reload_config()

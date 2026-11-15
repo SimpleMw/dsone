@@ -94,6 +94,7 @@ def make_handler(payload: dict):
 
 def main():
     real_config_path = cfg.CONFIG_JSON_PATH
+    real_user_config_path = cfg.USER_CONFIG_JSON_PATH
     real_projects_root = sk.PROJECTS_ROOT
     tmp = tempfile.mkdtemp(prefix="dsone-skills-test-")
     ws = os.path.join(tmp, "workspace")
@@ -106,6 +107,8 @@ def main():
     ctx = {"ws_root": ws, "include_global": True, "max_chars": 5000}
     # 所有配置写入都落到临时文件，绝不碰项目真实 config.json
     cfg.CONFIG_JSON_PATH = os.path.join(tmp, "config.json")
+    # 两层同指一份临时文件：save_* 写用户级路径后读回的仍是这份，且不污染 ~/.dsone
+    cfg.USER_CONFIG_JSON_PATH = cfg.CONFIG_JSON_PATH
     with open(cfg.CONFIG_JSON_PATH, "w", encoding="utf-8") as f:
         json.dump({"model": {"model_id": "keep-me"}}, f)
 
@@ -438,6 +441,7 @@ def main():
     finally:
         sk.PROJECTS_ROOT = real_projects_root
         cfg.CONFIG_JSON_PATH = real_config_path
+        cfg.USER_CONFIG_JSON_PATH = real_user_config_path
         cfg.reload_config()
 
     print(f"\n{'=' * 46}")

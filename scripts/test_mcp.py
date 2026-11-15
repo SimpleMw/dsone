@@ -205,6 +205,7 @@ def use_config(servers, enabled=True, **kw):
 
 REAL_MCP = copy.deepcopy(cfg.MCP_CONFIG)
 REAL_CONFIG_PATH = cfg.CONFIG_JSON_PATH
+REAL_USER_CONFIG_PATH = cfg.USER_CONFIG_JSON_PATH
 
 
 def main():
@@ -352,6 +353,8 @@ def main():
         section("config.json 写入 / 白名单校验 / 热重载")
         tmpdir = tempfile.mkdtemp(prefix="dsone-mcp-test-")
         cfg.CONFIG_JSON_PATH = os.path.join(tmpdir, "config.json")
+        # save_* 恒写用户级路径；两层指向同一临时文件，读写闭环且不碰 ~/.dsone
+        cfg.USER_CONFIG_JSON_PATH = cfg.CONFIG_JSON_PATH
         ok, err = cfg.save_mcp_config({
             "enabled": True, "timeout_seconds": 999, "max_result_chars": 50,
             "servers": [stdio_server("saved")]})
@@ -560,6 +563,7 @@ def main():
         # 恢复真实配置，避免污染项目
         m.close_all()
         cfg.CONFIG_JSON_PATH = REAL_CONFIG_PATH
+        cfg.USER_CONFIG_JSON_PATH = REAL_USER_CONFIG_PATH
         cfg.MCP_CONFIG.clear()
         cfg.MCP_CONFIG.update(REAL_MCP)
         cfg.reload_config()

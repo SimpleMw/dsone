@@ -252,11 +252,30 @@ function toolChipText(key, srvOn) {
 const _cfgOpenCards = { tools: new Set(), prompts: new Set(), wssettings: new Set(),
                         mcp: new Set(), skills: new Set() };
 
+// 显示「当前到底读的是哪一份配置」：项目根 config.json 在首次保存后变成
+// 只读兜底，不写清楚的话用户会一直去改一份根本不生效的文件。
+function renderToolsConfigSource(cfg) {
+  const src = document.getElementById("toolsConfigSource");
+  if (!src) return;
+  const path = String((cfg && cfg.config_path) || "").replace(/\\/g, "/");
+  const fromUser = !!(cfg && cfg.config_source === "user");
+  const where = path || (fromUser ? "~/.dsone/config.json" : "项目根 config.json");
+  src.textContent = fromUser
+    ? "当前生效配置：" + where + " ｜ 项目根 config.json 已只读，删掉这份文件即可回落。"
+    : "当前生效配置：" + where + "（项目根）；首次保存会自动复制到 ~/.dsone/config.json。";
+  src.className = "hint";
+  if (cfg && cfg.load_error) {
+    src.textContent += " ｜ ⚠ " + cfg.load_error;
+    src.className = "hint warn";
+  }
+}
+
 async function loadAgentTools() {
-  // 每次都从服务端拉最新配置：手动改 config.json 并重启服务后，展开本面板
+  // 每次都从服务端拉最新配置：手动改生效配置并重启服务后，展开本面板
   // 立即反映最新值，避免复用一次性缓存造成"改了却没生效"的错觉。
   _serverConfigCache = null;
   const cfg = await getServerConfig();
+  renderToolsConfigSource(cfg);
   const tools = (cfg && cfg.tools) || {};
   const wrap = document.getElementById("grp-tools");
   const hint = document.getElementById("toolsHint");
@@ -587,8 +606,14 @@ function buildToolCfgCard(key, tcfg, meta, platformInfo) {
         status.textContent = "✗ " + (data.error || "保存失败");
         status.className = "tool-cfg-status bad";
       } else {
-        status.textContent = "✓ 已写入 config.json";
+        const savedPath = String(data.config_path || "").replace(/\\/g, "/");
+        // 只显示文件名：完整路径可能被环境变量改到别处，写死 ~/.dsone 会误导；
+        // 全路径放在 title 和面板顶部的「配置来源」行里。
+        status.textContent = "✓ 已写入 " + (savedPath.split("/").pop() || "config.json");
+        status.title = savedPath ? "已写入 " + savedPath : "";
         status.className = "tool-cfg-status ok";
+        // 首次保存后生效来源从项目根切到 ~/.dsone，来源行要立刻跟着变
+        renderToolsConfigSource(data);
         // 刷新缓存并重建卡片以反映服务端最新值（本会话开关不受影响）
         if (_serverConfigCache) _serverConfigCache.tools = data.tools || _serverConfigCache.tools;
         setTimeout(() => loadAgentTools(), 600);
@@ -3946,6 +3971,9 @@ function switchSettingsPane(paneId) {
   // Skills 跟工作空间走：每次切进该 pane 都按 currentProject 重新拉一次，
   // 避免切换工作空间后还显示上一个空间的技能（其它 pane 是启动时预加载的）。
   if (paneId === "skills" && typeof loadSkills === "function") loadSkills();
+  // Agent 工具不在这里自动重建卡片：切 tab 只清前端缓存意义有限（服务端内存
+  // 配置才是真值），还会和异步重建竞争、冲掉未保存的编辑。统一走右上角
+  // 「刷新配置」按钮：它会先让服务端从磁盘重载，再清缓存重建卡片。
 }
 
 function openSettings(paneId) {
@@ -5375,6 +5403,30 @@ document.getElementById("logToggleBtn").addEventListener("click", toggleLogDrawe
 document.getElementById("logClose").addEventListener("click", hideLogDrawer);
 document.getElementById("logRefresh").addEventListener("click", loadLlmLog);
 document.getElementById("logClear").addEventListener("click", clearLlmLog);
+
+// Agent 工具面板：手动重拉生效配置（跳过缓存、重建所有工具卡片）。
+const _toolsRefreshBtn = document.getElementById("toolsRefresh");
+if (_toolsRefreshBtn) {
+  _toolsRefreshBtn.addEventListener("click", async () => {
+    _toolsRefreshBtn.disabled = true;
+    const label = _toolsRefreshBtn.textContent;
+    _toolsRefreshBtn.textContent = "刷新中…";
+    try {
+      // 先让服务端从磁盘重载：手改 ~/.dsone/config.json 后只清前端缓存是不够的，
+      // GET /api/config 回的是内存里的 TOOLS_CONFIG，不是文件本身。
+      const resp = await fetch("/api/config/reload", { method: "POST" });
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok || data.ok === false) {
+        toast("配置重载失败：" + (data.error || resp.status));
+      }
+    } catch (e) { toast("配置重载失败：" + e.message); }
+    try { await loadAgentTools(); }
+    finally {
+      _toolsRefreshBtn.textContent = label;
+      _toolsRefreshBtn.disabled = false;
+    }
+  });
+}
 
 // ===================== 启动 =====================
 async function initApp() {

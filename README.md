@@ -8,11 +8,11 @@
 ```
 dsone/
 ├── main.py               # 唯一启动入口（python main.py）
-├── config.json           # 本机系统配置（含个人路径，.gitignore 排除，前端可编辑保存）
+├── config.json           # 项目根只读兜底 / 模板（首次保存前它是生效配置）
 ├── config.example.json   # 共享配置模板：字段同构、值中性，新机器复制成 config.json
 ├── app/                  # 后端包
 │   ├── __init__.py
-│   ├── config.py         # 端口 / 路径 / 模型默认配置（读取 config.json）
+│   ├── config.py         # 端口 / 路径 / 模型默认配置（优先读 ~/.dsone/config.json）
 │   ├── llm.py            # 模型封装（call_llm / stream_llm）
 │   ├── workspace.py      # 工作空间 / 项目 / 会话管理（创建 / 列表 / 上下文读写，三层目录）
 │   ├── server.py         # HTTP 服务 + SSE 对话 + 各 API 路由
@@ -132,7 +132,7 @@ python scripts/demo_chat.py
   「自动 → 冻结摘要分叉 · 复用冻结摘要」「⚠ 窗口保护强制裁剪」/「已排除 N 条」），
   悬停 tooltip 显示后端档案、估算历史 token 与计算身份指纹；由后端 `context` SSE 事件驱动。
 - 窄屏（≤760px）下侧边栏自动变为可滑出的抽屉（点「☰ 会话」展开）。
-- **「Agent 工具」面板**（⚙ 设置 → Agent → Agent 工具，默认关闭）：逐一列出服务端 `config.json`
+- **「Agent 工具」面板**（⚙ 设置 → Agent → Agent 工具，默认关闭）：逐一列出生效配置
   的 `tools.*` 中各工具（当前 `bash` / `code` / `run_tasks` / `websearch` / `webfetch`），每张卡可勾选
   「本会话启用」（状态存浏览器 localStorage），随 `/api/chat` 以 `tool_states` 发给服务端；
   **只有服务端总开关与本会话开关同时打开**，本轮才会把该工具的 schema 挂给模型
@@ -140,7 +140,8 @@ python scripts/demo_chat.py
   `webfetch` 打开具体网址读正文）。执行侧还有一道校验：模型即便从历史里照抄已关闭的
   工具名，也会在分发前被拦下并收到明确的「本轮未启用」提示。卡片内的服务端参数
   （超时 / 输出截断 / 黑名单 / 白名单 / 根目录 / 搜索结果数 / 搜索接口 / 抓取体积与跳转等）**可直接编辑保存**，
-  经 `POST /api/config` 按白名单校验后写回 `config.json` 并热重载；参数最终解释权仍在服务端。
+  经 `POST /api/config` 按白名单校验后写入用户级 `~/.dsone/config.json` 并热重载；参数最终解释权仍在服务端。
+  面板标题行显示当前生效配置路径，右侧「刷新配置」按钮可跳过前端缓存重新拉取。
   执行过程以 **工具调用卡片**形式实时展示在助手气泡上方（命令或搜索关键词、
   执行中 / ✓ 完成 / ⚠️ 失败、退出码与输出 / 命中条数，
   **输出默认折叠、执行中也不自动展开**——摘要行已给出工具名 / 状态 / 命令预览，
@@ -221,13 +222,38 @@ D:/code/myapp/
 
 ## 系统配置（config.json）
 
-项目根目录的 `config.json` 是系统配置的唯一事实来源，包含四部分：
+配置分两层，**同一时刻只有一份整份生效**（不做逐段叠加），代码默认值永远兜底：
 
-> **本机覆盖层**：`config.json` 含本机绝对路径（`allowed_roots` / `python_path` /
-> 运行时 `exe` / MCP 脚本 / 内网 SearXNG 地址），已在 `.gitignore` 中排除，**不入库**。
-> 共享模板是 `config.example.json`（字段结构完全一致、值全部中性）：
+| 层 | 路径 | 作用 |
+| --- | --- | --- |
+| 用户级（生效） | `~/.dsone/config.json` | 所有设置面板的保存目标；**存在时整份生效** |
+| 项目根（兜底 / 模板） | `<dsone>/config.json` | 用户级文件不存在时才加载；首次保存后变成只读兜底 |
+| 代码默认 | `app/config.py` | 缺字段时逐段 deep merge，保证服务起得来 |
+
+- 首次从任一设置面板保存时，会把项目根 `config.json` 的**完整内容**复制成
+  `~/.dsone/config.json` 的基底，再叠加本次改动。这一步很重要：前端一次只提交
+  `tools` 段，若直接新建一份只有 `tools` 的文件，`model` / `context` /
+  `permissions` / `mcp` / `skills` / `prompts` 会全部丢失。
+- 之后所有保存（Agent 工具 / 提示词 / MCP / Skills / 目录权限 / 审批「永久允许」）
+  都只写 `~/.dsone/config.json`，项目根 `config.json` 不再被写入，改它也不会生效。
+- **回退办法**：删掉 `~/.dsone/config.json` 并重启服务，即回到项目根配置。
+- 可用环境变量 `DSONE_USER_CONFIG_PATH` 覆盖用户级路径（多实例部署 / 自测隔离），
+  只影响当前进程；单元脚本与 CDP 冒烟靠它把写入引到临时文件，不碰真实配置。
+- 用户级文件存在但 JSON 损坏时，服务打印原因并临时回落项目根配置，
+  `GET /api/config` 的 `load_error` 会带出诊断，不会让服务起不来。
+- 配置仍是**进程级全局单例**，不按工作空间隔离：按工作空间切换会让并发请求互相
+  串味，还会让 L0 文本 / `compute_identity()` 指纹漂移、打废前缀缓存。注入给模型的
+  【命令环境】里给的配置路径会随生效层自动切换，模型读到的始终是真正生效的那份。
+- `GET /api/config` 额外返回 `config_path` / `config_source` / `user_config_path` /
+  `project_config_path` / `load_error`；Agent 工具面板标题行会直接显示生效路径。
+
+> **本机覆盖层**：两层 `config.json` 都含本机绝对路径（`allowed_roots` / `python_path` /
+> 运行时 `exe` / MCP 脚本 / 内网 SearXNG 地址），项目根那份已在 `.gitignore` 中排除，
+> `~/.dsone/` 也不入库。共享模板是 `config.example.json`（字段结构完全一致、值全部中性）：
 > 新机器部署时 `cp config.example.json config.json`，再按本机环境补路径即可。
 > 这样项目可安全共享 / 迁移，也不会把个人目录写进版本库。
+
+生效配置包含以下段落：
 
 - `model`：模型默认配置（`model_id` / `api_base` / `api_key` / `disable_thinking`），
   覆盖 `/api/config` 与 `app/llm.py` 的默认值，也作为前端「模型配置」面板的默认值。
@@ -260,10 +286,13 @@ D:/code/myapp/
   `mcp_tools` 元工具与各工具 schema、`load_skill` 的 description 承载；旧文件里残留的
   这两个键会被忽略，不再出现在面板，也不接受写入。
 
-`app/config.py` 在启动时读取该文件；文件缺失或字段不全时回退到内置默认值，不会让服务起不来。
-改 `config.json` **不会自动热生效**：需在运行时调用 `app.config.reload_config()`（或直接
-在前端「Agent 工具」/「MCP 服务器」/「提示词」面板点「保存」，会走 `POST /api/config`
-或 `POST /api/mcp` / `POST /api/skills/config` → 白名单校验 → 原子写回 → 热重载，无需重启服务）。
+`app/config.py` 在启动时读取**生效配置**（用户级优先，缺失回落项目根）；文件缺失或字段不全时
+回退到内置默认值，不会让服务起不来。
+直接手改任何一份 `config.json` 都**不会自动热生效**：可点「Agent 工具」面板右上「刷新配置」
+（`POST /api/config/reload` → `reload_config()`，免重启），或在任一设置面板点「保存」
+（`POST /api/config` / `POST /api/mcp` / `POST /api/skills/config` → 白名单校验 →
+原子写回用户级配置 → 热重载）。「刷新配置」会同时清掉前端配置缓存并重建工具卡片，
+但会丢弃面板里未保存的编辑。
 工具字段白名单在 `app/config.py:_TOOL_FIELD_SCHEMA`（类型 / 范围钳制 / URL 协议校验），
 MCP 服务器字段白名单在 `_MCP_SERVER_FIELDS`，Skills 配置白名单在 `_SKILLS_FIELDS`，
 提示词字段白名单在 `_PROMPT_FIELDS`。
@@ -927,6 +956,9 @@ stopped）、`assistant_id`（本轮助手消息 id）。
 
 ```bash
 python scripts/demo_tools.py
+# 配置分层：~/.dsone/config.json 生效 / 项目根只读兜底 / 首次保存完整复制基底 /
+# 损坏回落诊断 / 生效路径随层切换（全部在临时目录，绝不碰真实用户配置）
+python scripts/test_config_path.py
 # Agent 工具配置链路：tools/prompts 写入白名单、URL 校验、热重载、schema 与注册表
 # （用临时目录的 config.json，不会改动项目真实配置）
 python scripts/test_websearch_config.py
@@ -938,7 +970,8 @@ python scripts/test_mcp.py
 python scripts/test_skills.py
 # 单一 shell 收敛：平台剖面（含 Linux 分支 mock）/ 桥接 argv / L0 清单 / 运行时注册表 / 真实执行
 python scripts/test_unified_shell.py
-# 设置面板 CDP 冒烟（会点一次保存，把发现的运行时写进 config.json）
+# 设置面板 CDP 冒烟（会点一次保存，把发现的运行时写进 ~/.dsone/config.json；
+# 跑之前给临时服务设 DSONE_USER_CONFIG_PATH 指向临时文件，避免污染真实配置）
 env -u HTTP_PROXY -u HTTPS_PROXY node scripts/test_ui_unified_shell.js
 ```
 
@@ -1172,8 +1205,9 @@ python scripts/test_llm_log_e2e.py
 | POST | `/api/tasks` | SSE 逐任务执行（plan-and-execute） |
 | GET  | `/api/prompt` | 返回系统提示词（前端启动时拉取） |
 | GET  | `/api/agent_history?workspace=<path>` | 读取 Agent 痕迹（思考 + 工具轨迹），供刷新后按消息 id 回放 |
-| GET  | `/api/config` | 返回模型默认配置 + 上下文策略 + 工具配置 + `mcp` / `skills` / `permissions` 配置 + 生效提示词 + `prompts_overridden` 标记 + `backend_profile`（探测出的后端缓存能力档案）与 `cache_profile`（显式覆盖） |
-| POST | `/api/config` | 写回部分 `tools` / `prompts`（白名单校验 + 原子写 `config.json` + 热重载，返回最新配置） |
+| GET  | `/api/config` | 返回模型默认配置 + 上下文策略 + 工具配置 + `mcp` / `skills` / `permissions` 配置 + 生效提示词 + `prompts_overridden` 标记 + `backend_profile` 与 `cache_profile`，外加 `config_path` / `config_source` / `load_error` 配置来源诊断 |
+| POST | `/api/config` | 写回部分 `tools` / `prompts`（白名单校验 + 原子写 `~/.dsone/config.json` + 热重载，返回最新配置与来源诊断） |
+| POST | `/api/config/reload` | 从磁盘重新加载生效配置（手改配置后免重启），不写文件；返回来源诊断 + 最新 `tools` / `prompts` |
 | POST | `/api/websearch/test` | `{"query":"..."}` → 用当前 websearch 配置真实搜一次，返回命中结果 / `provider` / 逐源失败原因（不写配置、不进会话） |
 | POST | `/api/webfetch/test` | `{"url":"https://..."}` → 用当前 webfetch 配置真实抓一次，返回 `stdout` 正文 / 标题 / 字符数 / 失败原因（不写配置、不进会话） |
 | POST | `/api/permissions` | 保存顶层 `permissions` 段（字段白名单 + 原子写 + 热重载） |

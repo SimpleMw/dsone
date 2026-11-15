@@ -318,11 +318,14 @@ from copy import deepcopy  # noqa: E402
 from app import config as C  # noqa: E402
 
 real_path = C.CONFIG_JSON_PATH
+real_user_path = C.USER_CONFIG_JSON_PATH
 perm_before = deepcopy(C.PERMISSIONS_CONFIG)
 tools_before = deepcopy(C.TOOLS_CONFIG)
 tmp_cfg = TMP + "/dsone_approval_config.json"
 shutil.copyfile(real_path, tmp_cfg)
 C.CONFIG_JSON_PATH = tmp_cfg
+# save_* 恒写用户级路径：也指向这份临时副本，避免污染 ~/.dsone/config.json
+C.USER_CONFIG_JSON_PATH = tmp_cfg
 try:
     ok_p, err_p = C.save_permissions_config(
         {"opaqueCommands": {"exempt": ["javac", "java"]}})
@@ -358,6 +361,7 @@ try:
         permissions=C.get_permissions_config()).action == "allow")
 finally:
     C.CONFIG_JSON_PATH = real_path
+    C.USER_CONFIG_JSON_PATH = real_user_path
     C.reload_config()          # 从真实 config.json 恢复全局状态
     try:
         os.remove(tmp_cfg)

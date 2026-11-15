@@ -864,6 +864,10 @@ textarea:focus { border-color: var(--accent); }
   font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
 }
 .settings-pane > .cfg-body { max-width: 660px; }
+/* Agent 工具面板：标题行右侧的「刷新配置」+ 生效配置来源 */
+.pane-head-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+#toolsConfigSource { margin-top: 6px; font-size: 11px; word-break: break-all; }
+#toolsConfigSource.warn { color: #c0392b; }
 
 /* ---------- 设置弹框的窄屏覆盖（必须放在弹框主样式之后）---------- */
 @media (max-width: 760px) {

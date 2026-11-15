@@ -328,8 +328,12 @@
         <!-- Agent 工具（动态：随服务端 config.json 的 tools.* 自动列出） -->
         <section class="settings-pane" id="pane-tools" data-pane="tools">
           <div class="pane-head">
-            <div class="pane-title">Agent 工具</div>
-            <p class="pane-desc">服务端总开关与参数写回 <code>config.json</code> 并热重载；「本会话启用」存浏览器，两层都开才生效。</p>
+            <div class="pane-head-row">
+              <div class="pane-title">Agent 工具</div>
+              <button class="btn mini" id="toolsRefresh" type="button" title="从服务端重新读取生效配置（会丢弃本面板未保存的编辑）">刷新配置</button>
+            </div>
+            <p class="pane-desc">服务端总开关与参数写入用户级配置并热重载；「本会话启用」存浏览器，两层都开才生效。首次保存会以项目根 <code>config.json</code> 的完整内容为基底复制到 <code>~/.dsone/config.json</code>，之后项目根只作只读兜底。</p>
+            <div class="hint" id="toolsConfigSource">配置来源：加载中…</div>
           </div>
           <div class="cfg-body" id="grp-tools">
             <p class="hint" id="toolsHint">加载中…</p>

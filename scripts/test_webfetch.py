@@ -74,6 +74,9 @@ def section(title):
 def test_tools_config(tmpdir):
     section("A. tools.webfetch 配置链路")
     cfg.CONFIG_JSON_PATH = os.path.join(tmpdir, "config.json")
+    # 两层都指向同一临时文件：save_* 写用户级路径后，read_raw() 仍读得到改动，
+    # 同时不会污染真实的 ~/.dsone/config.json。
+    cfg.USER_CONFIG_JSON_PATH = cfg.CONFIG_JSON_PATH
     with open(cfg.CONFIG_JSON_PATH, "w", encoding="utf-8") as f:
         json.dump({}, f)
     reload_config()
@@ -435,6 +438,7 @@ def test_local_http():
 
 def main():
     real_path = cfg.CONFIG_JSON_PATH
+    real_user_path = cfg.USER_CONFIG_JSON_PATH
     with tempfile.TemporaryDirectory(prefix="dsone-webfetch-") as tmp:
         try:
             test_tools_config(tmp)
@@ -446,6 +450,7 @@ def main():
             test_local_http()
         finally:
             cfg.CONFIG_JSON_PATH = real_path
+            cfg.USER_CONFIG_JSON_PATH = real_user_path
             reload_config()
     print(f"\n全部通过：{PASSED} 项")
 

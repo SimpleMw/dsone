@@ -1,8 +1,11 @@
 """全局配置：端口、路径、模型默认配置、上下文管理策略等常量。
 
-配置来源分层（后者覆盖前者）：
-  1. 本文件内置的默认值（保证缺失文件时仍可运行）；
-  2. 项目根目录的 config.json（系统配置：模型 + 上下文策略 + Agent 工具 + 提示词）。
+配置文件分两层（同一时刻只有一份「整份生效」，不做逐段叠加）：
+  1. 用户级配置 ~/.dsone/config.json —— 所有设置面板的保存目标；存在时整份生效；
+  2. 项目根 config.json —— 只读兜底 / 模板；用户级配置不存在时才加载它，
+     并且在首次保存时被完整复制成用户级配置的基底（不会丢掉 model / context /
+     permissions / mcp / skills / prompts 等其它段落）。
+  3. 本文件内置的默认值永远兜底：缺字段时逐段 deep merge。
 部署相关的 HOST / PORT 仍由环境变量控制（见下）。
 """
 from __future__ import annotations
@@ -65,8 +68,23 @@ PROJECTS_ROOT = os.path.join(os.path.expanduser("~"), ".dsone")
 # 而外部工作空间散落在任意位置，必须登记才能在下一次启动时仍列出来。
 WS_REGISTRY_PATH = os.path.join(PROJECTS_ROOT, "registry.json")
 
-# 系统配置文件（模型 + 上下文策略）。缺失或字段不全时回退到内置默认值。
+# 项目根的配置模板 / 只读兜底（缺失或字段不全时回退到内置默认值）。
+# 首次从设置面板保存配置后，它就不再被写入，也不再是生效来源。
 CONFIG_JSON_PATH = os.path.join(PROJECT_ROOT, "config.json")
+
+# 用户级「生效配置」：放在 dsone 应用数据目录（默认工作空间 ~/.dsone/）里，
+# 与会话 / skills / settings.json 平级，但不属于任何一个具体工作空间。
+# 放在这里而不是 <工作空间>/.dsone/ 的原因：本模块派生的是**进程级全局单例**
+# （TOOLS_CONFIG 等被多处 from-import 快照引用），按工作空间切换会让并发请求
+# 互相串味，还会让 L0 文本与 compute_identity() 指纹漂移、打废前缀缓存。
+# 允许用环境变量覆盖（单元脚本隔离 / 多实例部署），只影响本进程；
+# 不设时就是 ~/.dsone/config.json。
+USER_CONFIG_JSON_PATH = os.path.abspath(os.path.expanduser(
+    os.environ.get("DSONE_USER_CONFIG_PATH")
+    or os.path.join(PROJECTS_ROOT, "config.json")))
+
+# 最近一次加载的诊断信息（供 /api/config 回显，坏配置时能一眼看出回落原因）。
+_CONFIG_LOAD_ERROR = ""
 
 # ----------------------- 内置默认值 -----------------------
 # 模型默认配置：本机 llama-server（OpenAI 兼容）
@@ -299,20 +317,68 @@ def _deep_merge(base: dict, override: dict) -> dict:
     return out
 
 
-def _load_config_json() -> dict:
-    # utf-8-sig：兼容带 BOM 的 config.json。用普通 utf-8 读 BOM 文件会抛
-    # "Unexpected UTF-8 BOM"，被下面的 except 静默吞掉后回退 {}，表现为
-    #「所有自定义配置莫名失效、设置面板全是默认值」，且保存时同样读不了。
+def _read_json_dict(path: str) -> tuple[dict | None, str]:
+    """读一个 JSON 对象文件，返回 (数据, 错误原因)。
+
+    (None, "") 表示文件不存在；(None, 原因) 表示解析失败 / 不是对象。
+    utf-8-sig 必须保留：普通 utf-8 读带 BOM 的文件会抛
+    "Unexpected UTF-8 BOM"，被静默吞掉后表现为「自定义配置莫名全失效」。
+    """
     try:
-        with open(CONFIG_JSON_PATH, encoding="utf-8-sig") as f:
+        with open(path, encoding="utf-8-sig") as f:
             data = json.load(f)
         if isinstance(data, dict):
-            return data
+            return data, ""
+        return None, "内容不是 JSON 对象"
     except FileNotFoundError:
-        pass
-    except Exception as exc:
-        # 解析失败等：回退到内置默认，避免服务起不来；但必须留下线索
-        print(f"[config] 读取 {CONFIG_JSON_PATH} 失败，已回落代码默认：{exc}")
+        return None, ""
+    except Exception as exc:  # noqa: BLE001  解析失败不能让服务起不来
+        return None, str(exc)
+
+
+def config_source() -> str:
+    """当前生效配置来自哪一层：user（~/.dsone）| project（项目根兜底）。"""
+    return "user" if os.path.isfile(USER_CONFIG_JSON_PATH) else "project"
+
+
+def active_config_path() -> str:
+    """当前生效配置文件的绝对路径（模型读配置时也必须用这个，不能用项目根）。"""
+    return USER_CONFIG_JSON_PATH if config_source() == "user" else CONFIG_JSON_PATH
+
+
+def config_status() -> dict:
+    """供 /api/config 回显：生效路径、来源、最近一次读取异常。"""
+    return {
+        "config_path": active_config_path(),
+        "config_source": config_source(),
+        "user_config_path": USER_CONFIG_JSON_PATH,
+        "project_config_path": CONFIG_JSON_PATH,
+        "load_error": _CONFIG_LOAD_ERROR,
+    }
+
+
+def _load_config_json() -> dict:
+    """加载生效配置：用户级优先，缺失则整份回落项目根 config.json。
+
+    用户级文件存在但损坏时不让服务带着「代码默认值」静默运行：打印原因、
+    记录诊断，并临时回落项目根配置（保留可用性，用户可手动修好或删掉它）。
+    """
+    global _CONFIG_LOAD_ERROR
+    _CONFIG_LOAD_ERROR = ""
+    path = active_config_path()
+    data, err = _read_json_dict(path)
+    if data is not None:
+        return data
+    if not err:
+        return {}
+    _CONFIG_LOAD_ERROR = f"读取 {path} 失败：{err}"
+    print(f"[config] {_CONFIG_LOAD_ERROR}")
+    if path != CONFIG_JSON_PATH:
+        fallback, ferr = _read_json_dict(CONFIG_JSON_PATH)
+        if fallback is not None:
+            _CONFIG_LOAD_ERROR += "；已临时回落项目根 config.json"
+            print("[config] 已临时回落项目根 config.json")
+            return fallback
     return {}
 
 
@@ -512,33 +578,40 @@ _TOOL_FIELD_SCHEMA: dict[str, dict[str, tuple[str, tuple[int, int] | tuple[str, 
 
 
 def _read_raw_config() -> dict | None:
-    """读取 config.json 原始 dict。
+    """读取本次保存的「基底」原始 dict。
 
-    文件不存在返回 {}（将新建）；解析失败返回 None（原文件必须保留，不可覆盖）。
+    * 用户级配置已存在 -> 读它，后续保存始终在它上面改；
+    * 用户级配置尚未创建 -> 读项目根 config.json 的**完整内容**作为基底。
+      这一步是关键：首次保存只提交 tools 段，若直接写一份只有 tools 的
+      新文件，model / context / permissions / mcp / skills / prompts 会全丢。
+    * 文件不存在 -> {}（将新建）；解析失败 -> None（原文件必须保留，不可覆盖）。
     """
-    try:
-        # 同 _load_config_json：必须容忍 BOM，否则所有「保存」都会以
-        # "config.json 解析失败，已保留原文件未修改" 告终。
-        with open(CONFIG_JSON_PATH, encoding="utf-8-sig") as f:
-            data = json.load(f)
-        return data if isinstance(data, dict) else {}
-    except FileNotFoundError:
-        return {}
-    except Exception as exc:
+    path = USER_CONFIG_JSON_PATH if os.path.isfile(USER_CONFIG_JSON_PATH) else CONFIG_JSON_PATH
+    data, err = _read_json_dict(path)
+    if data is not None:
+        return deepcopy(data)
+    if err:
         # 解析失败：保留原文件，调用方不得覆盖；打印原因便于定位
-        print(f"[config] 保存时读取 {CONFIG_JSON_PATH} 失败：{exc}")
+        print(f"[config] 保存时读取 {path} 失败：{err}")
         return None
+    return {}
 
 
 def _write_config_json(data: dict) -> bool:
-    """原子写入 config.json；临时文件名唯一，避免并发保存互相踩踏。"""
-    tmp = f"{CONFIG_JSON_PATH}.{uuid.uuid4().hex}.tmp"
+    """原子写入用户级配置 ~/.dsone/config.json；项目根 config.json 只读不改。
+
+    临时文件名唯一，避免并发保存互相踩踏；首次写入会自动建好数据目录。
+    """
+    path = USER_CONFIG_JSON_PATH
+    tmp = f"{path}.{uuid.uuid4().hex}.tmp"
     try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump(data, f, ensure_ascii=False, indent=2)
-        os.replace(tmp, CONFIG_JSON_PATH)
+        os.replace(tmp, path)
         return True
-    except Exception:
+    except Exception as exc:
+        print(f"[config] 写入 {path} 失败：{exc}")
         return False
     finally:
         try:
@@ -639,7 +712,7 @@ def save_tools_config(partial: dict) -> tuple[bool, str]:
 
 
 def _save_tools_config_unlocked(partial: dict) -> tuple[bool, str]:
-    """把前端提交的部分 tools 配置写入 config.json 并热重载。
+    """把前端提交的部分 tools 配置写入用户级配置并热重载。
 
     partial 形如 {"bash": {"timeout_seconds": 60, ...}, "run_tasks": {...}}。
     仅接受 _TOOL_FIELD_SCHEMA 白名单内的工具与字段，做类型校验 + 范围钳制；
@@ -650,7 +723,7 @@ def _save_tools_config_unlocked(partial: dict) -> tuple[bool, str]:
         return False, "tools 配置必须是对象"
     base = _read_raw_config()
     if base is None:
-        return False, "config.json 解析失败，已保留原文件未修改"
+        return False, "生效配置解析失败，已保留原文件未修改（详见服务端日志）"
     tools = dict(base.get("tools") or {})
     for key, val in partial.items():
         if key not in _TOOL_FIELD_SCHEMA:
@@ -669,7 +742,7 @@ def _save_tools_config_unlocked(partial: dict) -> tuple[bool, str]:
         tools[key] = cur
     base["tools"] = tools
     if not _write_config_json(base):
-        return False, "写入 config.json 失败（请检查文件权限）"
+        return False, "写入 ~/.dsone/config.json 失败（请检查目录权限）"
     reload_config()
     return True, ""
 
@@ -703,7 +776,7 @@ def _save_permissions_config_unlocked(partial: dict) -> tuple[bool, str]:
         return False, "permissions 配置必须是对象"
     base = _read_raw_config()
     if base is None:
-        return False, "config.json 解析失败，已保留原文件未修改"
+        return False, "生效配置解析失败，已保留原文件未修改（详见服务端日志）"
     cur = deepcopy(PERMISSIONS_CONFIG)
     for key, val in partial.items():
         if key == "defaultMode":
@@ -761,7 +834,7 @@ def _save_permissions_config_unlocked(partial: dict) -> tuple[bool, str]:
             return False, f"未知 permissions 字段：{key}"
     base["permissions"] = cur
     if not _write_config_json(base):
-        return False, "写入 config.json 失败（请检查文件权限）"
+        return False, "写入 ~/.dsone/config.json 失败（请检查目录权限）"
     reload_config()
     return True, ""
 
@@ -782,7 +855,7 @@ def save_prompts_config(partial: dict) -> tuple[bool, str]:
 
 
 def _save_prompts_config_unlocked(partial: dict) -> tuple[bool, str]:
-    """把前端提交的部分提示词配置写入 config.json 并热重载。
+    """把前端提交的部分提示词配置写入用户级配置并热重载。
 
     partial 形如 {"system_prompt": "...", "bash_tool_prompt": "..."}。
     仅接受 _PROMPT_FIELDS 白名单内的字段，值必须是字符串；空字符串表示
@@ -793,7 +866,7 @@ def _save_prompts_config_unlocked(partial: dict) -> tuple[bool, str]:
         return False, "prompts 配置必须是对象"
     base = _read_raw_config()
     if base is None:
-        return False, "config.json 解析失败，已保留原文件未修改"
+        return False, "生效配置解析失败，已保留原文件未修改（详见服务端日志）"
     prompts = dict(base.get("prompts") or {})
     for key, val in partial.items():
         if key not in _PROMPT_FIELDS:
@@ -803,7 +876,7 @@ def _save_prompts_config_unlocked(partial: dict) -> tuple[bool, str]:
         prompts[key] = val
     base["prompts"] = prompts
     if not _write_config_json(base):
-        return False, "写入 config.json 失败（请检查文件权限）"
+        return False, "写入 ~/.dsone/config.json 失败（请检查目录权限）"
     reload_config()
     return True, ""
 
@@ -884,7 +957,7 @@ def save_mcp_config(partial: dict) -> tuple[bool, str]:
 
 
 def _save_mcp_config_unlocked(partial: dict) -> tuple[bool, str]:
-    """把前端提交的 MCP 配置写入 config.json 并热重载。
+    """把前端提交的 MCP 配置写入用户级配置并热重载。
 
     服务器来源三选一（优先级从高到低）：
       * ``mcp_json``：JSON 字符串或对象，可直接粘贴 Claude / Cursor 的 mcpServers 块；
@@ -899,7 +972,7 @@ def _save_mcp_config_unlocked(partial: dict) -> tuple[bool, str]:
             return False, f"未知 MCP 配置字段：{key}"
     base = _read_raw_config()
     if base is None:
-        return False, "config.json 解析失败，已保留原文件未修改"
+        return False, "生效配置解析失败，已保留原文件未修改（详见服务端日志）"
     merged = {**get_mcp_config(), **partial}
     enabled = merged.get("enabled", False)
     if not isinstance(enabled, bool):
@@ -953,7 +1026,7 @@ def _save_mcp_config_unlocked(partial: dict) -> tuple[bool, str]:
                    "context_mode": context_mode, "inline_limit": inline_limit,
                    "mcpServers": to_mcp_json(clean)["mcpServers"]}
     if not _write_config_json(base):
-        return False, "写入 config.json 失败（请检查文件权限）"
+        return False, "写入 ~/.dsone/config.json 失败（请检查目录权限）"
     reload_config()   # 内部会 mcp.invalidate()，按指纹断掉变更过的连接
     return True, ""
 
@@ -975,12 +1048,12 @@ def save_skills_config(partial: dict) -> tuple[bool, str]:
 
 
 def _save_skills_config_unlocked(partial: dict) -> tuple[bool, str]:
-    """把前端提交的 Skills 全局配置写入 config.json 并热重载。返回 (ok, error)。"""
+    """把前端提交的 Skills 全局配置写入用户级配置并热重载。返回 (ok, error)。"""
     if not isinstance(partial, dict):
         return False, "skills 配置必须是对象"
     base = _read_raw_config()
     if base is None:
-        return False, "config.json 解析失败，已保留原文件未修改"
+        return False, "生效配置解析失败，已保留原文件未修改（详见服务端日志）"
     skills = dict(base.get("skills") or {})
     for key, val in partial.items():
         spec = _SKILLS_FIELDS.get(key)
@@ -1000,6 +1073,6 @@ def _save_skills_config_unlocked(partial: dict) -> tuple[bool, str]:
             skills[key] = max(lo, min(hi, num))
     base["skills"] = skills
     if not _write_config_json(base):
-        return False, "写入 config.json 失败（请检查文件权限）"
+        return False, "写入 ~/.dsone/config.json 失败（请检查目录权限）"
     reload_config()
     return True, ""

@@ -12,11 +12,13 @@
                                以 SSE 逐段返回模型输出；未指定项目 / 会话时统一用默认
                                工作空间 ~/.dsone/ 并新建会话，数据落 .dsone/sessions/<sid>/。
 - POST /api/cancel            主动中断当前生成（前端点“停止”）
-- POST /api/config            把前端编辑的 Agent 工具配置（tools）与提示词（prompts）写入 config.json 并热重载
+- POST /api/config            把前端编辑的 Agent 工具配置（tools）与提示词（prompts）写入用户级配置并热重载
+                               （~/.dsone/config.json 优先；首次保存以项目根 config.json 为基底，之后项目根只读）
+- POST /api/config/reload     从磁盘重新加载生效配置（手改配置后免重启），不写文件，返回来源诊断
 - POST /api/websearch/test    按当前 websearch 配置真实跑一次搜索，返回各源结果 / 失败原因（不改配置）
 - POST /api/webfetch/test     按当前 webfetch 配置真实抓一个网址，返回正文 / 失败原因（不改配置）
 - GET  /api/mcp               读取 MCP 配置 + 各服务器连接状态 / 已发现工具
-- POST /api/mcp               保存 MCP 配置（config.json 顶层 mcp 段，mcpServers 格式）并热重载
+- POST /api/mcp               保存 MCP 配置（生效配置顶层 mcp 段，mcpServers 格式）并热重载
 - POST /api/mcp/parse         解析粘贴的 mcpServers JSON（不改配置，返回规范化结果）
 - POST /api/mcp/test          测试单台 MCP 服务器（临时握手 + tools/list，不改配置）
 - POST /api/mcp/refresh       断开所有 MCP 连接并重新发现工具
@@ -25,7 +27,7 @@
 - POST /api/skills/delete     移除技能（软删除到 _trash，可恢复）
 - POST /api/skills/toggle     启用 / 禁用单个技能
 - POST /api/skills/content    读取 SKILL.md 或附件原文（面板预览）
-- POST /api/skills/config     保存 Skills 全局配置到 config.json 并热重载
+- POST /api/skills/config     保存 Skills 全局配置到生效配置并热重载
 - GET  /api/bash/orphans      列出服务重启后遗留的后台命令登记（只列不杀）
 - GET  /api/llm_log           读取内存中的 LLM 对话日志（环形缓冲，不持久化，?limit= 默认 300）
 - POST /api/llm_log/clear     清空 LLM 对话日志
@@ -51,7 +53,7 @@ for _k in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy",
            "ALL_PROXY", "all_proxy"):
     os.environ.pop(_k, None)
 
-from .config import HOST, PORT, INDEX_HTML, STATIC_DIR, PROJECTS_ROOT, DEFAULT_CONFIG, CONTEXT_CONFIG, TOOLS_CONFIG, reload_config, save_tools_config, save_prompts_config, save_mcp_config, save_skills_config, save_permissions_config, get_tools_config, get_prompts_config, get_prompts_overridden, get_cache_profile_config, get_mcp_config, get_skills_config, get_permissions_config, CONFIG_JSON_PATH
+from .config import HOST, PORT, INDEX_HTML, STATIC_DIR, PROJECTS_ROOT, DEFAULT_CONFIG, CONTEXT_CONFIG, TOOLS_CONFIG, reload_config, save_tools_config, save_prompts_config, save_mcp_config, save_skills_config, save_permissions_config, get_tools_config, get_prompts_config, get_prompts_overridden, get_cache_profile_config, get_mcp_config, get_skills_config, get_permissions_config, active_config_path, config_status
 from . import llm_log, cache_profile
 from . import tool_history as tool_hist
 from . import permissions as perms
@@ -353,6 +355,9 @@ class Handler(BaseHTTPRequestHandler):
                              "mcp": get_mcp_config(),
                              "skills": get_skills_config(),
                              "permissions": get_permissions_config(),
+                             # 配置来源诊断：让面板明确显示「当前读的是哪一份」，
+                             # 避免项目根 config.json 变成只读兜底后仍被误认为生效。
+                             **config_status(),
                              "backend_profile": cache_profile.for_api(prof)})
         elif p.path == "/api/mcp":
             # 只读状态：不主动握手，GET 不能启动外部进程
@@ -427,6 +432,8 @@ class Handler(BaseHTTPRequestHandler):
             self._handle_tasks()
         elif path == "/api/config":
             self._handle_config_save()
+        elif path == "/api/config/reload":
+            self._handle_config_reload()
         elif path == "/api/tools/discover":
             self._handle_tools_discover()
         elif path == "/api/websearch/test":
@@ -493,8 +500,22 @@ class Handler(BaseHTTPRequestHandler):
             if not ok:
                 self._json_error(400, err)
                 return
-        # 返回写入后的最新配置，供前端刷新缓存
+        # 返回写入后的最新配置，供前端刷新缓存；config_path 用于回显实际落盘位置
         self._json(200, {"ok": True, "tools": get_tools_config(),
+                         "prompts": get_prompts_config(),
+                         "prompts_overridden": get_prompts_overridden(),
+                         **config_status()})
+
+    # ---------- 从磁盘重新加载生效配置（前端「刷新配置」按钮） ----------
+    def _handle_config_reload(self):
+        """手改 ~/.dsone/config.json 后免重启生效。
+
+        只做 reload_config()（原地 clear+update，各模块的快照引用仍有效），
+        不写任何文件；返回回显用的来源诊断与最新 tools / prompts。
+        """
+        reload_config()
+        self._json(200, {"ok": True, **config_status(),
+                         "tools": get_tools_config(),
                          "prompts": get_prompts_config(),
                          "prompts_overridden": get_prompts_overridden()})
 
@@ -1918,7 +1939,7 @@ class Handler(BaseHTTPRequestHandler):
                     powershell_path=bash_cfg.get("powershell_path"),
                     python_path=bash_cfg.get("python_path"),
                     runtimes=code_cfg.get("runtimes"),
-                    config_path=CONFIG_JSON_PATH))
+                    config_path=active_config_path()))
         if runtime_blocks:
             managed = append_runtime_context(
                 managed, "\n\n".join(runtime_blocks), title=_runtime_header())
@@ -2328,7 +2349,7 @@ def run_server() -> None:
         powershell_path=_boot_bash.get("powershell_path"),
         python_path=_boot_bash.get("python_path"),
         runtimes=(TOOLS_CONFIG.get("code") or {}).get("runtimes"),
-        config_path=CONFIG_JSON_PATH))
+        config_path=active_config_path()))
     # call_id→pid 持久化：重启后把上次遗留的后台命令列出来（只提示、不自动杀，
     # 避免 PID 复用误杀）。前端/接口可用 GET /api/bash/orphans 复查。
     sandbox.set_persist_path(os.path.join(
