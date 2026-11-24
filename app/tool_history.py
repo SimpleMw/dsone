@@ -32,6 +32,8 @@ import json
 import re
 from typing import Any
 
+from . import steering as steer_mod
+
 # ----------------------- 默认配置 -----------------------
 DEFAULT_TOOL_HISTORY_CONFIG: dict[str, Any] = {
     # 总开关：关掉后不落盘轨迹、也不做衰减（回到旧行为）
@@ -65,6 +67,13 @@ ARGUMENTS_PLACEHOLDER = json.dumps(
 LEGACY_ARGUMENTS_PLACEHOLDER = json.dumps(
     {"_note": "历史工具调用参数已略去，详见 agent-history.json"}, ensure_ascii=False)
 ARGUMENTS_PLACEHOLDERS = (ARGUMENTS_PLACEHOLDER, LEGACY_ARGUMENTS_PLACEHOLDER)
+# 原始 arguments 压根不是合法 JSON（模型输出了裸控制字符、或旧版裁剪把结构
+# 切坏）时的落盘兜底。必须是合法 JSON、带真实字段名、不含 _note（模型会照抄
+# 占位对象），并告诉模型去哪取全文。
+BROKEN_ARGUMENTS_FALLBACK = json.dumps(
+    {"command": "（历史工具调用参数无法解析；完整参数见 agent-history.json "
+                "中该 call_id 的 arguments_raw，本轮请重新填写）"},
+    ensure_ascii=False)
 # 配对修复时给缺失结果补的固定正文
 MISSING_RESULT = "【该工具结果已在上下文裁剪中略去】"
 
@@ -291,14 +300,39 @@ def compact_result(content: str, limit: int, head_ratio: float = 0.6) -> str:
     return out if len(out) <= limit * 1.5 else clip_text(out, limit, head_ratio)
 
 
-def compact_arguments(arguments: str, limit: int) -> tuple[str, bool]:
-    """tool_calls.function.arguments 超长时裁短字符串值，保持合法 JSON 与真实字段名。
+def _clip_json_value(value: Any, budget: int) -> Any:
+    """递归裁短嵌套结构里的长字符串值。
 
-    返回 (新的 arguments, 是否被裁短)。保留 name / id / 全部参数键，配对不破。
-    旧实现整体换成 ``{"_note": ...}`` 占位对象，模型在后续轮次会把它当参数模板
-    原样输出（没有任何真实字段 → 第一条工具调用直接失败）。工具调用参数通常
-    只有一条命令，体积远小于 stdout，没必要整体丢掉；这里只裁掉过长字符串值的
-    中段，让历史里始终是可读、可解析的正常调用形态。
+    run_tasks 的参数把长文本藏在 tasks[].instruction，只看顶层字符串会漏掉，
+    进而误走「整段当纯文本截断」的兜底分支 —— 那会插入裸换行、把合法 JSON
+    切成非法 JSON，llama.cpp 的 chat template 随后拒绝整个会话（400）。
+    省略标记夹在字符串值内部，由 json.dumps 统一转义，不产生裸控制字符。
+    """
+    if isinstance(value, str):
+        if len(value) <= budget:
+            return value
+        head = max(1, int(budget * 0.6))
+        tail = max(1, budget - head)
+        omitted = len(value) - head - tail
+        if omitted <= 0:
+            return value[:head] + value[-tail:]
+        return value[:head] + CLIP_MARK.format(n=omitted) + value[-tail:]
+    if isinstance(value, list):
+        share = max(60, budget // max(1, len(value)))
+        return [_clip_json_value(x, share) for x in value]
+    if isinstance(value, dict):
+        share = max(60, budget // max(1, len(value)))
+        return {k: _clip_json_value(x, share) for k, x in value.items()}
+    return value
+
+
+def compact_arguments(arguments: str, limit: int) -> tuple[str, bool]:
+    """tool_calls.function.arguments 超长时递归裁短字符串值，保持合法 JSON。
+
+    **不变量：返回值必须是合法 JSON**。chat template 会解析历史里的每一条
+    tool_calls.arguments，任何一条非法都会让整次请求 400。旧实现在
+    「解析失败 / 非 dict / 顶层无长字符串」三种情况下直接 clip_text 整段
+    JSON 文本，插入裸 LF —— 已实测导致会话完全不可用，故全部取消。
     """
     if not isinstance(arguments, str):
         arguments = json.dumps(arguments, ensure_ascii=False)
@@ -307,22 +341,24 @@ def compact_arguments(arguments: str, limit: int) -> tuple[str, bool]:
     try:
         obj = json.loads(arguments)
     except (TypeError, ValueError):
-        return clip_text(arguments, limit), True
-    if not isinstance(obj, dict):
-        return clip_text(arguments, limit), True
-    long_keys = [k for k, v in obj.items() if isinstance(v, str) and len(v) > 120]
-    if not long_keys:
-        return clip_text(arguments, limit), True
-    base = len(json.dumps({k: v for k, v in obj.items() if k not in long_keys},
-                          ensure_ascii=False))
-    budget = max(200, limit - base - 64)
-    total = sum(len(obj[k]) for k in long_keys) or 1
-    for k in long_keys:
-        share = max(120, int(budget * len(obj[k]) / total))
-        if len(obj[k]) > share:
-            obj[k] = clip_text(obj[k], share)
-    out = json.dumps(obj, ensure_ascii=False)
-    return (out if len(out) <= limit * 1.5 else clip_text(out, limit)), True
+        # 模型偶尔在参数字符串里输出裸换行；先把真实控制字符转成合法转义再试。
+        repaired = (arguments.replace("\r", "\\r")
+                              .replace("\n", "\\n")
+                              .replace("\t", "\\t"))
+        try:
+            obj = json.loads(repaired)
+        except (TypeError, ValueError):
+            return BROKEN_ARGUMENTS_FALLBACK, True
+    for scale in (1.0, 0.5, 0.25):
+        budget = max(120, int((limit - 64) * scale))
+        out = json.dumps(_clip_json_value(obj, budget), ensure_ascii=False)
+        try:
+            json.loads(out)
+        except (TypeError, ValueError):
+            return BROKEN_ARGUMENTS_FALLBACK, True
+        if len(out) <= limit * 1.5:
+            return out, True
+    return BROKEN_ARGUMENTS_FALLBACK, True
 
 
 # ----------------------- 本轮轨迹 → 可落盘消息 -----------------------
@@ -350,6 +386,13 @@ def compact_trace(trace: list[dict], *, assistant_id: str,
         if not isinstance(raw, dict):
             continue
         role = raw.get("role")
+        if steer_mod.is_steer_message(raw):
+            # 回合内引导：按发生顺序原样保留（只留协议字段，不带 SSE / 展示数据）。
+            # 这样 context.json 里 steer 落在「第 N 轮 tool 结果之后、第 N+1 轮
+            # 轨迹之前」，与模型本轮实际看见的顺序逐条一致 —— 下一轮前缀才对得上。
+            out.append({k: v for k, v in raw.items()
+                        if k in ("id", "role", "content", "include_in_context")})
+            continue
         if role == "assistant" and raw.get("tool_calls"):
             group_no += 1
             calls = []
@@ -476,6 +519,42 @@ def restore_legacy_argument_placeholders(messages: list[dict]) -> tuple[list[dic
     由 agent_loop._placeholder_arguments_result 继续兜底。
     """
     out = list(messages)
+    # 历史脏数据防线：旧版 compact_arguments 会把整段 JSON 当纯文本截断并插入
+    # 裸换行，落盘后这条 assistant(tool_calls).arguments 永远解析失败，
+    # llama.cpp chat template 会拒绝整个会话（400）。这里在消息序列定稿前把
+    # 任何非法 arguments 降级成合法 _note 占位，下面的还原逻辑随即把它换成
+    # 带真实字段名的参数。幂等：已是合法 JSON 的消息不会被碰。
+    for i, m in enumerate(out):
+        if not isinstance(m, dict) or m.get("role") != "assistant":
+            continue
+        calls = m.get("tool_calls")
+        if not isinstance(calls, list):
+            continue
+        new_calls = None
+        for j, tc in enumerate(calls):
+            if not isinstance(tc, dict):
+                continue
+            a = (tc.get("function") or {}).get("arguments")
+            if a is None:
+                continue
+            try:
+                if isinstance(a, str):
+                    json.loads(a)
+                elif not isinstance(a, (dict, list)):
+                    raise ValueError("arguments is not a JSON value")
+                continue
+            except (TypeError, ValueError):
+                pass
+            if new_calls is None:
+                new_calls = [dict(x) if isinstance(x, dict) else {} for x in calls]
+            fn = dict(new_calls[j].get("function") or {})
+            fn["arguments"] = LEGACY_ARGUMENTS_PLACEHOLDER
+            new_calls[j]["function"] = fn
+        if new_calls is not None:
+            m = dict(m)
+            m["tool_calls"] = new_calls
+            out[i] = m
+
     changed = 0
     for i, m in enumerate(out):
         if not isinstance(m, dict) or m.get("role") != "assistant":
@@ -577,13 +656,18 @@ def merge_disk_trace(incoming: list[dict], disk: list[dict]) -> list[dict]:
         if not isinstance(m, dict):
             continue
         role = m.get("role")
-        is_proto = role == "tool" or (role == "assistant" and m.get("tool_calls"))
+        # 回合内引导也按「协议组」补回：它落在两轮工具轨迹之间，
+        # 只补 assistant(tool_calls)/tool 而漏掉它，下一轮 steer 的位置就会
+        # 漂到轨迹之前，与本轮模型所见不一致（前缀在分叉点后失效）。
+        is_proto = (role == "tool"
+                    or (role == "assistant" and m.get("tool_calls"))
+                    or steer_mod.is_steer_message(m))
         if not is_proto:
             continue
         mid = str(m.get("id") or "")
         if not mid or mid in ids_in:
             continue
-        owner = mid.split(":tc:")[0].split(":tool:")[0]
+        owner = mid.split(":tc:")[0].split(":tool:")[0].split(":steer:")[0]
         if owner and owner != mid:
             groups.setdefault(owner, []).append(m)
     if not groups:

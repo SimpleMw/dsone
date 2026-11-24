@@ -5,13 +5,14 @@
 - GET  /<static 资源>          提供 static/ 下的本地资源（styles.css / app.js 等，无 CDN 依赖）
 - GET  /api/tree              工作空间树（每个工作空间连同会话列表一次取回）
 - GET  /api/projects          列出全部工作空间（默认 ~/.dsone + 登记的外部地址）
-- POST /api/context           写入/清空上下文（workspace / messages / merge）
+- POST /api/context           写入/清空上下文（workspace / session / messages / merge）
 - POST /api/context/archive   归档当前上下文为 context-history-<时间戳>.json，并新建空 context.json
 - POST /api/save_product      把“文件产物”保存到指定目录（workspace / filename / content）
 - POST /api/chat              接收 {"messages":[...], "project":<路径>, "session":<sid>, ...}
                                以 SSE 逐段返回模型输出；未指定项目 / 会话时统一用默认
                                工作空间 ~/.dsone/ 并新建会话，数据落 .dsone/sessions/<sid>/。
 - POST /api/cancel            主动中断当前生成（前端点“停止”）
+- POST /api/steer             回合内引导：把用户追加指令投进在途请求，Agent 在轮边界注入
 - POST /api/config            把前端编辑的 Agent 工具配置（tools）与提示词（prompts）写入用户级配置并热重载
                                （~/.dsone/config.json 优先；首次保存以项目根 config.json 为基底，之后项目根只读）
 - POST /api/config/reload     从磁盘重新加载生效配置（手改配置后免重启），不写文件，返回来源诊断
@@ -22,6 +23,8 @@
 - POST /api/mcp/parse         解析粘贴的 mcpServers JSON（不改配置，返回规范化结果）
 - POST /api/mcp/test          测试单台 MCP 服务器（临时握手 + tools/list，不改配置）
 - POST /api/mcp/refresh       断开所有 MCP 连接并重新发现工具
+- GET  /api/cli               读取外部 CLI 注册表（config.json 顶层 cli 段）
+- POST /api/cli               保存 CLI 注册表（enabled + items）并热重载
 - GET  /api/skills            列出当前工作空间可见的 Skills（全局 ~/.dsone/skills + <root>/.dsone/skills）
 - POST /api/skills/install    安装技能（粘贴 SKILL.md / zip base64 / 本地目录）
 - POST /api/skills/delete     移除技能（软删除到 _trash，可恢复）
@@ -31,6 +34,8 @@
 - GET  /api/bash/orphans      列出服务重启后遗留的后台命令登记（只列不杀）
 - GET  /api/llm_log           读取内存中的 LLM 对话日志（环形缓冲，不持久化，?limit= 默认 300）
 - POST /api/llm_log/clear     清空 LLM 对话日志
+- GET  /api/file_diff/full    按 ?key= 取回被截断改动的完整 diff（进程内原文缓存，
+                              纯 UI 旁路：不进上下文、不落盘、重启后明确回 expired）
 
 依赖：仅标准库 + smolagents（见 app/llm.py）。
 
@@ -40,11 +45,15 @@
 """
 from __future__ import annotations
 
+import hmac
 import json
 import os
+import secrets
+import socket
 import threading
 import time
 import uuid
+from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs
 
@@ -53,25 +62,30 @@ for _k in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy",
            "ALL_PROXY", "all_proxy"):
     os.environ.pop(_k, None)
 
-from .config import HOST, PORT, INDEX_HTML, STATIC_DIR, PROJECTS_ROOT, DEFAULT_CONFIG, CONTEXT_CONFIG, TOOLS_CONFIG, reload_config, save_tools_config, save_prompts_config, save_mcp_config, save_skills_config, save_permissions_config, get_tools_config, get_prompts_config, get_prompts_overridden, get_cache_profile_config, get_mcp_config, get_skills_config, get_permissions_config, active_config_path, config_status
-from . import llm_log, cache_profile
+from .config import CHAT_TOKEN, HOST, PORT, INDEX_HTML, STATIC_DIR, PROJECTS_ROOT, DEFAULT_CONFIG, CONTEXT_CONFIG, TOOLS_CONFIG, reload_config, save_tools_config, save_prompts_config, save_mcp_config, save_skills_config, save_permissions_config, get_tools_config, get_prompts_config, get_prompts_overridden, get_cache_profile_config, get_mcp_config, get_skills_config, get_permissions_config, get_steering_config, active_config_path, config_status, get_cli_config, save_cli_config
+from . import llm_log, cache_profile, file_diff
+from . import steering as steer_mod
 from . import tool_history as tool_hist
 from . import permissions as perms
 from . import bash_sandbox as sandbox
 from . import mcp as mcp_client
 from . import skills as skills_mod
 from .mcp_config import format_mcp_json, parse_mcp_json, to_mcp_json
-from .llm import stream_llm, _build_model, call_llm, sanitize_messages
+from .llm import (stream_llm, _build_model, call_llm, sanitize_messages,
+                  UNFINISHED_ANSWER_PLACEHOLDER, content_text)
 from .context_manager import (
     apply_context_strategy, append_runtime_context, compute_identity,
 )
 from .tasks import plan_tasks
 from .agent_loop import run_agent_loop
 from .tools import (bash_tool_schema, code_tool_schema, run_tasks_tool_schema,
-                    webfetch_tool_schema, websearch_tool_schema, describe_shell_env,
+                    webfetch_tool_schema, websearch_tool_schema,
+                    search_history_tool_schema, describe_shell_env, describe_cli_registry,
                     resolved_shell_paths, discover_env_paths,
                     platform_profile_for_api,
-                    kill_bash, kill_bash_by_request, kill_bash_by_task)
+                    kill_bash, kill_bash_by_request, kill_bash_by_task,
+                    schedule_task_tool_schema, memory_tool_schema)
+from . import scheduler as sched_mod
 from .prompt import build_project_system_prompt
 from .workspace import (
     is_valid_workspace_root,
@@ -91,7 +105,11 @@ from .workspace import (
     create_session,
     get_session,
     rename_session,
+    reveal_path,
     delete_session,
+    archive_session,
+    unarchive_session,
+    build_archive_summary,
     resolve_session,
     persist_incoming_user,
 )
@@ -110,19 +128,31 @@ _task_stop_registry: dict[str, dict[int, threading.Event]] = {}
 # 与工具轨迹交错、前缀缓存分叉。不同会话、run_tasks 单请求内的并行子任务不受影响。
 _session_chat_active: dict[str, dict] = {}
 _active_lock = threading.Lock()
+# 回合内引导邮箱：req_id -> SteeringMailbox，与 _active_requests 同生命周期。
+# 独立于 tools / prompts，纯服务端内部控制，不进 L0 / L3 / tools schema，
+# 因此开关变化不影响 compute_identity 与任何历史会话的 KV 前缀。
+_steer_registry = steer_mod.SteeringRegistry()
 
 # 任务执行时“达到 max_tokens 上限自动续写”的最大轮数。
-# 每轮把已生成内容追加进上下文再要模型接着写；达到上限仍被截断则标记 truncated，
-# 由前端提示用户（避免无限续写把 token 预算耗光）。
-TASK_MAX_CONTINUE = 3
+# 默认 0 = 关闭自动续写：只标记 truncated，由前端提示用户显式发送「继续」。
+# 与 agent_loop.AGENT_MAX_CONTINUE 同策（2026-11-19 实测续写在 thinking 开启
+# 时容易连续空转）。代码路径保留，改回 3 即可恢复旧行为：每轮把已生成内容
+# 追加进上下文再要模型接着写，达到上限仍被截断则标记 truncated。
+TASK_MAX_CONTINUE = 0
 
 # 工具 schema 的固定顺序：顺序属于「计算身份」，重排会让 chat template 渲染
 # 结果变化、所有后端的前缀缓存全部失效。故新增工具一律追加、顺序一次定死。
 # 2026-11-15 单一收敛这次一次性加入 run_code（执行类，紧跟 bash）；同日新增
-# webfetch（联网读取类，紧跟 websearch），历史会话前缀会集体失效一次；
-# 之后不再调整。MCP 仍排在所有内置工具之后。
+# webfetch（联网读取类，紧跟 websearch）；2026-11-21 加入 search_history
+# （只读的跨会话历史检索，工具函数早已存在但未挂给模型）。每次新增工具
+# 都会让历史会话的 KV 前缀集体失效一次，故既有工具顺序一律不动。
+# **load_skill 恒为最后一个**：它由 skills_ctx 单独驱动（不在 TOOLS_CONFIG 里），
+# compute_identity 里也是最后 append 的，新内置工具必须插在它之前，否则
+# 「身份指纹的工具名顺序」会和「实际 tools= schema 顺序」错位。
+# 子任务 _build_sub_tools 的顺序与之保持一致；MCP 仍排在所有内置工具之后。
 _TOOL_ORDER: tuple[str, ...] = (
-    "bash", "code", "run_tasks", "websearch", "webfetch", "load_skill")
+    "bash", "code", "run_tasks", "websearch", "webfetch",
+    "search_history", "schedule_task", "memory", "load_skill")
 
 
 def ensure_stable_system(messages: list) -> list:
@@ -190,6 +220,108 @@ def _runtime_header() -> str:
     return ("【本轮运行时信息】\n（以下为系统级运行说明，请与系统提示同等遵守；"
             "它们固定冻结在 system 末尾，位置不随轮次移动，只有内容真正变化时才会"
             "损失一次前缀缓存命中）")
+
+
+def _as_pos_int(v) -> int | None:
+    """前端预算字段 → 正整数；空 / 非法 / ≤0 一律视为未设置（None）。"""
+    try:
+        n = int(v)
+    except (TypeError, ValueError):
+        return None
+    return n if n > 0 else None
+
+
+def _budget_from_payload(payload: dict) -> tuple[int | None, int | None]:
+    """前端双预算 → (max_tokens, reasoning_budget)。
+
+    映射规则（留空 = 不发送，模型自适应）：
+        思考 T + 正文 B → max_tokens=T+B, reasoning_budget=T
+        仅思考 T        → 只发 reasoning_budget=T
+        仅正文 B        → 只发 max_tokens=B
+        均留空          → 都不发（thinking 预算回落 config 默认）
+
+    兼容旧版前端 / 直接调 API 的 max_tokens（总预算）：新字段缺省时
+    原样透传，思考预算回落 config 默认，行为与改造前一致。
+    """
+    t = _as_pos_int(payload.get("thinking_budget"))
+    b = _as_pos_int(payload.get("content_budget"))
+    if t is None and b is None:
+        raw = payload.get("max_tokens")
+        return (_as_pos_int(raw), None)
+    if t is not None and b is not None:
+        return t + b, t
+    if t is not None:
+        return None, t
+    return b, None
+
+
+# ---------- 上下文压缩事件（纯展示旁路：不进 messages / 不回喂模型） ----------
+def build_context_event(info: dict) -> dict | None:
+    """把本轮 ctx_info 归一成一条「压缩确实发生过」的事件，否则返回 None。
+
+    事件只经 SSE `context.context_event` 旁路推给前端，并落到
+    agent-history.json（sidecar）；绝不能写进 context.json 的消息序列，
+    否则会改坏 KV 前缀缓存的共同分母。
+
+    触发条件（任一）：
+      - summarized:         summary 策略新建了冻结摘要分叉
+      - fallback:           摘要失败，兜底改走 truncate
+      - guard:              后端窗口硬上限保护，强制裁剪
+      - dropped_turns > 0:  truncate 策略实际丢掉了中间历史
+    未压缩的轮次返回 None：既不推送也不落盘，避免刷屏。
+    """
+    if not info:
+        return None
+    base = {
+        # key 只用于落盘去重：一轮内多次写同一消息、或并行子任务同秒压缩时，
+        # 靠它区分不同事件（time 只有秒级精度，不能单独作为判重依据）。
+        "key": uuid.uuid4().hex[:10],
+        "time": datetime.now().isoformat(timespec="seconds"),
+        "strategy": info.get("strategy") or "",
+        "history_tokens": info.get("history_tokens", 0),
+        "managed_tokens": info.get("managed_tokens", 0),
+        "note": info.get("note") or "",
+    }
+    if info.get("summarized"):
+        return {**base, "kind": "summary",
+                "compressed_turns": info.get("compressed_turns", 0),
+                "fork_index": info.get("fork_index", 0),
+                "segments": info.get("segments", 0),
+                "summary_tokens": info.get("summary_tokens", 0)}
+    if info.get("fallback"):
+        return {**base, "kind": "fallback_truncate",
+                "note": "摘要失败，兜底改用固定裁剪",
+                "fallback_reason": info.get("fallback_reason", ""),
+                "dropped_turns": info.get("dropped_turns", 0),
+                "head_kept": info.get("head_kept", 0)}
+    if info.get("guard"):
+        return {**base, "kind": "guard_truncate",
+                "note": "后端窗口硬上限保护，强制裁剪",
+                "dropped_turns": info.get("dropped_turns", 0),
+                "head_kept": info.get("head_kept", 0)}
+    if info.get("dropped_turns"):
+        return {**base, "kind": "truncate",
+                "dropped_turns": info.get("dropped_turns", 0),
+                "head_kept": info.get("head_kept", 0)}
+    return None
+
+
+def _persist_context_event(folder: str, message_id: str, event: dict,
+                           *, task_index: int | None = None) -> None:
+    """把一条压缩事件挂在指定消息 id 下（落盘 agent-history.json）。
+
+    message_id 必须是前端那条 assistant 消息的 id：
+      - 主 chat：后端生成的 assistant_id（SSE `assistant_id` 事件下发）；
+      - /api/tasks：task_start 下发的 msg_id（前端已用它作子任务消息 id）。
+    `context` 单值兼容旧回放；`context_events` 列表供一轮多次压缩累加。
+    """
+    if not folder or not message_id or not event:
+        return
+    ev = dict(event)
+    if task_index is not None:
+        ev["task_index"] = task_index
+    save_agent_history(folder, message_id,
+                       {"context": ev, "context_events": [ev]})
 
 
 # ---------- HTTP 处理器 ----------
@@ -280,6 +412,27 @@ class Handler(BaseHTTPRequestHandler):
         except Exception as e:  # noqa: BLE001
             return {"_parse_error": str(e)}
 
+    # ---------- 访问 token（手机 / 局域网访问用） ----------
+    def _check_token(self) -> bool:
+        """校验访问 token：仅当 CHAT_TOKEN 已设置时生效。
+
+        合法来源：请求头 X-DSone-Token（前端所有 fetch 统一注入），
+        或查询参数 ?token=*** 浏览器直接粘贴 URL 用）。
+        未设置 CHAT_TOKEN 时一律放行（本地 127.0.0.1 场景零感知）。
+        """
+        if not CHAT_TOKEN:
+            return True
+        provided = (self.headers.get("X-DSone-Token") or "").strip()
+        if not provided:
+            # 从 self.path 提取 query string 再解析
+            q = parse_qs(urlparse(self.path).query)
+            provided = (q.get("token") or [""])[0].strip()
+        if not provided or not secrets.compare_digest(
+                provided.encode("utf-8"), CHAT_TOKEN.encode("utf-8")):
+            self._json(401, {"error": "access token 无效或缺失"})
+            return False
+        return True
+
     def _check_request_origin(self) -> bool:
         """拦截跨站简单请求：恶意网页可用 text/plain 的 no-cors POST 打写接口。
 
@@ -311,6 +464,9 @@ class Handler(BaseHTTPRequestHandler):
     # ---------- 路由 ----------
     def do_GET(self):
         p = urlparse(self.path)
+        # 访问 token 只拦 /api/*；静态页放行（token 门本身要能渲染出来）
+        if p.path.startswith("/api/") and not self._check_token():
+            return
         if p.path in ("/", "/index.html"):
             self._serve_index()
         elif p.path == "/api/projects":
@@ -364,6 +520,9 @@ class Handler(BaseHTTPRequestHandler):
             self._json(200, {"ok": True, "config": get_mcp_config(),
                              "status": mcp_client.status(),
                              "tools": mcp_client.cached_tool_names()})
+        elif p.path == "/api/cli":
+            # 外部 CLI 注册表（只读；保存走 POST）
+            self._json(200, {"ok": True, "config": get_cli_config()})
         elif p.path == "/api/bash/orphans":
             # 服务重启后遗留的后台命令登记（只列不杀；PID 可能已被系统复用）
             self._json(200, {"ok": True, "orphans": sandbox.scan_orphans(),
@@ -378,6 +537,12 @@ class Handler(BaseHTTPRequestHandler):
             # 读取某个工作空间的 Agent 痕迹（思考 + 工具轨迹），
             # 供前端刷新页面后按消息 id 回放。?workspace=<folder>
             self._handle_agent_history_get(p)
+        elif p.path == "/api/file_diff/full":
+            # 被截断的 diff 卡片点「展开完整改动」时取回全文；只认随机 key，
+            # 不接受路径参数，服务端不会因此去读任意文件。
+            qs = parse_qs(p.query or "")
+            key = (qs.get("key") or [""])[0]
+            self._json(200, file_diff.full_diff(key))
         elif p.path == "/api/llm_log":
             # 读取内存中的 LLM 对话日志（实际发给模型的内容 + 真实返回），
             # 供前端「日志面板」刷新后回看（不持久化，重启即清空）
@@ -388,6 +553,8 @@ class Handler(BaseHTTPRequestHandler):
                 limit = 0
             self._json(200, {"ok": True, "max": llm_log.MAX_ENTRIES,
                              "entries": llm_log.snapshot(limit)})
+        elif p.path == "/api/jobs":
+            self._handle_jobs_get()
         elif p.path.startswith("/api/"):
             self.send_error(404, "Not Found")
         else:
@@ -395,7 +562,7 @@ class Handler(BaseHTTPRequestHandler):
             self._serve_static(p.path)
 
     def do_POST(self):
-        if not self._check_request_origin():
+        if not self._check_token() or not self._check_request_origin():
             return
         path = urlparse(self.path).path
         if path == "/api/chat":
@@ -416,6 +583,12 @@ class Handler(BaseHTTPRequestHandler):
             self._handle_session_rename()
         elif path == "/api/session/delete":
             self._handle_session_delete()
+        elif path == "/api/session/archive":
+            self._handle_session_archive()
+        elif path == "/api/session/unarchive":
+            self._handle_session_unarchive()
+        elif path == "/api/reveal":
+            self._handle_reveal()
         elif path == "/api/context":
             self._handle_context()
         elif path == "/api/context/archive":
@@ -444,8 +617,12 @@ class Handler(BaseHTTPRequestHandler):
             self._handle_permissions_save()
         elif path == "/api/approval":
             self._handle_approval()
+        elif path == "/api/steer":
+            self._handle_steer()
         elif path == "/api/mcp":
             self._handle_mcp_save()
+        elif path == "/api/cli":
+            self._handle_cli_save()
         elif path == "/api/mcp/parse":
             self._handle_mcp_parse()
         elif path == "/api/mcp/test":
@@ -467,6 +644,8 @@ class Handler(BaseHTTPRequestHandler):
         elif path == "/api/llm_log/clear":
             llm_log.clear()
             self._json(200, {"ok": True})
+        elif path == "/api/jobs":
+            self._handle_jobs_post()
         else:
             self.send_error(404, "Not Found")
 
@@ -474,10 +653,102 @@ class Handler(BaseHTTPRequestHandler):
     def _handle_agent_history_get(self, parsed_path):
         qs = parse_qs(parsed_path.query or "")
         folder = (qs.get("workspace") or [None])[0]
+        sid = (qs.get("id") or [None])[0]
         if not folder or not is_valid_workspace_root(folder):
             self._json(400, {"ok": False, "error": "workspace 无效"})
             return
-        self._json(200, {"ok": True, "history": load_agent_history(folder)})
+        # 有 id 时读具体会话 folder 下的 agent-history.json；
+        # 无 id 时保持旧行为（读工作空间根，兼容老前端）。
+        if sid:
+            sess = get_session(folder, sid)
+            if sess is None:
+                self._json(404, {"ok": False, "error": "会话不存在"})
+                return
+            target = sess.get("folder") or folder
+        else:
+            target = folder
+        self._json(200, {"ok": True, "history": load_agent_history(target)})
+
+    # ---------- 定时任务：列表 / 增删改（scheduler 面板用） ----------
+    def _jobs_ctx(self, payload: dict) -> dict | None:
+        """解析 POST /api/jobs 的公共上下文；workspace 无效时已回 400。"""
+        ws_root = str(payload.get("workspace") or "").strip()
+        if not ws_root or not is_valid_workspace_root(ws_root):
+            self._json_error(400, "workspace 无效")
+            return None
+        session_id = str(payload.get("session") or "").strip()
+        session_name = ""
+        if session_id:
+            sobj = get_session(ws_root, session_id)
+            if sobj is not None:
+                session_name = str(sobj.get("name") or "")
+        return {
+            "ws_root": ws_root,
+            "session": session_id,
+            "session_name": session_name,
+            "max_jobs": int((TOOLS_CONFIG.get("schedule_task") or {})
+                            .get("max_jobs_per_workspace") or 20),
+        }
+
+    def _handle_jobs_get(self):
+        qs = parse_qs(urlparse(self.path).query or "")
+        ws_root = str((qs.get("workspace") or [""])[0]).strip()
+        if not ws_root or not is_valid_workspace_root(ws_root):
+            self._json_error(400, "workspace 无效")
+            return
+        jobs = sched_mod.load_jobs(ws_root)
+        status = sched_mod.scheduler.status(ws_root)
+        rows = []
+        for j in jobs:
+            st = status.get(j.get("id")) or {}
+            rows.append({
+                "job_id": j.get("id"),
+                "name": j.get("name"),
+                "prompt": j.get("prompt"),
+                "type": j.get("type"),
+                "cron": j.get("cron") or "",
+                "every_seconds": j.get("every_seconds") or 0,
+                "enabled": bool(j.get("enabled")),
+                "session": j.get("session") or "",
+                "session_name": j.get("session_name") or "",
+                "created_at": j.get("created_at") or "",
+                "last_run": j.get("last_run") or "",
+                "last_result": j.get("last_result") or "",
+                "last_error": j.get("last_error") or "",
+                "next_run": st.get("next") or "",
+                "running": st.get("running") or "",
+            })
+        self._json(200, {"ok": True, "count": len(rows), "jobs": rows})
+
+    def _handle_jobs_post(self):
+        payload = self._read_json()
+        if "_parse_error" in payload:
+            self._json_error(400, f"JSON 解析失败：{payload['_parse_error']}")
+            return
+        ctx = self._jobs_ctx(payload)
+        if ctx is None:
+            return
+        args = {
+            "action": payload.get("action") or "list",
+            "name": payload.get("name"),
+            "prompt": payload.get("prompt"),
+            "type": payload.get("type"),
+            "cron": payload.get("cron"),
+            "every_seconds": payload.get("every_seconds"),
+            "enabled": payload.get("enabled"),
+            "job_id": payload.get("job_id"),
+        }
+        from .tools import run_schedule_task
+        out = run_schedule_task(args, ctx)
+        # 落盘成功后让调度器立即重排（create 时 run_schedule_task 已登记工作空间）
+        if out.get("ok") and str(args["action"]) in ("create", "update"):
+            sched_mod.scheduler.register_workspace(ctx["ws_root"])
+            if args.get("job_id"):
+                sched_mod.scheduler.refresh_job(ctx["ws_root"], str(args["job_id"]))
+        if not out.get("ok"):
+            self._json_error(400, str(out.get("error") or "操作失败"))
+            return
+        self._json(200, {"ok": True, **out})
 
     # ---------- Agent 工具 / 提示词配置：写入（持久化到 config.json） ----------
     def _handle_config_save(self):
@@ -599,6 +870,46 @@ class Handler(BaseHTTPRequestHandler):
             return
         self._json(200, {"ok": True, "message": msg})
 
+    def _handle_steer(self):
+        """回合内引导：把用户追加的指令投进在途 /api/chat 的邮箱。
+
+        与 /api/approval 一样依赖 ThreadingHTTPServer：SSE 流在一条连接上跑，
+        本请求在另一条连接里只做「投递」，不打断流、不改 messages、不新建
+        /api/chat（同会话互斥会 409）。Agent 线程在下一个轮边界 drain 后
+        append 到 work 末尾，前缀逐位不变，KVMem 命中不归零。
+        """
+        payload = self._read_json()
+        if "_parse_error" in payload:
+            self._json_error(400, f"JSON 解析失败：{payload['_parse_error']}")
+            return
+        req_id = (str(payload.get("request_id") or "")
+                  or self.headers.get("X-Request-Id") or "")
+        if not req_id:
+            self._json_error(400, "request_id 必填")
+            return
+        cfg = get_steering_config()
+        if not cfg.get("enabled", True):
+            self._json_error(403, "回合内引导已在配置中关闭")
+            return
+        with _active_lock:
+            active = req_id in _active_requests
+        if not active:
+            self._json_error(404, "该回合不存在或已结束")
+            return
+        box = _steer_registry.get(req_id)
+        if box is None:
+            self._json_error(404, "该回合不支持引导（可能不是 Agent 回合）")
+            return
+        # 上限随 POST /api/config/reload 热生效；纯服务端参数，不进任何提示词。
+        box.max_pending = max(1, int(cfg.get("max_pending") or 8))
+        box.max_chars = max(1, int(cfg.get("max_chars") or 2000))
+        ok, msg, rec = _steer_registry.post(req_id, str(payload.get("text") or ""))
+        if not ok:
+            self._json_error(400, msg)
+            return
+        self._json(200, {"ok": True, "id": rec["id"],
+                         "seq": rec["seq"], "message": msg})
+
     # ---------- MCP 服务器：保存 / 测试 / 刷新 ----------
     def _handle_mcp_save(self):
         payload = self._read_json()
@@ -612,6 +923,17 @@ class Handler(BaseHTTPRequestHandler):
         # 保存会按配置指纹断掉旧连接；返回最新配置与状态，由前端决定是否刷新发现
         self._json(200, {"ok": True, "config": get_mcp_config(),
                          "status": mcp_client.status()})
+
+    def _handle_cli_save(self):
+        payload = self._read_json()
+        if "_parse_error" in payload:
+            self._json_error(400, f"JSON 解析失败：{payload['_parse_error']}")
+            return
+        ok, err = save_cli_config(payload)
+        if not ok:
+            self._json_error(400, err)
+            return
+        self._json(200, {"ok": True, "config": get_cli_config()})
 
     def _handle_mcp_parse(self):
         """解析前端粘贴的市面 MCP JSON；只回显规范化结果，不写配置、不连服务器。"""
@@ -799,6 +1121,7 @@ class Handler(BaseHTTPRequestHandler):
             self._json_error(400, f"JSON 解析失败：{payload['_parse_error']}")
             return
         folder = payload.get("workspace")
+        session_arg = payload.get("session")
         messages = payload.get("messages")
         # 只认已初始化的工作空间，挡住把任意目录当写入目标（含 ~/.ssh 等）。
         if not folder or not is_valid_workspace_root(folder):
@@ -808,15 +1131,18 @@ class Handler(BaseHTTPRequestHandler):
             self._json_error(400, "messages 必须是列表")
             return
         try:
+            # 落盘到会话文件夹 sessions/<sid>/（与 /api/chat 的 finally 一致）；
+            # 旧版不带 session 时写到工作空间根，会持续膨胀出孤儿 context.json。
+            _, session_folder, _ = resolve_session(folder, session_arg)
             # merge=False（默认）：前端主动“写入/清空上下文”，用传入内容覆盖磁盘
             #   （避免用户清空后旧消息残留）；
             # merge=true：流式对话/任务执行后的例行持久化——按 message id 与磁盘
             #   去重合并追加，防止同会话并行任务互相覆盖丢失对方的消息。
             merge = payload.get("merge") is True
-            save_context(folder, messages, merge=merge)
+            save_context(session_folder, messages, merge=merge)
             if not merge:
                 # 覆盖式写入（清空 / 手工编辑历史）：旧分叉点不再适用
-                discard_summary_state(folder)
+                discard_summary_state(session_folder)
         except Exception as e:  # noqa: BLE001
             self._json_error(500, str(e))
             return
@@ -829,14 +1155,17 @@ class Handler(BaseHTTPRequestHandler):
             self._json_error(400, f"JSON 解析失败：{payload['_parse_error']}")
             return
         folder = payload.get("workspace")
+        session_arg = payload.get("session")
         # 只认已初始化的工作空间，挡住把任意目录当写入目标（含 ~/.ssh 等）。
         if not folder or not is_valid_workspace_root(folder):
             self._json_error(400, "workspace 无效")
             return
         try:
-            new_id, hist_name = archive_context(folder)
+            # 归档目标同样是会话文件夹（旧版不带 session 时归档的是工作空间根的孤儿文件）
+            _, session_folder, _ = resolve_session(folder, session_arg)
+            new_id, hist_name = archive_context(session_folder)
             # 新会话不能继承旧的冻结摘要分叉点
-            discard_summary_state(folder)
+            discard_summary_state(session_folder)
         except Exception as e:  # noqa: BLE001
             self._json_error(500, str(e))
             return
@@ -966,6 +1295,7 @@ class Handler(BaseHTTPRequestHandler):
             self._json(200, {"ok": False, "error": str(e)})
 
     # ---------- 任务分解：逐任务执行（SSE） ----------
+
     def _handle_tasks(self):
         payload = self._read_json()
         if "_parse_error" in payload:
@@ -1048,7 +1378,8 @@ class Handler(BaseHTTPRequestHandler):
             sse, "request", request_id=req_id, mode="tasks",
             model=model_label,
             temperature=payload.get("temperature"),
-            max_tokens=payload.get("max_tokens"),
+            max_tokens=max_tokens,
+            reasoning_budget=reasoning_budget,
             tools=[], prompt=prompt,
             cache_profile=cache_profile.for_api(_current_profile()),
             strategy=str((payload.get("context_config") or CONTEXT_CONFIG)
@@ -1077,6 +1408,11 @@ class Handler(BaseHTTPRequestHandler):
         ctx_cfg = payload.get("context_config") or CONTEXT_CONFIG
         task_prof = _current_profile(config.get("api_base", ""),
                                      config.get("model_id", ""))
+        # 每个子任务预先生成稳定的消息 id：随 task_start 下发给前端（前端用它
+        # 作 user/assistant 消息的 id），后端压缩事件也按同一 id 落盘，
+        # 刷新回放时才能把提示条还原到对应的分栏列。
+        task_msg_ids = {i: str(uuid.uuid4()) for i in range(len(tasks))}
+        task_user_msg_ids = {i: str(uuid.uuid4()) for i in range(len(tasks))}
         task_identity = compute_identity(
             model_id=model_label,
             api_base=config.get("api_base") or DEFAULT_CONFIG.get("api_base", ""),
@@ -1090,7 +1426,8 @@ class Handler(BaseHTTPRequestHandler):
 
         def summarize_fn(old_msgs):  # noqa: E301
             formatted = "\n".join(
-                f"[{m.get('role', '?')}] {m.get('content', '')}" for m in old_msgs
+                f"[{m.get('role', '?')}] {content_text(m.get('content'))}"
+                for m in old_msgs
             )
             user_content = (sum_prompt or "请简洁总结下面的对话记录。") + "\n\n" + formatted
             # 对话日志：摘要压缩本身也是一次模型调用（round=0 表示辅助调用）
@@ -1098,11 +1435,13 @@ class Handler(BaseHTTPRequestHandler):
                 sse, "llm_call", request_id=req_id, round=0,
                 model=model_label, params={"note": "上下文摘要分叉（内部调用）"},
                 messages=[{"role": "user", "content": user_content}])
+            # 内部辅助调用：512 预算禁不起 thinking，强制关闭（不跟随全局开关）
             text = call_llm(
                 [{"role": "user", "content": user_content}],
                 config=model_cfg,
                 temperature=0.2,
                 max_tokens=512,
+                force_disable_thinking=True,
             )
             llm_log.log_event(sse, "llm_response", request_id=req_id,
                               round=0, round_id=sum_call.get("id") or "",
@@ -1112,7 +1451,7 @@ class Handler(BaseHTTPRequestHandler):
             return text
 
         temperature = payload.get("temperature")
-        max_tokens = payload.get("max_tokens")
+        max_tokens, reasoning_budget = _budget_from_payload(payload)
         accumulate = list(seed)
         total = len(tasks)
 
@@ -1133,10 +1472,10 @@ class Handler(BaseHTTPRequestHandler):
         # 增量按 task_index 发回前端；返回最终文本。stop 用该任务专属事件（并行时）
         # 或整请求 stop_event（串行时，未单独登记）。
         #
-        # 达到 max_tokens 上限（finish_reason=length）时**自动续写**：把已生成内容作为
-        # assistant 消息追加进上下文再要模型接着写，最多 TASK_MAX_CONTINUE 轮。
-        # 背景：不续写时回答会静默断在中途（如“### 5.1 事件视界望远镜（”后没了），
-        # 用户完全看不出是截断；续写后拿到的才是完整回答。
+        # 达到 max_tokens 上限（finish_reason=length）时如实标记 truncated，
+        # 前端给可见提示，由用户显式发送「继续」。下方自动续写循环默认关闭
+        # （TASK_MAX_CONTINUE=0），改回 3 可恢复：把已生成内容作为 assistant
+        # 消息追加进上下文再要模型接着写，最多 TASK_MAX_CONTINUE 轮。
         def run_one_task(idx: int, instruction: str) -> str:
             acc_msgs = accumulate + [
                 {"role": "user", "content": instruction, "include_in_context": True}
@@ -1163,10 +1502,21 @@ class Handler(BaseHTTPRequestHandler):
                     pass
                 return ""
             public = {k: v for k, v in info.items() if k != "runtime_blocks"}
-            sse({"type": "context", "task_index": idx, **public})
+            ctx_event = build_context_event(public)
+            ctx_payload = {"type": "context", "task_index": idx, **public}
+            if ctx_event:
+                # 与落盘事件保持同一 key，只补子任务编号便于实时提示条标注来源
+                ctx_payload["context_event"] = {**ctx_event, "task_index": idx}
+            sse(ctx_payload)
             # 对话日志：上下文策略执行情况（按任务归属）
             llm_log.log_event(sse, "context", request_id=req_id,
                               task_index=idx, info=public)
+            if ctx_event:
+                # 挂在子任务自己的 assistant 消息 id 下（task_start 下发的
+                # msg_id），而不是一个不存在的 assistant_id；回放时提示条会
+                # 出现在该子任务的分栏列里，与实时显示位置一致。
+                _persist_context_event(folder, task_msg_ids.get(idx), ctx_event,
+                                       task_index=idx)
             local_stop = task_stops.get(idx) or stop_event
             parts: list[str] = []
             truncated = False
@@ -1184,6 +1534,7 @@ class Handler(BaseHTTPRequestHandler):
                     temperature=temperature,
                     max_tokens=max_tokens,
                     stop_event=local_stop,
+                    reasoning_budget=reasoning_budget,
                 )
                 finish_reason: str | None = None
                 aborted = False
@@ -1192,6 +1543,11 @@ class Handler(BaseHTTPRequestHandler):
                         if isinstance(chunk, dict) and chunk.get("type") == "delta":
                             parts.append(chunk.get("content", ""))
                             sse({"type": "delta", "task_index": idx,
+                                 "content": chunk.get("content", "")})
+                        elif isinstance(chunk, dict) and chunk.get("type") == "reasoning":
+                            # 思考片段透传到分栏：handleTaskChunk 会累进该列的思考折叠块。
+                            # 这条路径是单轮 stream_llm（无工具轮），固定第 1 轮即可。
+                            sse({"type": "reasoning", "task_index": idx, "round": 1,
                                  "content": chunk.get("content", "")})
                         elif isinstance(chunk, dict) and chunk.get("type") == "usage":
                             sse({"type": "usage", "task_index": idx, "usage": chunk.get("usage")})
@@ -1260,6 +1616,8 @@ class Handler(BaseHTTPRequestHandler):
                 for (idx, task) in items:
                     instruction, title = run_task_label(idx, task)
                     sse({"type": "task_start", "index": idx, "task_index": idx, "total": total, "group": g,
+                         "msg_id": task_msg_ids.get(idx) or str(uuid.uuid4()),
+                         "user_msg_id": task_user_msg_ids.get(idx) or str(uuid.uuid4()),
                          "task": {"title": title, "instruction": instruction}})
 
                 if len(items) == 1:
@@ -1343,8 +1701,28 @@ class Handler(BaseHTTPRequestHandler):
         request_prompt = ""
         for m in reversed(messages):
             if isinstance(m, dict) and m.get("role") == "user":
-                request_prompt = str(m.get("content") or "")
+                # 多模态 content（list）抽纯文本，图片记 [图片]
+                request_prompt = content_text(m.get("content"))
                 break
+
+        # 图片输入限制：单条 user 最多 4 张、单张 base64 不超过 8MB
+        # （防止超大图打爆上下文预算 / 请求体；超限直接 400，不静默截断）
+        for m in messages:
+            if not (isinstance(m, dict) and m.get("role") == "user"):
+                continue
+            c = m.get("content")
+            if not isinstance(c, list):
+                continue
+            imgs = [p for p in c if isinstance(p, dict)
+                    and p.get("type") == "image_url"]
+            if len(imgs) > 4:
+                self._json_error(400, "单条消息最多附带 4 张图片")
+                return
+            for p in imgs:
+                url = str((p.get("image_url") or {}).get("url") or "")
+                if len(url) > 8 * 1024 * 1024:
+                    self._json_error(400, "单张图片过大（base64 上限 8MB）")
+                    return
 
         config: dict = {}
         if payload.get("model"):
@@ -1369,6 +1747,17 @@ class Handler(BaseHTTPRequestHandler):
         # 登记本次请求，供 /api/cancel 触发中断
         req_id = self.headers.get("X-Request-Id") or str(uuid.uuid4())
         stop_event = threading.Event()
+        # 本轮 assistant 消息 id 提前生成：引导消息 id 形如
+        # <assistant_id>:steer:<seq>，compact_trace / merge_disk_trace 据此
+        # 把引导挂进本轮协议组，保证磁盘与模型所见顺序一致。
+        assistant_id = str(uuid.uuid4())
+        steer_cfg = get_steering_config()
+        steer_box = (steer_mod.SteeringMailbox(
+            assistant_id,
+            max_pending=steer_cfg.get("max_pending") or 8,
+            max_chars=steer_cfg.get("max_chars") or 2000)
+            if steer_cfg.get("enabled", True) else None)
+        # 只在 agent 分支注册（普通 chat 没有轮边界，注入不了，明确 404 拒绝）。
         # Agent 任务拆分（run_tasks）执行时，单个请求内“正在跑”的并行子任务登记表：
         #   request_id -> {task_index -> threading.Event}
         # 前端可带 task_index 调 /api/cancel，只中断其中某一条子任务，
@@ -1460,7 +1849,7 @@ class Handler(BaseHTTPRequestHandler):
         # 本轮 assistant 消息的稳定 id：由后端生成并立即告知前端，
         # 前端渲染助手消息时复用同一 id——这样 agent-history.json 里按
         # 消息 id 关联的思考/工具痕迹，刷新后能与 context.json 里的消息对上。
-        assistant_id = str(uuid.uuid4())
+        # （id 已在请求登记处提前生成，引导消息要用它做 id 前缀。）
         sse({"type": "assistant_id", "id": assistant_id})
 
         # 包装 sse：客户端一旦断开（写失败）立即置位 stop_event，
@@ -1470,6 +1859,22 @@ class Handler(BaseHTTPRequestHandler):
         disconnected: list[bool] = [False]
 
         def sse_guarded(obj: dict) -> None:
+            if obj.get("type") == "done":
+                # 结束状态落盘：truncated / finish_reason 以前只走 SSE 事件，
+                # 刷新回放时 end_reason 仍是 completed，复盘查不出哪一轮被
+                # max_tokens 截断、哪一轮只吐了半成品。写进 agent-history.json
+                # 的 completion 段（纯展示旁路，绝不回喂模型）。
+                # 放在 chat_sse_lock 之外，避免持 SSE 锁做磁盘 IO。
+                save_agent_history(folder, assistant_id, {
+                    "completion": {
+                        "truncated": bool(obj.get("truncated")),
+                        "unfinished": bool(obj.get("unfinished")),
+                        "finish_reason": str(
+                            obj.get("finish_reason")
+                            or ("length" if obj.get("truncated") else "stop")),
+                        "continue_rounds": int(obj.get("continue_rounds") or 0),
+                    },
+                })
             with chat_sse_lock:
                 try:
                     sse(obj)
@@ -1481,6 +1886,24 @@ class Handler(BaseHTTPRequestHandler):
         # Agent 痕迹收集：思考文本 + 工具轨迹实时写入 agent-history.json
         reasoning_buf: list[str] = []
         tool_trace: list[dict] = []
+        # 按轮分组的展示痕迹。rounds_buf 里 tools 存的是与 tool_trace 相同的
+        # dict 引用：tool_result 回填 stdout / ok 时两处一起变，不用二次同步。
+        # 它只进 agent-history.json（纯展示旁路），不进 context.json / 不回喂模型。
+        rounds_buf: dict[int, dict] = {}
+
+        def _round_of(obj: dict) -> int:
+            try:
+                return max(1, int(obj.get("round") or 1))
+            except (TypeError, ValueError):
+                return 1
+
+        def _round_slot(r: int) -> dict:
+            return rounds_buf.setdefault(
+                r, {"round": r, "reasoning": "", "tools": []})
+
+        def _rounds_snapshot() -> list[dict]:
+            return [rounds_buf[k] for k in sorted(rounds_buf)]
+
         diff_trace: list[dict] = []   # 文件改动红绿 diff（刷新后按消息 id 回放）
         # run_tasks 拆分执行的子任务记录（子任务完成后由 agent_loop 追加）：
         # 最终把「用户指令 + 子任务回答」按同一批消息 id 落盘 context.json，
@@ -1508,10 +1931,18 @@ class Handler(BaseHTTPRequestHandler):
                 # 痕迹会被子任务内容污染，刷新回放时重复展示。
                 sse_guarded(obj)
                 return
-            if t == "reasoning":
-                reasoning_buf.append(obj.get("content") or "")
-                save_agent_history(folder, assistant_id,
-                                   {"reasoning_delta": obj.get("content") or ""})
+            if t in ("reasoning", "delta_retract"):
+                # delta_retract 是流式工具轮被撤回进思考块的正文，与 reasoning
+                # 同样属于本轮思考；两者都按轮号落进 rounds[r].reasoning，
+                # 否则刷新回放时这段会凭空消失、且无法与对应工具卡片对上。
+                text = obj.get("content") or ""
+                r = _round_of(obj)
+                _round_slot(r)["reasoning"] += text
+                reasoning_buf.append(text)
+                save_agent_history(folder, assistant_id, {
+                    "reasoning_delta": text,   # 旧的单字段全量文本，兼容老前端
+                    "rounds": _rounds_snapshot(),
+                })
             elif t == "tool_call":
                 call_id = obj.get("call_id") or ""
                 # 占位：等 tool_result 到达时补全结果字段
@@ -1529,8 +1960,14 @@ class Handler(BaseHTTPRequestHandler):
                 # run_code 的运行时 id（python / java…）：纯展示字段，
                 # 回放时工具卡片标题直接显示它，不回喂模型。
                 entry["runtime"] = str(tc_args.get("runtime") or "")
+                # 归属轮次：前端按它把这张卡片放进对应轮的分组容器。
+                entry["round"] = _round_of(obj)
+                _round_slot(entry["round"])["tools"].append(entry)
                 tool_trace.append(entry)
-                save_agent_history(folder, assistant_id, {"tools": list(tool_trace)})
+                save_agent_history(folder, assistant_id, {
+                    "tools": list(tool_trace),
+                    "rounds": _rounds_snapshot(),
+                })
             elif t == "tool_result":
                 call_id = obj.get("call_id") or ""
                 try:
@@ -1557,10 +1994,17 @@ class Handler(BaseHTTPRequestHandler):
                             "hint": r.get("hint") or "",
                         })
                         break
-                save_agent_history(folder, assistant_id, {"tools": list(tool_trace)})
+                save_agent_history(folder, assistant_id, {
+                    "tools": list(tool_trace),
+                    "rounds": _rounds_snapshot(),
+                })
             elif t == "file_diff":
                 # 独立的展示事件：只落痕迹供回放，不进 context.json / 不回喂模型
-                diff_trace.extend(obj.get("changes") or [])
+                # 每条 change 打上轮号，前端回放时按轮归位到对应思考块后面
+                r = _round_of(obj)
+                for ch in (obj.get("changes") or []):
+                    ch["round"] = r
+                    diff_trace.append(ch)
                 save_agent_history(folder, assistant_id, {"diffs": list(diff_trace)})
             elif t == "agent_end":
                 end_reason_holder[0] = obj.get("reason") or ""
@@ -1571,6 +2015,7 @@ class Handler(BaseHTTPRequestHandler):
                 save_agent_history(folder, assistant_id, {
                     "end_reason": end_reason_holder[0],
                     "reasoning": "".join(reasoning_buf),
+                    "rounds": _rounds_snapshot(),
                 })
             sse_guarded(obj)
 
@@ -1663,7 +2108,8 @@ class Handler(BaseHTTPRequestHandler):
 
         def summarize_fn(old_msgs):  # noqa: E301
             formatted = "\n".join(
-                f"[{m.get('role', '?')}] {m.get('content', '')}" for m in old_msgs
+                f"[{m.get('role', '?')}] {content_text(m.get('content'))}"
+                for m in old_msgs
             )
             user_content = (sum_prompt or "请简洁总结下面的对话记录。") + "\n\n" + formatted
             # 对话日志：摘要压缩本身也是一次模型调用（round=0 表示辅助调用）
@@ -1671,11 +2117,13 @@ class Handler(BaseHTTPRequestHandler):
                 sse_guarded, "llm_call", request_id=req_id, round=0,
                 model=model_label, params={"note": "上下文摘要分叉（内部调用，生成后冻结）"},
                 messages=[{"role": "user", "content": user_content}])
+            # 内部辅助调用：512 预算禁不起 thinking，强制关闭（不跟随全局开关）
             text = call_llm(
                 [{"role": "user", "content": user_content}],
                 config=model_cfg,
                 temperature=0.2,
                 max_tokens=512,
+                force_disable_thinking=True,
             )
             llm_log.log_event(sse_guarded, "llm_response", request_id=req_id,
                               round=0, round_id=sum_call.get("id") or "",
@@ -1711,8 +2159,18 @@ class Handler(BaseHTTPRequestHandler):
             "keep_recent_rounds": tool_hist_cfg["keep_recent_rounds"],
             "history_rounds": len(tool_hist.tool_rounds(messages)),
         }
-        sse_guarded({"type": "context", **public_ctx})
+        # 压缩真发生时，实时提示条与落盘事件共用同一份数据：
+        # SSE 旁路带 context_event（含发生时间/类型），agent-history.json 也存它，
+        # 于是「对话框里看到的」和「以后回放看到的」逐字一致。
+        ctx_event = build_context_event(public_ctx)
+        ctx_payload = {"type": "context", **public_ctx}
+        if ctx_event:
+            ctx_payload["context_event"] = ctx_event
+        sse_guarded(ctx_payload)
         llm_log.log_event(sse_guarded, "context", request_id=req_id, info=public_ctx)
+        if ctx_event:
+            # 挂在 assistant_id 下：前端回放按消息 id 取 trace 还原提示条
+            _persist_context_event(folder, assistant_id, ctx_event)
 
         # ---- 执行：两种模式 ----
         # 1) Agent 模式：前端开关 use_tools 打开、且服务端 config.json 的
@@ -1722,6 +2180,14 @@ class Handler(BaseHTTPRequestHandler):
         # bash 的安全参数（超时 / 黑名单 / 白名单）一律以服务端配置为准，
         # 不接受前端覆盖，避免前端被注入后放宽约束。
         bash_cfg = dict(TOOLS_CONFIG.get("bash") or {})
+        # schedule_task 的执行上下文：工作空间根 / 当前会话（缺省目标）/ 任务数上限
+        bash_cfg["_schedule_ctx"] = {
+            "ws_root": ws_root,
+            "session": cur_session.get("id") or "",
+            "session_name": cur_session.get("name") or "",
+            "max_jobs": int((TOOLS_CONFIG.get("schedule_task") or {})
+                            .get("max_jobs_per_workspace") or 20),
+        }
         # ---- Claude Code 风格文件权限：工作空间根 + 子树自动可写 ----
         # 旧实现把 cwd（会话目录）当成唯一隐式根，工作空间根及子目录反而不可写；
         # 且把命令里的只读引用也算成写目标，导致整条命令被连坐拒绝。
@@ -1777,7 +2243,9 @@ class Handler(BaseHTTPRequestHandler):
                 if "outside" in reasons:
                     targets = [v.get("path") for v in (p.get("violations") or [])
                                if v.get("kind") == "outside" and v.get("path")]
-                    roots = _dirs_of(targets)
+                    roots, rejected = perms.sanitize_persist_roots(_dirs_of(targets))
+                    if rejected:
+                        remembered.append("已拦截可疑目录（未保存）：" + "、".join(rejected[:3]))
                     if roots:
                         cur = load_workspace_settings(ws_root)
                         saved = (list(cur.get("additionalDirectories") or [])
@@ -1834,7 +2302,10 @@ class Handler(BaseHTTPRequestHandler):
 
                 # 4) 只读越界 → permissions.filesystem.readRoots
                 if "read_outside" in reasons:
-                    roots = _dirs_of(list(p.get("out_of_scope_reads") or []))
+                    roots, rejected = perms.sanitize_persist_roots(
+                        _dirs_of(list(p.get("out_of_scope_reads") or [])))
+                    if rejected:
+                        remembered.append("已拦截可疑目录（未保存）：" + "、".join(rejected[:3]))
                     if roots:
                         cur_fs = dict(perm_cfg.get("filesystem") or {})
                         rroots = list(cur_fs.get("readRoots") or [])
@@ -1878,12 +2349,18 @@ class Handler(BaseHTTPRequestHandler):
             "websearch": websearch_tool_schema,
             "webfetch": webfetch_tool_schema,
             "load_skill": skills_mod.load_skill_tool_schema,
+            "search_history": search_history_tool_schema,
+            "schedule_task": schedule_task_tool_schema,
+            "memory": memory_tool_schema,
         }
         code_cfg = TOOLS_CONFIG.get("code") or {}
         cfg_by_name = {"bash": bash_cfg, "code": code_cfg,
                        "run_tasks": rt_cfg, "websearch": ws_cfg,
                        "webfetch": wf_cfg,
-                       "load_skill": {"enabled": bool(skills_ctx)}}
+                       "load_skill": {"enabled": bool(skills_ctx)},
+                       "search_history": TOOLS_CONFIG.get("search_history") or {},
+                       "schedule_task": TOOLS_CONFIG.get("schedule_task") or {},
+                       "memory": TOOLS_CONFIG.get("memory") or {}}
         # 有效挂载 = 服务端 config.json 总开关 && 前端本会话开关。
         # 两层都开才把 schema 交给模型；顺序仍严格按 _TOOL_ORDER，
         # 不因开关变化而重排（compute_identity 的计算身份需要稳定）。
@@ -1904,6 +2381,9 @@ class Handler(BaseHTTPRequestHandler):
                             else [mcp_client.discovery_tool_schema()])
         assistant_parts: list[str] = []
         agent_mode = bool(payload.get("use_tools") and agent_tools)
+        # 双预算换算（思考 T + 正文 B → max_tokens=T+B / reasoning_budget=T；
+        # 留空 = 不发送，模型自适应）。agent / 纯 chat 两条路径共用。
+        chat_max_tokens, chat_reasoning_budget = _budget_from_payload(payload)
 
         # ---- L3 运行说明：冻结到 L0 system 末尾（位置固定，跨轮前缀逐位一致）----
         # 两个旧坑都要避开：① 追加进 system 且随 messages 一起落盘 → 下一轮又
@@ -1912,9 +2392,28 @@ class Handler(BaseHTTPRequestHandler):
         # 每轮全 miss（会话 2026-11-08_15-53-43 实测每轮 0 命中）。
         # 现在只改浅拷贝、不写回存盘历史；内容不变时 system 逐 token 稳定，
         # 只有切工具开关 / 改挂载文件 / 新增排除声明才会损失一次命中。
+        # ---- 环境段（先拼）----
         runtime_blocks = [str(b) for b in (ctx_info.get("runtime_blocks") or []) if b]
         if project_prompt_extra:
             runtime_blocks.append(str(project_prompt_extra).strip())
+        # 执行环境清单：平台 + 已登记运行时（属于环境，提前到能力之前）
+        if agent_mode and (effective_tools.get("bash") or effective_tools.get("code")):
+            runtime_blocks.append(describe_shell_env(
+                bash_path=bash_cfg.get("bash_path"),
+                powershell_path=bash_cfg.get("powershell_path"),
+                python_path=bash_cfg.get("python_path"),
+                runtimes=code_cfg.get("runtimes"),
+                config_path=active_config_path()))
+        # 外部 CLI 注册表（cli.items 非空才生成文本；与 shell 环境同段、同缓存策略）
+        if agent_mode and effective_tools.get("bash"):
+            cli_cfg = get_cli_config()
+            if cli_cfg.get("enabled"):
+                cli_text = describe_cli_registry(
+                    cli_cfg.get("items"), config_path=active_config_path())
+                if cli_text:
+                    runtime_blocks.append(cli_text)
+
+        # ---- 能力段（后拼）----
         if agent_mode:
             prompts = get_prompts_config()
             # 只注入内置工具指南。MCP / Skills 一律不进 system：
@@ -1925,21 +2424,14 @@ class Handler(BaseHTTPRequestHandler):
                           "code": "code_tool_prompt",
                           "run_tasks": "run_tasks_prompt",
                           "websearch": "websearch_tool_prompt",
-                          "webfetch": "webfetch_tool_prompt"}
+                          "webfetch": "webfetch_tool_prompt",
+                          "schedule_task": "schedule_task_prompt",
+                          "memory": "memory_tool_prompt"}
             guide = "".join(str(prompts.get(guide_keys[n]) or "")
                             for n in _TOOL_ORDER
                             if n in guide_keys and effective_tools[n])
             if guide.strip():
                 runtime_blocks.append(guide.strip())
-            # 执行环境清单：必须让模型在写第一条命令之前看到。启动期判定的
-            # 平台剖面 + 已登记运行时 id，按进程缓存、冻结在 L0 system 末尾。
-            if effective_tools.get("bash") or effective_tools.get("code"):
-                runtime_blocks.append(describe_shell_env(
-                    bash_path=bash_cfg.get("bash_path"),
-                    powershell_path=bash_cfg.get("powershell_path"),
-                    python_path=bash_cfg.get("python_path"),
-                    runtimes=code_cfg.get("runtimes"),
-                    config_path=active_config_path()))
         if runtime_blocks:
             managed = append_runtime_context(
                 managed, "\n\n".join(runtime_blocks), title=_runtime_header())
@@ -1950,7 +2442,8 @@ class Handler(BaseHTTPRequestHandler):
             mode="agent" if agent_mode else "chat",
             model=model_label,
             temperature=payload.get("temperature"),
-            max_tokens=payload.get("max_tokens"),
+            max_tokens=chat_max_tokens,
+            reasoning_budget=chat_reasoning_budget,
             tools=[(t.get("function") or {}).get("name") or "" for t in agent_tools] if agent_mode else [],
             prompt=request_prompt,
             cache_profile=cache_profile.for_api(prof), identity=identity,
@@ -1958,6 +2451,8 @@ class Handler(BaseHTTPRequestHandler):
             strategy_reason=public_ctx.get("strategy_reason"))
         try:
             if agent_mode:
+                if steer_box is not None:
+                    _steer_registry.register(req_id, steer_box)
                 # 动态信息已冻结在 L3（system 末尾），内容逐 token 稳定，不再二次注入
                 agent_msgs = list(managed)
                 agent_meta: dict = {}
@@ -1965,7 +2460,8 @@ class Handler(BaseHTTPRequestHandler):
                     agent_msgs,
                     config=config or None,
                     temperature=payload.get("temperature"),
-                    max_tokens=payload.get("max_tokens"),
+                    max_tokens=chat_max_tokens,
+                    reasoning_budget=chat_reasoning_budget,
                     stop_event=stop_event,
                     sse=sse_agent,
                     tools=agent_tools,
@@ -1983,11 +2479,15 @@ class Handler(BaseHTTPRequestHandler):
                     # done 事件带 truncated（前端主气泡给可见提示；agent_end 事件也带）
                     result_meta=agent_meta,
                     trace_out=loop_trace,   # 本轮工具轨迹 → 写回存盘历史
+                    steering=steer_box,     # 回合内引导：轮边界 append 到 work 末尾
                 )
                 if text:
                     assistant_parts.append(text)
                 sse_guarded({"type": "done",
-                             "truncated": bool(agent_meta.get("truncated"))})
+                             "truncated": bool(agent_meta.get("truncated")),
+                             "unfinished": bool(agent_meta.get("unfinished")),
+                             "finish_reason": str(agent_meta.get("finish_reason") or ""),
+                             "continue_rounds": int(agent_meta.get("continue_rounds") or 0)})
             else:
                 # 对话日志：普通流式对话同样记录"实际发出的 messages"
                 chat_started = time.monotonic()
@@ -1995,7 +2495,8 @@ class Handler(BaseHTTPRequestHandler):
                     sse_guarded, "llm_call", request_id=req_id, round=1,
                     model=model_label,
                     params={"temperature": payload.get("temperature"),
-                            "max_tokens": payload.get("max_tokens"), "tools": []},
+                            "max_tokens": chat_max_tokens, "tools": [],
+                            "reasoning_budget": chat_reasoning_budget},
                     # 记录「真正发出去」的形态：出口 sanitize 会剥离内部字段并
                     # 合并相邻同角色，日志与实际请求保持一致，便于排查前缀漂移
                     messages=llm_log.safe_copy(sanitize_messages(managed)))
@@ -2003,8 +2504,9 @@ class Handler(BaseHTTPRequestHandler):
                     managed,
                     config=config or None,
                     temperature=payload.get("temperature"),
-                    max_tokens=payload.get("max_tokens"),
+                    max_tokens=chat_max_tokens,
                     stop_event=stop_event,
+                    reasoning_budget=chat_reasoning_budget,
                 )
                 finish_reason: str | None = None
                 chat_cache = None
@@ -2035,7 +2537,14 @@ class Handler(BaseHTTPRequestHandler):
                                           content="".join(assistant_parts),
                                           error="客户端断开")
                     else:
-                        sse_guarded({"type": "done", "truncated": finish_reason == "length"})
+                        sse_guarded({
+                            "type": "done",
+                            "truncated": finish_reason == "length",
+                            "finish_reason": finish_reason or "",
+                            # stream_llm 的「只有思考」兜底会推短占位，同样算半成品
+                            "unfinished": ("".join(assistant_parts).strip()
+                                           == UNFINISHED_ANSWER_PLACEHOLDER),
+                        })
                         llm_log.log_event(sse_guarded, "llm_response", request_id=req_id,
                                           round=1, round_id=chat_call.get("id") or "",
                                           duration_ms=(time.monotonic() - chat_started) * 1000,
@@ -2113,6 +2622,16 @@ class Handler(BaseHTTPRequestHandler):
                 history_file=history_file)
                 if tool_hist_cfg["enabled"] else [])
             full.extend(trace_msgs)
+            # 回合内引导落盘兜底：正常路径已由 compact_trace 按发生顺序写进
+            # trace_msgs；tool_history.enabled=false 或异常路径时这里补齐，
+            # 保证「模型看见的 == 磁盘里的」。同 id 在 _merge_messages 幂等去重。
+            # 只落"已注入"的，排队未生效的一律不写盘，避免制造前缀分叉。
+            if steer_box is not None and steer_box.applied:
+                present_ids = {str(m.get("id") or "") for m in full
+                               if isinstance(m, dict)}
+                for rec in steer_box.applied:
+                    if str(rec.get("id") or "") not in present_ids:
+                        full.append(dict(rec))
             if at or tool_trace or reasoning_buf or trace_msgs:
                 # 有痕迹但无正文（如超轮收尾失败 / 被中断）时，也要落一条
                 # 带 id 的 assistant 消息，否则痕迹将失去关联目标
@@ -2144,6 +2663,7 @@ class Handler(BaseHTTPRequestHandler):
                 save_agent_history(folder, assistant_id, {
                     "reasoning": "".join(reasoning_buf),
                     "tools": tool_trace,
+                    "rounds": _rounds_snapshot(),
                     "end_reason": end_reason_holder[0] or "stopped",
                 })
             if not end_logged[0]:
@@ -2151,6 +2671,7 @@ class Handler(BaseHTTPRequestHandler):
                 # 避免面板里该请求永远显示"执行中"
                 llm_log.log_event(sse_guarded, "agent_end", request_id=req_id,
                                   reason="completed")
+            _steer_registry.unregister(req_id)
             with _active_lock:
                 _active_requests.pop(req_id, None)
                 _task_stop_registry.pop(req_id, None)
@@ -2328,14 +2849,349 @@ class Handler(BaseHTTPRequestHandler):
         ok = delete_session(path, sid)
         self._json(200, {"ok": ok})
 
+    def _handle_reveal(self):
+        """在系统文件管理器中打开工作空间 / 会话文件夹（纯本地动作，不读写文件内容）。"""
+        payload = self._read_json()
+        if "_parse_error" in payload:
+            self._json_error(400, f"JSON 解析失败：{payload['_parse_error']}")
+            return
+        project = payload.get("project")
+        sid = payload.get("session")
+        if not project:
+            self._json_error(400, "project 必填")
+            return
+        try:
+            folder = reveal_path(project, sid)
+        except ValueError as e:
+            self._json_error(400, str(e))
+            return
+        if folder is None:
+            self._json_error(404, "工作空间或会话不存在")
+            return
+        self._json(200, {"ok": True, "path": folder})
+
+    def _handle_session_archive(self):
+        """归档会话：标记 archived / archived_at，并写一份本地抽取式摘要。
+
+        文件原样保留（context.json / agent-history.json 都不动），会话只是从
+        常规列表隐藏；摘要同时作为 search_history 的可检索字段。
+        摘要由 build_archive_summary 纯本地生成，**不额外调用大模型** ——
+        长会话上下文动辄几十万字符，为 200 字摘要再跑一次推理不划算。
+        """
+        payload = self._read_json()
+        if "_parse_error" in payload:
+            self._json_error(400, f"JSON 解析失败：{payload['_parse_error']}")
+            return
+        path = payload.get("project")
+        sid = payload.get("id")
+        if not path or not sid:
+            self._json_error(400, "project / id 必填")
+            return
+        sess = get_session(path, sid)
+        if sess is None:
+            self._json_error(404, "会话不存在")
+            return
+        summary = build_archive_summary(sess)
+        ok = archive_session(path, sid, summary=summary or None)
+        self._json(200, {"ok": ok, "summary": summary})
+
+    def _handle_session_unarchive(self):
+        """取消归档：清除标记、恢复显示，保留原 summary 供历史检索。"""
+        payload = self._read_json()
+        if "_parse_error" in payload:
+            self._json_error(400, f"JSON 解析失败：{payload['_parse_error']}")
+            return
+        path = payload.get("project")
+        sid = payload.get("id")
+        if not path or not sid:
+            self._json_error(400, "project / id 必填")
+            return
+        ok = unarchive_session(path, sid)
+        self._json(200, {"ok": ok})
+
     # 静默日志
     def log_message(self, *args):  # noqa: D401, ANN001, ARG002
         pass
 
 
+def run_job(ws_root: str, job: dict) -> dict:
+    """定时任务执行器（scheduler._fire 在后台线程调用）。
+
+    装配链与 /api/chat 的 agent 分支逐字对齐（L0/L1/L2/L3 管线、工具装配、
+    权限快照、痕迹落盘），差异只有三处，全部是「无人值守」语义：
+      * 不注入 _approval_cb —— ask 级权限判定自动按拒绝处理，绝不挂起等人；
+      * summarize_fn=None —— 不为摘要额外烧模型调用，复用已冻结摘要或全量跑；
+      * 无 SSE / steering / 审批 / 前端会话开关 —— 工具开关只认服务端 config。
+    结果落盘走 save_context(merge=True)（按 id 去重），与手动对话并发安全。
+    异常向上抛，由 scheduler._fire 记入 job.last_error。
+    """
+    job_id = str(job.get("id") or "")
+    prompt = str(job.get("prompt") or "").strip()
+    if not prompt:
+        raise ValueError("job 缺少 prompt")
+
+    # ---- 会话解析（与 chat 一致：缺省目标会话则新建）----
+    pmeta, folder, smeta = resolve_session(ws_root, job.get("session"))
+    ws_root = pmeta["path"] if pmeta else ws_root
+    # 未指定目标会话时首次触发会新建会话：回写绑定，后续触发复用同一会话，
+    # 避免 interval 任务每次触发泄漏一个新会话目录。
+    if not str(job.get("session") or "").strip():
+        sched_mod.scheduler.bind_session(ws_root, job_id, smeta["id"])
+
+    # ---- 触发消息：普通 role=user 消息，稳定 id（缓存铁律：不改写历史前缀）----
+    job_msg = {
+        "id": "job:" + job_id + ":" + str(int(time.time() * 1000)),
+        "role": "user",
+        "content": prompt,
+        "include_in_context": True,
+    }
+    try:
+        disk_ctx = load_context(folder)
+        disk_msgs = (disk_ctx or {}).get("messages") or []
+    except Exception:
+        disk_msgs = []
+    try:
+        persist_incoming_user(folder, [job_msg], disk_msgs)
+    except Exception:
+        pass
+    messages = list(disk_msgs) + [job_msg]
+
+    # ---- 工具历史治理（与 chat 一致：发给模型前统一衰减旧工具结果）----
+    tool_hist_cfg = tool_hist.effective_config(CONTEXT_CONFIG)
+    if tool_hist_cfg["enabled"]:
+        messages, _ = tool_hist.decay_old_tool_results(messages, cfg=tool_hist_cfg)
+
+    # ---- Skills（服务端开关；无前端会话开关）----
+    skills_cfg = get_skills_config()
+    skills_include_global = skills_cfg.get("include_global", True) is not False
+    skills_on = bool(skills_cfg.get("enabled"))
+    skills_all = (skills_mod.list_skills(ws_root, skills_include_global)
+                  if skills_on else [])
+    skills_active = [e for e in skills_all if e["enabled"]]
+    skills_ctx = None
+    if skills_on and skills_active:
+        skills_ctx = {"ws_root": ws_root,
+                      "include_global": skills_include_global,
+                      "max_chars": skills_cfg.get("max_content_chars") or 20000}
+
+    # ---- MCP（服务端开关；进程内缓存，懒连接）----
+    mcp_schemas = mcp_client.get_schemas()
+    mcp_mode, mcp_inline, mcp_discovery = mcp_client.resolve_context_mode(
+        get_mcp_config(), len(mcp_schemas))
+
+    # ---- 计算身份（与 chat 一致：模型/后端/提示词/工具名顺序）----
+    model_label = DEFAULT_CONFIG.get("model_id") or ""
+    prof = _current_profile(DEFAULT_CONFIG.get("api_base", ""), model_label)
+    active_tool_names = [name for name in _TOOL_ORDER
+                         if (TOOLS_CONFIG.get(name) or {}).get("enabled")]
+    if skills_ctx:
+        active_tool_names.append("load_skill")
+    if mcp_schemas:
+        if mcp_inline:
+            active_tool_names += [(s.get("function") or {}).get("name") or ""
+                                  for s in mcp_schemas]
+        else:
+            active_tool_names.append(mcp_client.DISCOVERY_TOOL_NAME)
+    identity = compute_identity(
+        model_id=model_label,
+        api_base=DEFAULT_CONFIG.get("api_base", ""),
+        prompts=get_prompts_config(),
+        tool_names=active_tool_names,
+        disable_thinking=DEFAULT_CONFIG.get("disable_thinking", True),
+    )
+
+    # ---- L0/L1/L2 上下文管线（summarize_fn=None：无人值守不额外烧摘要调用）----
+    managed, ctx_info = apply_context_strategy(
+        ensure_stable_system(messages),
+        config=CONTEXT_CONFIG,
+        summarize_fn=None,
+        profile=prof,
+        identity=identity,
+        summary_state=load_summary_state(folder) if folder else {},
+        save_summary_state=(lambda st: save_summary_state(folder, st))
+        if folder else None,
+    )
+
+    # ---- 工具装配（顺序严格按 _TOOL_ORDER；无前端会话开关）----
+    bash_cfg = dict(TOOLS_CONFIG.get("bash") or {})
+    bash_cfg["_schedule_ctx"] = {
+        "ws_root": ws_root,
+        "session": smeta.get("id") or "",
+        "session_name": smeta.get("name") or "",
+        "max_jobs": int((TOOLS_CONFIG.get("schedule_task") or {})
+                        .get("max_jobs_per_workspace") or 20),
+    }
+    # 文件权限快照（与 chat 一致：全局 + 工作空间 additionalDirectories/allowed_roots）
+    ws_settings = load_workspace_settings(ws_root)
+    perm_cfg = get_permissions_config()
+    ws_extra: list[str] = []
+    for key in ("additionalDirectories", "allowed_roots"):
+        ws_extra += [str(r) for r in (ws_settings.get(key) or []) if r]
+    legacy_roots = [str(r) for r in (bash_cfg.get("allowed_roots") or []) if r]
+    merged_extra: list[str] = []
+    for r in ws_extra + legacy_roots:
+        if r and r not in merged_extra:
+            merged_extra.append(r)
+    perm_cfg["additionalDirectories"] = perms.dedupe_roots(
+        list(perm_cfg.get("additionalDirectories") or []) + merged_extra)
+    bash_cfg["_workspace_root"] = ws_root
+    bash_cfg["_permissions"] = perm_cfg
+    # 注意：不注入 _approval_cb —— 无人值守时 ask 级命令按拒绝处理，不挂起。
+
+    code_cfg = TOOLS_CONFIG.get("code") or {}
+    rt_cfg = TOOLS_CONFIG.get("run_tasks") or {}
+    ws_cfg = TOOLS_CONFIG.get("websearch") or {}
+    wf_cfg = TOOLS_CONFIG.get("webfetch") or {}
+    schema_by_name = {
+        "bash": bash_tool_schema,
+        "code": code_tool_schema,
+        "run_tasks": run_tasks_tool_schema,
+        "websearch": websearch_tool_schema,
+        "webfetch": webfetch_tool_schema,
+        "load_skill": skills_mod.load_skill_tool_schema,
+        "search_history": search_history_tool_schema,
+        "schedule_task": schedule_task_tool_schema,
+        "memory": memory_tool_schema,
+    }
+    cfg_by_name = {"bash": bash_cfg, "code": code_cfg,
+                   "run_tasks": rt_cfg, "websearch": ws_cfg,
+                   "webfetch": wf_cfg,
+                   "load_skill": {"enabled": bool(skills_ctx)},
+                   "search_history": TOOLS_CONFIG.get("search_history") or {},
+                   "schedule_task": TOOLS_CONFIG.get("schedule_task") or {},
+                   "memory": TOOLS_CONFIG.get("memory") or {}}
+    effective_tools = {
+        name: bool(cfg_by_name[name].get("enabled"))
+        for name in _TOOL_ORDER
+    }
+    bash_cfg["_tool_enabled"] = dict(effective_tools)
+    agent_tools: list[dict] = [
+        schema_by_name[name]() for name in _TOOL_ORDER
+        if effective_tools[name]
+    ]
+    if mcp_schemas:
+        agent_tools += (mcp_schemas if mcp_inline
+                        else [mcp_client.discovery_tool_schema()])
+    agent_mode = bool(agent_tools)
+
+    # ---- L3 运行说明（与 chat 一致：环境段先拼、能力段后拼，冻结在 system 末尾）----
+    runtime_blocks = [str(b) for b in (ctx_info.get("runtime_blocks") or []) if b]
+    project_prompt_extra = build_project_system_prompt(None, pmeta)
+    if project_prompt_extra:
+        runtime_blocks.append(str(project_prompt_extra).strip())
+    if agent_mode and (effective_tools.get("bash") or effective_tools.get("code")):
+        runtime_blocks.append(describe_shell_env(
+            bash_path=bash_cfg.get("bash_path"),
+            powershell_path=bash_cfg.get("powershell_path"),
+            python_path=bash_cfg.get("python_path"),
+            runtimes=code_cfg.get("runtimes"),
+            config_path=active_config_path(),
+        ))
+    if agent_mode and effective_tools.get("bash"):
+        cli_cfg = get_cli_config()
+        if cli_cfg.get("enabled"):
+            cli_text = describe_cli_registry(
+                cli_cfg.get("items"), config_path=active_config_path())
+            if cli_text:
+                runtime_blocks.append(cli_text)
+    if agent_mode:
+        prompts = get_prompts_config()
+        guide_keys = {"bash": "bash_tool_prompt",
+                      "code": "code_tool_prompt",
+                      "run_tasks": "run_tasks_prompt",
+                      "websearch": "websearch_tool_prompt",
+                      "webfetch": "webfetch_tool_prompt",
+                      "schedule_task": "schedule_task_prompt",
+                      "memory": "memory_tool_prompt"}
+        guide = "".join(str(prompts.get(guide_keys[n]) or "")
+                        for n in _TOOL_ORDER
+                        if n in guide_keys and effective_tools[n])
+        if guide.strip():
+            runtime_blocks.append(guide.strip())
+    if runtime_blocks:
+        managed = append_runtime_context(
+            managed, "\n\n".join(runtime_blocks), title=_runtime_header())
+
+    # ---- 执行（无 SSE / 无 steering / 无审批；异常上抛由 _fire 记录）----
+    assistant_id = str(uuid.uuid4())
+    loop_trace: list[dict] = []
+    text = ""
+    if agent_mode:
+        text = run_agent_loop(
+            list(managed),
+            config=None,
+            sse=None,
+            tools=agent_tools,
+            bash_cfg=bash_cfg,
+            skills_ctx=skills_ctx,
+            mcp_discovery=mcp_discovery,
+            cwd=folder,
+            request_prompt=prompt,
+            history_folder=folder,
+            request_id="job-" + job_id,
+            trace_out=loop_trace,
+        )
+
+    # ---- 落盘（与 chat finally 一致：工具轨迹紧凑化 + 最终 assistant 消息）----
+    at = text or ""
+    full = list(messages)
+    history_file = os.path.join(folder, "agent-history.json").replace("\\", "/")
+    trace_msgs = (tool_hist.compact_trace(
+        loop_trace, assistant_id=assistant_id, cfg=tool_hist_cfg,
+        history_file=history_file)
+        if tool_hist_cfg["enabled"] else [])
+    full.extend(trace_msgs)
+    if at or trace_msgs:
+        final_msg = {
+            "id": assistant_id,
+            "role": "assistant",
+            "content": at or "（本轮未产生最终回复，详见思考与工具执行记录）",
+            "include_in_context": True,
+        }
+        if trace_msgs:
+            # 与 chat 一致：声明最终答案排在本轮最后一条轨迹之后，纠正 merge 顺序
+            final_msg["_insert_after"] = str(trace_msgs[-1].get("id") or "")
+        full.append(final_msg)
+    if tool_hist_cfg["enabled"]:
+        disk_cfg = dict(tool_hist_cfg)
+        disk_cfg["keep_recent_rounds"] = tool_hist_cfg["keep_recent_rounds"] + 1
+        full, _ = tool_hist.decay_old_tool_results(full, cfg=disk_cfg)
+    try:
+        save_context(folder, full)
+    except Exception:
+        pass
+    return {"result": at}
+
+
 def run_server() -> None:
-    server = ThreadingHTTPServer((HOST, PORT), Handler)
-    print(f"聊天服务已启动： http://{HOST}:{PORT}/")
+    if ":" in HOST:
+        # IPv6 监听（"::" 为双栈，同时接受 IPv4；Python 的 TCPServer
+        # 对 AF_INET6 自动设 V6ONLY=0）
+        class _V6Server(ThreadingHTTPServer):
+            address_family = socket.AF_INET6
+
+            def server_bind(self):
+                # 双栈：同时接受 IPv4（本 Python 的 socketserver 不会
+                # 自动置 V6ONLY=0，必须显式设置，否则只听 IPv6）
+                self.socket.setsockopt(
+                    socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
+                super().server_bind()
+        server = _V6Server((HOST, PORT), Handler)
+    else:
+        server = ThreadingHTTPServer((HOST, PORT), Handler)
+    _url = f"http://{HOST}:{PORT}/"
+    if HOST in ("0.0.0.0", "::"):
+        try:
+            _ip = socket.gethostbyname(socket.gethostname())
+        except OSError:
+            _ip = "<本机局域网IP>"
+        _url = f"http://{_ip}:{PORT}/"
+    print(f"聊天服务已启动： {_url}   （监听 {HOST}:{PORT}）")
+    if CHAT_TOKEN:
+        print("访问 token： 已启用（前端首次打开会提示输入；浏览器直接访问可加 ?token=***")
+    elif HOST not in ("127.0.0.1", "localhost", "::1"):
+        print("⚠️  警告： 正在非本地地址监听且未设置 CHAT_TOKEN——同网段任何人都可操作本机！")
+        print("        建议：设置环境变量 CHAT_TOKEN 后再启动，或改回 127.0.0.1 / 走 Tailscale。")
     print(f"默认工作空间： {PROJECTS_ROOT}  （Ctrl+C 退出）")
     # 启动即判定平台剖面并打印【命令环境】——这段文本同时也是注入到 system
     # 里给模型看的清单，启动时核对一次即可发现 Git Bash 缺失 / 降级情况。
@@ -2350,6 +3206,12 @@ def run_server() -> None:
         python_path=_boot_bash.get("python_path"),
         runtimes=(TOOLS_CONFIG.get("code") or {}).get("runtimes"),
         config_path=active_config_path()))
+    _boot_cli = get_cli_config()
+    if _boot_cli.get("enabled"):
+        _cli_text = describe_cli_registry(
+            _boot_cli.get("items"), config_path=active_config_path())
+        if _cli_text:
+            print(_cli_text)
     # call_id→pid 持久化：重启后把上次遗留的后台命令列出来（只提示、不自动杀，
     # 避免 PID 复用误杀）。前端/接口可用 GET /api/bash/orphans 复查。
     sandbox.set_persist_path(os.path.join(
@@ -2364,11 +3226,15 @@ def run_server() -> None:
     _mcp_servers = (get_mcp_config().get("servers") or [])
     _mcp_on = bool(get_mcp_config().get("enabled") and _mcp_servers)
     print(f"MCP 服务器：       {'已配置 ' + str(len(_mcp_servers)) + ' 台（首次调用工具时懒连接）' if _mcp_on else '未启用'}")
+    # 定时任务：注入 runner 并启动扫描线程（进程级单例）
+    sched_mod.scheduler.set_runner(run_job)
+    sched_mod.scheduler.start()
     try:
         server.serve_forever()
     except KeyboardInterrupt:
         pass
     finally:
         # 必须收掉 stdio 子进程 / SSE 长连接，否则 Ctrl+C 后会留下孤儿 node 进程
+        sched_mod.scheduler.stop()
         mcp_client.close_all()
         server.server_close()

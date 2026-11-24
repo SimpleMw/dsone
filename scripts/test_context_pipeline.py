@@ -21,7 +21,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 
 from app import cache_profile  # noqa: E402
-from app.config import CONTEXT_CONFIG, get_cache_profile_config  # noqa: E402
+from app.config import _DEFAULT_CONTEXT, get_cache_profile_config  # noqa: E402
 from app.context_manager import (  # noqa: E402
     DEFAULT_CONTEXT_CONFIG, EXCLUDED_PLACEHOLDER, append_runtime_context,
     apply_context_strategy, compute_identity, count_tokens,
@@ -123,23 +123,24 @@ base_cfg = json.loads(json.dumps(DEFAULT_CONTEXT_CONFIG))
 check("显式策略不被 auto 改动", cache_profile.resolve_strategy(
     {"strategy": "passthrough"}, p_deepseek, history_tokens=100)[0], "passthrough")
 
-auto_cfg = {**base_cfg, "strategy": "auto"}
-check("auto+KVMem 选完整历史", cache_profile.resolve_strategy(
-    auto_cfg, {"backend": "kvmem", "match_mode": "retrieval",
-               "max_context": 262144}, history_tokens=100000)[0], "passthrough")
-check("auto+大窗口选完整历史", cache_profile.resolve_strategy(
-    auto_cfg, {"backend": "deepseek", "match_mode": "strict_prefix",
-               "max_context": 128000}, history_tokens=10000)[0], "passthrough")
-
+# auto 策略已删除：strategy=auto 现在按显式策略直通处理（不识别为 auto，
+# 落到 else 分支走 truncate 语义），不再做后端能力自适应选择。
 strict_small = {"backend": "vllm", "match_mode": "strict_prefix",
                 "max_context": 32768}
-check("auto+严格前缀近阈值压缩", cache_profile.resolve_strategy(
-    auto_cfg, strict_small, history_tokens=9000, history_turns=40)[0], "summary")
-check("auto+严格前缀预算内完整历史", cache_profile.resolve_strategy(
-    auto_cfg, strict_small, history_tokens=1000, history_turns=5)[0], "passthrough")
+check("显式 passthrough 在阈值下保持完整历史", cache_profile.resolve_strategy(
+    {**base_cfg, "strategy": "passthrough", "compression_threshold": 200000},
+    {"backend": "kvmem", "match_mode": "retrieval",
+     "max_context": 262144}, history_tokens=100000)[0], "passthrough")
+check("显式 passthrough 超压缩阈值触发 summary", cache_profile.resolve_strategy(
+    {**base_cfg, "strategy": "passthrough", "compression_threshold": 9000},
+    strict_small, history_tokens=9000, history_turns=40)[0], "summary")
+check("显式 passthrough 阈值下完整历史", cache_profile.resolve_strategy(
+    {**base_cfg, "strategy": "passthrough", "compression_threshold": 9000},
+    strict_small, history_tokens=1000, history_turns=5)[0], "passthrough")
 s, reason, guard = cache_profile.resolve_strategy(
-    auto_cfg, {"backend": "vllm", "match_mode": "strict_prefix",
-               "max_context": 4096}, history_tokens=4000)
+    {**base_cfg, "strategy": "passthrough"},
+    {"backend": "vllm", "match_mode": "strict_prefix",
+     "max_context": 4096}, history_tokens=4000)
 check("窗口硬上限强制裁剪", (s, guard), ("truncate", True))
 ok("窗口保护理由可读", "上限" in reason)
 s2, _, guard2 = cache_profile.resolve_strategy(
@@ -173,11 +174,6 @@ check("annotate 前缀结构稳定", info["prefix_stable"], True)
 ok("annotate 产生 L3 排除声明", any("不带入上下文" in b for b in info["runtime_blocks"]))
 check("annotate 记录排除数", info["excluded"], 1)
 
-managed_drop, info_drop = apply_context_strategy(
-    m2, {"strategy": "passthrough", "passthrough": {"exclude_mode": "drop"}})
-ok("drop 模式确实减少了消息", len(managed_drop) < len(m2))
-check("drop 模式前缀不稳定", info_drop["prefix_stable"], False)
-check("drop 模式记录排除数", info_drop["excluded"], 1)
 
 # ---- L3 冻结在 L0 system 末尾（会话 2026-11-08_15-53-43 每轮 0 命中的回归）----
 # 旧实现把 L3 挂到最后一条 user：下一轮该 user 变历史时尾巴消失，前缀在其中途分叉。
@@ -304,33 +300,56 @@ with tempfile.TemporaryDirectory() as td:
     check("摘要状态持久化", loaded["fork_index"], 7)
     ok("摘要状态带时间戳", "updated_at" in loaded)
 
-# apply_context_strategy 整合：auto 解析 + 硬上限 guard
+# apply_context_strategy 整合：显式策略解析 + 硬上限 guard
 prof_small = {"backend": "vllm", "label": "vLLM", "match_mode": "strict_prefix",
               "scope": "process", "max_context": 4096, "total_slots": None,
               "confidence": "medium", "recommended_strategy": "summary",
               "reason": "test"}
-auto_full = {"strategy": "auto", "summary": scfg,
-             "truncate": {"max_history_turns": 3, "max_history_tokens": 0,
-                          "reserve_response_tokens": 0, "keep_head_turns": 1}}
+full_cfg = {"strategy": "passthrough", "summary": scfg,
+            "truncate": {"max_history_turns": 3, "max_history_tokens": 0,
+                         "reserve_response_tokens": 0, "keep_head_turns": 1}}
 m_auto, i_auto = apply_context_strategy(
-    msgs, auto_full, profile=prof_small, identity="abc123")
-check("auto 预算内保持完整历史", i_auto["strategy"], "passthrough")
-check("auto 回显请求策略", i_auto["requested_strategy"], "auto")
-ok("auto 回显选择理由", bool(i_auto["strategy_reason"]))
-ok("auto 回显后端档案", i_auto["profile"]["backend"] == "vllm")
-check("auto 回显身份", i_auto["identity"], "abc123")
+    msgs, full_cfg, profile=prof_small, identity="abc123")
+check("显式 passthrough 预算内保持完整历史", i_auto["strategy"], "passthrough")
+check("回显请求策略", i_auto["requested_strategy"], "passthrough")
+ok("回显选择理由", bool(i_auto["strategy_reason"]))
+ok("回显后端档案", i_auto["profile"]["backend"] == "vllm")
+check("回显身份", i_auto["identity"], "abc123")
 ok("info 含 runtime_blocks", "runtime_blocks" in i_auto)
 
 long_msgs = msgs + [mk(i, content="很长的一段中文内容" * 20) for i in range(100, 300)]
-_, i_guard = apply_context_strategy(long_msgs, auto_full, profile=prof_small)
-check("auto 超窗口强制裁剪", (i_guard["strategy"], i_guard["guard"]),
+_, i_guard = apply_context_strategy(long_msgs, full_cfg, profile=prof_small)
+check("超窗口强制裁剪", (i_guard["strategy"], i_guard["guard"]),
       ("truncate", True))
 ok("强制裁剪理由可读", "上限" in i_guard["strategy_reason"])
 
-# 配置层
-ok("config.json 已加载新字段", CONTEXT_CONFIG.get("passthrough", {}).get("exclude_mode") == "annotate")
-ok("config.json keep_head_turns", CONTEXT_CONFIG["truncate"].get("keep_head_turns") == 4)
-ok("config.json summary.freeze", CONTEXT_CONFIG["summary"].get("freeze") is True)
+# compression_threshold 端到端：小阈值触发 guard，按用户 strategy 压缩
+# （用大窗口 profile，避免先撞硬上限 truncate）
+def stub_summarize(items):
+    return "端到端压缩摘要"
+
+prof_big = {**prof_small, "max_context": 65535}
+cfg_ct = {"strategy": "passthrough", "compression_threshold": 100,
+          "summary": scfg}
+m_ct, i_ct = apply_context_strategy(long_msgs, cfg_ct, profile=prof_big,
+                                    summarize_fn=stub_summarize)
+check("compression_threshold 触发 guard", i_ct["guard"], True)
+check("compression_threshold 按 passthrough 语义走 summary",
+      i_ct["strategy"], "summary")
+ok("compression_threshold 回显请求策略",
+   i_ct["requested_strategy"] == "passthrough")
+check("阈值下不触发 guard", apply_context_strategy(
+    msgs, cfg_ct, profile=prof_big, summarize_fn=stub_summarize)[1]["guard"],
+    False)
+cfg_ct_trunc = {"strategy": "truncate", "compression_threshold": 100}
+_, i_ctt = apply_context_strategy(long_msgs, cfg_ct_trunc, profile=prof_big)
+check("compression_threshold + 显式 truncate 按用户方式压缩",
+      (i_ctt["strategy"], i_ctt["guard"]), ("truncate", True))
+
+# 配置层（用内置默认值，不依赖 config.json 实际内容）
+check("默认压缩阈值", _DEFAULT_CONTEXT.get("compression_threshold"), 22000)
+check("默认策略", _DEFAULT_CONTEXT.get("strategy"), "passthrough")
+ok("默认 keep_head_turns", _DEFAULT_CONTEXT["truncate"].get("keep_head_turns") == 4)
 ok("cache_profile 覆盖段可读", isinstance(get_cache_profile_config(), dict))
 
 print(f"\n通过 {PASS} 条断言，失败 {len(FAIL)} 条")

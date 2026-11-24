@@ -119,9 +119,12 @@ def main():
         check(cfg.get_skills_config().get("include_global") is True, "默认合并全局技能")
         check("skill_tool_prompt" not in cfg.get_prompts_config(), "停用的 Skills 指南已删除")
         check("skill_tool_prompt" not in cfg._DEFAULT_PROMPTS, "停用指南不再有默认值")
-        check(srv._TOOL_ORDER == ("bash", "code", "run_tasks", "websearch",
-                                  "webfetch", "load_skill"),
-              "load_skill 只追加在内置工具末尾，不重排")
+        # 只校验「既有工具相对顺序不变 + load_skill 恒在末尾」：以后新增内置
+        # 工具插在 load_skill 之前，不该让整条全等断言失效。
+        check(srv._TOOL_ORDER[:5] == ("bash", "code", "run_tasks",
+                                      "websearch", "webfetch")
+              and srv._TOOL_ORDER[-1] == "load_skill",
+              "load_skill 仍在内置工具末尾，既有工具顺序不重排")
         check("skill_tool_prompt" not in cfg._PROMPT_FIELDS, "停用指南不再允许写入")
         check(len(cfg._PROMPT_FIELDS) == 6, "提示词白名单只剩在用的 6 个字段")
         check("code_tool_prompt" in cfg._PROMPT_FIELDS,

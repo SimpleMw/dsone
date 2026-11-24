@@ -315,7 +315,9 @@ def plan_tasks(
         messages += conv[-12:]
     messages.append({"role": "user", "content": user_content})
 
-    raw = call_llm(messages, config=config, temperature=0.3, max_tokens=1024)
+    # 任务规划 1024 预算同样禁不起 thinking：强制关闭，不跟随主对话开关
+    raw = call_llm(messages, config=config, temperature=0.3,
+                   max_tokens=1024, force_disable_thinking=True)
     if not isinstance(raw, str):
         raw = str(raw)
 

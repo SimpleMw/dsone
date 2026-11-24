@@ -3,13 +3,11 @@
     "model_id": "qwen3.8-27b",
     "api_base": "http://127.0.0.1:5757/v1",
     "api_key": "sk-no-key-required",
-    "disable_thinking": true
+    "disable_thinking": false,
+    "reasoning_budget_tokens": 3072
   },
   "context": {
-    "strategy": "passthrough",
-    "passthrough": {
-      "exclude_mode": "annotate"
-    },
+    "compression_threshold": 22000,
     "truncate": {
       "max_history_turns": 40,
       "max_history_tokens": 16000,
@@ -52,6 +50,11 @@
       "env_allow": [],
       "env_deny": [],
       "max_rounds": 8,
+      "stall_enabled": true,
+      "stall_threshold": 3,
+      "stall_extension_rounds": 8,
+      "stall_max_extensions": 2,
+      "stall_hard_block_repeat": true,
       "blocked_patterns": [
         "rm -rf /",
         "rm -rf /*",
@@ -155,8 +158,24 @@
     "include_global": true,
     "max_content_chars": 20000
   },
+  "cli": {
+    "enabled": true,
+    "items": {
+      "example": {
+        "command": "some-cli",
+        "description": "一句话说明这个 CLI 能干什么",
+        "skill": "example-cli",
+        "risk": "read"
+      }
+    }
+  },
   "prompts": {
     "system_prompt": "",
     "bash_tool_prompt": ""
+  },
+  "steering": {
+    "enabled": true,
+    "max_pending": 8,
+    "max_chars": 2000
   }
 }

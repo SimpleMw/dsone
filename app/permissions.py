@@ -205,6 +205,13 @@ _MSYS_RE = re.compile(r"^/([A-Za-z])/(.*)$")
 _DRIVE_RE = re.compile(r"^([A-Za-z]):[\\/](.*)$")
 _SEG_SPLIT_RE = re.compile(r"&&|\|\||;|\|")
 _REDIRECT_RE = re.compile(r"(?:\d?&?>{1,2})\s*(\"[^\"]*\"|'[^']*'|[^\s;&|<>]+)")
+
+_SED_CMDS = {"sed", "gsed", "msed", "xsed"}
+# 盘符根（如 c: 后跟一个反斜杠或斜杠）——白名单里出现即视为垃圾（旧版 normalize 的残留）。
+_DRIVE_ROOT_RE = re.compile(r"^[A-Za-z]:[\\/\\]?$")
+# 文件系统 / shell 元字符：NTFS 非法字符 + 代码/命令替换信号。
+# 括号花括号是目录名里合法但罕见的字符，不纳入，避免误杀带括号的正常目录。
+_JUNK_PATH_CHARS = set(chr(34) + "<>|*?`$^&;\n\r\t")
 _RULE_RE = re.compile(r"^([A-Za-z_*]+)\((.*)\)$", re.S)
 
 
@@ -325,6 +332,46 @@ def dedupe_roots(roots: Iterable[str]) -> list[str]:
 
 # ---------------------------------------------------------------- 命令解析
 
+def _is_sed_expr(cmd: str, token: str) -> bool:
+    """sed 的 s 命令（s/正则/替换/标志）不是路径。
+
+    旧逻辑把含 / 的 s 表达式误判成路径，导致无害的 sed 命令触发审批。
+    只在 sed 系命令里生效，且要求至少两个 / 或含正则元字符，
+    避免误伤 s/foo 这类真路径。
+    """
+    if cmd not in _SED_CMDS:
+        return False
+    t = (token or "").strip().strip(chr(34) + chr(39))
+    if not t.startswith("s/"):
+        return False
+    return t.count("/") >= 2 or any(ch in t for ch in "\\^${}()|&*?[]")
+
+
+def sanitize_persist_roots(roots: Iterable[str]) -> tuple[list[str], list[str]]:
+    """校验即将持久化进白名单的目录，返回 (合法, 被拒)。
+
+    旧版权限把模型生成的代码文本误判成路径，点「永久允许」会把
+    盘符根或代码片段写进 settings.json。这里做最后一道闸：
+    盘符根、含文件系统/shell 元字符、无法规范化的目录一律拒绝持久化。
+    """
+    valid: list[str] = []
+    rejected: list[str] = []
+    for r in roots or []:
+        raw = str(r or "").strip()
+        if not raw:
+            continue
+        if _DRIVE_ROOT_RE.match(raw) or any(ch in raw for ch in _JUNK_PATH_CHARS):
+            rejected.append(raw)
+            continue
+        p = normalize_root(raw)
+        if not p or _DRIVE_ROOT_RE.match(p):
+            rejected.append(raw)
+            continue
+        if p not in valid:
+            valid.append(p)
+    return valid, rejected
+
+
 def _looks_like_path(token: str) -> bool:
     """粗筛路径 token：排除选项、变量/命令替换、glob、URL。"""
     t = (token or "").strip().strip("\"'")
@@ -384,6 +431,11 @@ def extract_command_paths(command: str, cwd: str | None) -> tuple[list[str], lis
         if not toks:
             continue
         cmd = os.path.basename(toks[0]).lower()
+        # sed 的 s 表达式不是路径，先剔除，避免误报越界审批
+        if cmd in _SED_CMDS:
+            toks = [t for t in toks if not _is_sed_expr(cmd, t)]
+            if not toks:
+                continue
         if cmd == "cd":
             if len(toks) > 1:
                 p = normalize_path(toks[1], current)

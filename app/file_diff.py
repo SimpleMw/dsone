@@ -24,6 +24,7 @@ from __future__ import annotations
 import difflib
 import os
 import re
+import secrets
 import threading
 import time
 from fnmatch import fnmatch
@@ -33,9 +34,19 @@ from typing import Iterable
 MAX_FILES = 3000             # 单次快照最多跟踪的文件数
 MAX_FILE_BYTES = 200 * 1024  # 单文件超过就不读正文（只记 new/deleted/（大文件））
 MAX_TOTAL_BYTES = 4 * 1024 * 1024   # 单次快照读盘总量上限
+# 定点跟踪的优先文件（命令解析出的真实目标，多为模型亲手改的代码/生成文件）
+# 单独放宽：代码的有效单位是行，按「字节 + 行数」双上限，另加每轮共享读盘
+# 总预算兜底，防止几十个优先文件把内存吃光。
+PRIORITY_MAX_FILE_BYTES = 4 * 1024 * 1024
+PRIORITY_MAX_LINES = 50_000
+PRIORITY_TOTAL_BYTES = 32 * 1024 * 1024
 MAX_HUNK_LINES = 120         # 单文件最多展示的 diff 行数
 MAX_DIFF_CHARS = 24000       # 单轮事件里所有 diff 正文的字符上限
 CONTEXT_LINES = 3            # unified_diff 上下文行数
+FULL_MAX_LINES = 4000        # 「展开完整改动」的绝对保护上限（防止几千行卡死页面）
+FULL_MAX_CHARS = 400_000     # 完整 diff 正文字符上限（单行超长文件兜底）
+FULL_CACHE_MAX = 64          # 完整 diff 缓存条数（只缓存被截断的改动）
+FULL_CACHE_TTL = 1800.0      # 缓存存活秒数：进程重启 / 超时后按钮会明示已过期
 MAX_EXTRA_FILES = 200        # 命令解析出的定点文件上限（跨轮累积）
 MAX_EXTRA_DIRS = 12          # 命令解析出的定点目录上限（非递归扫描）
 
@@ -222,24 +233,36 @@ def resolve_roots(cwd: str | None, bash_cfg: dict | None) -> list[str]:
     return outer
 
 
-def _read_text_ex(path: str) -> tuple[str | None, str]:
-    """读文本，返回 ``(正文, 未取到正文的原因)``；成功时原因为空串。
+def _read_text_ex(path: str, max_bytes: int = MAX_FILE_BYTES,
+                  max_lines: int | None = None) -> tuple[str | None, str]:
+    """读文本，返回 ``(正文, 未取到正文的原因)``；成功时原因为空串。
 
-    原因细分很重要：旧实现把所有 None 都笼统显示成"二进制或超过大小上限"，
-    实际最常见的是扫描预算耗尽——一个 9 字节的 txt 也会被说成二进制文件。
-    """
-    try:
-        size = os.path.getsize(path)
-        if size > MAX_FILE_BYTES:
-            return None, "too_large"
-        with open(path, "rb") as f:
-            raw = f.read(MAX_FILE_BYTES + 1)
-        if b"\x00" in raw[:8192]:
-            return None, "binary"
-        return raw.decode("utf-8", errors="replace"), ""
-    except (OSError, ValueError):
-        return None, "read_error"
-
+    原因细分很重要：旧实现把所有 None 都笼统显示成"二进制或超过大小上限"，
+    实际最常见的是扫描预算耗尽——一个 9 字节的 txt 也会被说成二进制文件。
+    ``max_lines`` 用于优先文件（代码场景）：按行数二次兜底，超限时流式
+    数行，不把整个文件读进内存。
+    """
+    try:
+        size = os.path.getsize(path)
+        if size > max_bytes:
+            return None, "too_large"
+        with open(path, "rb") as f:
+            raw = f.read(max_bytes + 1)
+            if b"\x00" in raw[:8192]:
+                return None, "binary"
+            if max_lines is not None:
+                count = raw.count(b"\n")
+                if count < max_lines:
+                    while count < max_lines:
+                        chunk = f.read(1 << 20)
+                        if not chunk:
+                            break
+                        count += chunk.count(b"\n")
+                if count >= max_lines:
+                    return None, "too_large"
+        return raw.decode("utf-8", errors="replace"), ""
+    except (OSError, ValueError):
+        return None, "read_error"
 
 def _read_text(path: str) -> str | None:
     """兼容旧调用：只要正文。"""
@@ -266,6 +289,9 @@ def take_snapshot(roots: Iterable[str], previous: dict[str, dict] | None = None,
     # 读盘字节数：每个根独立预算，避免排在前面的大根独占全部额度。
     per_root_bytes = max(1, MAX_TOTAL_BYTES // max(1, len(root_list)))
 
+    # 优先文件共享的读盘总预算（每轮一份，跨定点文件 / 定点目录共用）。
+    prio_budget = [PRIORITY_TOTAL_BYTES]
+
     def add_file(path: str, *, budget: list[int] | None = None,
                  priority: bool = False) -> None:
         name = os.path.basename(path)
@@ -283,15 +309,24 @@ def take_snapshot(roots: Iterable[str], previous: dict[str, dict] | None = None,
         old = prev.get(path)
         if old is not None and old.get("sig") == sig:
             text, why = old.get("text"), old.get("why") or ""
+        elif priority:
+            if prio_budget[0] < 0:
+                text, why = None, "budget"
+            else:
+                text, why = _read_text_ex(
+                    path, max_bytes=PRIORITY_MAX_FILE_BYTES,
+                    max_lines=PRIORITY_MAX_LINES)
+                if text is not None:
+                    prio_budget[0] -= st.st_size
         elif st.st_size > MAX_FILE_BYTES:
             text, why = None, "too_large"
-        elif not priority and budget is not None and budget[0] >= per_root_bytes:
+        elif budget is not None and budget[0] >= per_root_bytes:
             text, why = None, "budget"
         else:
             text, why = _read_text_ex(path)
             if text is not None and budget is not None:
                 budget[0] += st.st_size
-        out[path] = {"sig": sig, "text": text, "why": why}
+        out[path] = {"sig": sig, "text": text, "why": why, "size": st.st_size}
 
     # 1) 定点路径优先读：模型实际改的文件绝不能被预算挤掉
     for path in sorted(extra_files)[:MAX_EXTRA_FILES]:
@@ -329,8 +364,14 @@ def take_snapshot(roots: Iterable[str], previous: dict[str, dict] | None = None,
 _HUNK_RE = re.compile(r"^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@")
 
 
-def _diff_lines(before: str, after: str) -> tuple[list[dict], int, int, bool]:
-    """把 unified_diff 转成前端可直接渲染的行数组，返回 (行, +数, -数, 是否截断)。"""
+def _diff_lines(before: str, after: str,
+                max_lines: int | None = None) -> tuple[list[dict], int, int, bool]:
+    """把 unified_diff 转成前端可直接渲染的行数组，返回 (行, +数, -数, 是否截断)。
+
+    ``max_lines=None`` 用 SSE 卡片的 ``MAX_HUNK_LINES``；「展开完整改动」传
+    ``FULL_MAX_LINES``，只放宽这一个上限，字符上限由接口侧单独兜底。
+    """
+    limit = MAX_HUNK_LINES if max_lines is None else max_lines
     gen = difflib.unified_diff(
         before.splitlines(), after.splitlines(),
         fromfile="before", tofile="after", n=CONTEXT_LINES, lineterm="",
@@ -340,7 +381,7 @@ def _diff_lines(before: str, after: str) -> tuple[list[dict], int, int, bool]:
     old_no = new_no = 0
     truncated = False
     for raw in gen:
-        if len(rows) >= MAX_HUNK_LINES:
+        if len(rows) >= limit:
             truncated = True
             break
         if raw.startswith(("---", "+++")):
@@ -373,21 +414,96 @@ def _diff_lines(before: str, after: str) -> tuple[list[dict], int, int, bool]:
     return rows, added, removed, truncated
 
 
-def _whole_file_rows(text: str | None, sign: str) -> tuple[list[dict], int, int, bool]:
+def _whole_file_rows(text: str | None, sign: str,
+                     max_lines: int | None = None) -> tuple[list[dict], int, int, bool]:
     """新建 / 删除文件：整份内容当作全加或全减。"""
     if text is None:
         return [], 0, 0, False
+    limit = MAX_HUNK_LINES if max_lines is None else max_lines
     lines = text.splitlines()
-    truncated = len(lines) > MAX_HUNK_LINES
+    truncated = len(lines) > limit
     rows = [
         {"t": "add" if sign == "+" else "del",
          "o": None if sign == "+" else i + 1,
          "n": i + 1 if sign == "+" else None,
          "s": line}
-        for i, line in enumerate(lines[:MAX_HUNK_LINES])
+        for i, line in enumerate(lines[:limit])
     ]
-    n = min(len(lines), MAX_HUNK_LINES)
+    n = min(len(lines), limit)
     return rows, (n if sign == "+" else 0), (n if sign == "-" else 0), truncated
+
+
+# ---- 「展开完整改动」原文缓存 ----------------------------------------------
+# 卡片里被裁掉的正文不能塞进 SSE（会把事件撑到几十 KB），但用户点「展开完整
+# 改动」时必须拿回**这一轮**的 before/after 原文。用 git HEAD 当 before 是
+# 错的：那是相对版本库的累计改动，和卡片显示的「本轮改动」不是一回事。
+# 因此原文只留在服务端进程内，前端凭一个随机 key 来取：
+#   · key 不含路径、接口也不接受路径参数 → 不构成任意文件读；
+#   · 不写盘、不进 agent-history / context.json → 不污染上下文与会话体积；
+#   · 进程重启或超时后明确回 expired，前端按钮显示「已过期」而不是瞎猜。
+_full_lock = threading.Lock()
+_full_cache: dict[str, dict] = {}
+
+
+def _full_cache_prune(now: float) -> None:
+    for k in [k for k, v in _full_cache.items() if now - v["ts"] > FULL_CACHE_TTL]:
+        del _full_cache[k]
+    while len(_full_cache) > FULL_CACHE_MAX:
+        _full_cache.pop(next(iter(_full_cache)))
+
+
+def register_full_diff(before: str | None, after: str | None,
+                       status: str, path: str) -> str:
+    """登记一份被截断改动的原文，返回给前端的取回 key（仅 UI 旁路使用）。"""
+    key = "fd_" + secrets.token_hex(12)
+    with _full_lock:
+        _full_cache[key] = {"before": before, "after": after,
+                            "status": status, "path": path,
+                            "ts": time.monotonic()}
+        _full_cache_prune(time.monotonic())
+    return key
+
+
+def full_diff(key: str) -> dict:
+    """按 key 重算完整 diff；缓存失效时返回原因，绝不拿别的版本冒充。"""
+    if not re.fullmatch(r"fd_[0-9a-f]{24}", str(key or "")):
+        return {"ok": False, "error": "bad_key"}
+    with _full_lock:
+        item = _full_cache.get(key)
+        if item and time.monotonic() - item["ts"] > FULL_CACHE_TTL:
+            del _full_cache[key]
+            item = None
+    if not item:
+        return {"ok": False, "error": "expired"}
+    before, after, status = item["before"], item["after"], item["status"]
+    if status == "modified":
+        if before is None or after is None:
+            return {"ok": False, "error": "no_text"}
+        rows, add, rem, trunc = _diff_lines(before, after, FULL_MAX_LINES)
+    elif status == "added":
+        if after is None:
+            return {"ok": False, "error": "no_text"}
+        rows, add, rem, trunc = _whole_file_rows(after, "+", FULL_MAX_LINES)
+    elif status == "deleted":
+        if before is None:
+            return {"ok": False, "error": "no_text"}
+        rows, add, rem, trunc = _whole_file_rows(before, "-", FULL_MAX_LINES)
+    else:
+        return {"ok": False, "error": "bad_status"}
+
+    # 单行超长文件兜底：按字符预算再裁一道，同时如实告知前端仍是截断的。
+    kept: list[dict] = []
+    left = FULL_MAX_CHARS
+    for row in rows:
+        cost = len(row.get("s") or "")
+        if cost > left and kept:
+            trunc = True
+            break
+        kept.append(row)
+        left -= cost
+    return {"ok": True, "path": item["path"], "status": status,
+            "lines": kept, "added": add, "removed": rem,
+            "truncated": bool(trunc)}
 
 
 def diff_snapshots(before: dict[str, dict], after: dict[str, dict],
@@ -420,7 +536,8 @@ def diff_snapshots(before: dict[str, dict], after: dict[str, dict],
     changes: list[dict] = []
     budget = [MAX_DIFF_CHARS]
 
-    def push(item: dict) -> None:
+    def push(item: dict,
+             src: tuple[str | None, str | None] | None = None) -> None:
         # 按剩余字符预算逐行裁剪：一轮里若同时改了十几个文件，不能让
         # 最后一个文件把整条 SSE 撑到几十 KB。
         kept: list[dict] = []
@@ -432,6 +549,11 @@ def diff_snapshots(before: dict[str, dict], after: dict[str, dict],
             kept.append(row)
             budget[0] = max(0, budget[0] - cost)
         item["lines"] = kept
+        # 被截断且正文可得 → 登记原文，给卡片一个「展开完整改动」的取回凭证。
+        # full_key 只是短随机串，既不进模型上下文，也不会把 SSE 撑大。
+        if item["truncated"] and not item["opaque"] and src is not None:
+            item["full_key"] = register_full_diff(
+                src[0], src[1], item["status"], item["path"])
         changes.append(item)
 
     for path in sorted(set(before) | set(after)):
@@ -444,14 +566,16 @@ def diff_snapshots(before: dict[str, dict], after: dict[str, dict],
             push({"path": rel(path), "status": "added", "added": add, "removed": 0,
                   "lines": rows, "truncated": trunc, "opaque": opaque,
                   "opaque_reason": (((a or {}).get("why") or "unknown")
-                                    if opaque else "")})
+                                    if opaque else "")},
+                 (None, a.get("text") if a else None))
         elif a is None:
             rows, add, rem, trunc = _whole_file_rows(b.get("text"), "-")
             opaque = b.get("text") is None
             push({"path": rel(path), "status": "deleted", "added": 0, "removed": rem,
                   "lines": rows, "truncated": trunc, "opaque": opaque,
                   "opaque_reason": ((b.get("why") or "unknown")
-                                    if opaque else "")})
+                                    if opaque else "")},
+                 (b.get("text"), None))
         else:
             bt, at = b.get("text"), a.get("text")
             if bt is None or at is None:
@@ -465,7 +589,8 @@ def diff_snapshots(before: dict[str, dict], after: dict[str, dict],
                     push({"path": rel(path), "status": "modified",
                           "added": add, "removed": rem, "lines": rows,
                           "truncated": trunc, "opaque": False,
-                          "opaque_reason": ""})
+                          "opaque_reason": ""},
+                         (bt, at))
     return changes
 
 

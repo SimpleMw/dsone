@@ -289,12 +289,17 @@ def main():
         check("run_tasks" not in sub_names, "子任务不含 run_tasks（防递归）")
         builtin = [s["function"]["name"] for s in (subs or [])
                    if not s["function"]["name"].startswith("mcp__")]
-        # 子任务继承 bash / code / websearch / webfetch / load_skill（按固定顺序），
-        # 不继承 run_tasks。顺序属于 compute_identity，新增工具后要同步这条断言。
-        _SUB_ORDER = ["run_bash", "run_code", "websearch", "webfetch", "load_skill"]
-        check(builtin == [n for n in _SUB_ORDER if n in builtin]
+        # 子任务继承的内置工具按固定顺序挂载（顺序属于 compute_identity），
+        # 不继承 run_tasks。校验已知工具的**相对顺序**而非全等：以后新增内置
+        # 工具只要不插队、不递归就不会让整条断言失效（2026-11-21 新增
+        # search_history 时旧断言写死 5 个工具，导致 111/1）。
+        _SUB_ORDER = ["run_bash", "run_code", "websearch", "webfetch",
+                      "search_history", "load_skill"]
+        known_pos = [builtin.index(n) for n in _SUB_ORDER if n in builtin]
+        check(len(known_pos) >= 5 and known_pos == sorted(known_pos)
               and "run_tasks" not in builtin,
-              "内置工具顺序不受影响（bash→code→websearch→webfetch→load_skill，不含 run_tasks）")
+              "内置工具相对顺序不受影响（含 search_history，不含 run_tasks）")
+        check("search_history" in builtin, "子任务继承新增的 search_history")
 
         # ---------- 4. 三传输 + 多服务器顺序 ----------
         section("三种传输 + 多服务器稳定排序")

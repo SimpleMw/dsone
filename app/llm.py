@@ -25,6 +25,16 @@ except ImportError as exc:  # pragma: no cover
 from .config import DEFAULT_CONFIG  # noqa: E402
 
 
+# 「一个正文字都没吐、只有思考」时的落盘占位。
+# 铁律：只给人看的数据走 SSE 旁路，绝不塞进 messages。旧实现把整段
+# reasoning_content 当 delta 再推一次，几万字符半成品会被前端 persistContext
+# 与服务端 save_context 当成完整答案写进 context.json，之后每轮都背着它。
+# 现在答案气泡只留这条短占位，全文仍在「💭 思考过程」折叠块里可见。
+UNFINISHED_ANSWER_PLACEHOLDER = (
+    "（本轮输出未形成结论，完整内容已转入思考/计划区；如需继续请发送「继续」）"
+)
+
+
 # 模块级单例，避免每次调用都重建客户端
 _model: "OpenAIServerModel | None" = None
 
@@ -186,7 +196,68 @@ def perf_stats(timings: Any) -> dict[str, Any] | None:
     return out or None
 
 
-def sanitize_messages(messages: Any) -> list[dict[str, str]]:
+def _has_image_part(content: Any) -> bool:
+    """多模态 content 列表里是否含 image_url 片段。"""
+    if not isinstance(content, list):
+        return False
+    return any(isinstance(p, dict) and p.get("type") == "image_url"
+               for p in content)
+
+
+def content_text(content: Any) -> str:
+    """从 content（str 或多模态 list）抽取纯文本。
+
+    供所有「只关心文字」的旁路场景统一调用：request_prompt、会话标题、
+    判空、摘要压缩、日志回显、token 估算等。图片片段以 [图片] 占位，
+    列表外的内部记账字段（id / include_in_context）不参与。
+    """
+    if content is None:
+        return ""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts: list[str] = []
+        for p in content:
+            if not isinstance(p, dict):
+                continue
+            if p.get("type") == "text":
+                parts.append(str(p.get("text") or ""))
+            elif p.get("type") == "image_url":
+                parts.append("[图片]")
+        return " ".join(x for x in parts if x).strip()
+    return str(content)
+
+
+def _merge_content(a: Any, b: Any) -> Any:
+    """合并相邻同角色消息的 content（str / 多模态 list 任意组合）。
+
+    - str + str   -> str（空行连接，与旧行为逐字节一致）
+    - list + list -> list（parts 拼接，图片保留；两侧都以文本片段
+      相接时插入空行文本片段，等价于旧的空行连接）
+    - str + list / list + str -> list（文本侧转 text 片段）
+    - None 视为空文本；空文本侧不产生空片段
+    """
+    def to_parts(x: Any) -> list[dict]:
+        if x is None:
+            return []
+        if isinstance(x, list):
+            return [dict(p) for p in x if isinstance(p, dict)]
+        s = x if isinstance(x, str) else str(x)
+        return [{"type": "text", "text": s}] if s.strip() else []
+
+    pa, pb = to_parts(a), to_parts(b)
+    if not pa and not pb:
+        return ""
+    if not isinstance(a, list) and not isinstance(b, list):
+        sa = a if isinstance(a, str) else ("" if a is None else str(a))
+        sb = b if isinstance(b, str) else ("" if b is None else str(b))
+        return sa + "\n\n" + sb
+    if pa and pb and pa[-1].get("type") == "text" and pb[0].get("type") == "text":
+        pb = [{"type": "text", "text": "\n\n"}] + pb
+    return pa + pb
+
+
+def sanitize_messages(messages: Any) -> list[dict[str, Any]]:
     """
     把消息列表清洗成标准 {"role": "content"} 形态后再发给模型。
 
@@ -222,13 +293,19 @@ def sanitize_messages(messages: Any) -> list[dict[str, str]]:
         if content is None:
             content = ""
         elif isinstance(content, list):
-            # 多模态 content（文本片段列表）：拼接其中的文本部分，图片片段会被丢弃
-            content = " ".join(
-                str(p.get("text", "")) for p in content if isinstance(p, dict)
-            )
-        if not isinstance(content, str):
+            # 多模态 content：含图片片段则原样保留（底层模型支持 OpenAI 原生
+            # list content）；纯文本列表照旧拍平成 str（非视觉后端安全降级）
+            if _has_image_part(content):
+                content = [dict(p) for p in content if isinstance(p, dict)]
+                if not content:
+                    content = " "
+            else:
+                content = " ".join(
+                    str(p.get("text", "")) for p in content if isinstance(p, dict)
+                )
+        if not isinstance(content, str) and not isinstance(content, list):
             content = str(content)
-        if content == "":
+        if isinstance(content, str) and content == "":
             content = " "  # 空 content 会让部分服务端拒绝请求
         # ---- 普通 chat 模式下的工具轨迹降级 ----
         # 历史里现在会有标准 assistant(tool_calls) / role=tool 消息。普通模式
@@ -238,8 +315,12 @@ def sanitize_messages(messages: Any) -> list[dict[str, str]]:
         # agent 模式不走 sanitize_messages（直接把 work 发给模型），协议字段不受影响。
         calls = (m.get("tool_calls") if isinstance(m, dict)
                  else getattr(m, "tool_calls", None))
+        # 工具轨迹降级是纯文本路径：tool 结果与带 tool_calls 的 assistant
+        # 正文都不会含图片，进入分支后再把多模态 content 转成文字（防御性）
         if role == "tool":
             cid = (m.get("tool_call_id") if isinstance(m, dict) else "") or ""
+            if isinstance(content, list):
+                content = content_text(content) or " "
             note = (f"【历史工具输出（call_id={cid}）】\n" if cid
                     else "【历史工具输出】\n")
             cleaned.append({"role": "user", "content": note + content})
@@ -252,6 +333,8 @@ def sanitize_messages(messages: Any) -> list[dict[str, str]]:
                 if nm:
                     names.append(str(nm))
             summary = "【历史工具调用】" + ("、".join(names) if names else "")
+            if isinstance(content, list):
+                content = content_text(content) or " "
             content = ("" if content == " " else content + "\n") + summary
         cleaned.append({"role": str(role), "content": content})
 
@@ -269,7 +352,7 @@ def sanitize_messages(messages: Any) -> list[dict[str, str]]:
         ):
             merged[-1] = {
                 "role": msg["role"],
-                "content": merged[-1]["content"] + "\n\n" + msg["content"],
+                "content": _merge_content(merged[-1]["content"], msg["content"]),
             }
         elif merged and msg["role"] == merged[-1]["role"]:
             # 一方是空 content 兜底空格：直接跳过这条占位，避免引入无意义空行
@@ -310,36 +393,105 @@ def _build_completion_kwargs(
     return kwargs
 
 
-def _thinking_extra_body() -> dict[str, Any] | None:
+def _thinking_extra_body(force_disable: bool = False) -> dict[str, Any] | None:
     """
-    返回关闭 thinking 的 extra_body；配置禁用或无需关闭时返回 None。
+    返回关闭 thinking 的 extra_body；无需关闭时返回 None。
 
-    背景：qwen3 系是 thinking 模型，默认会先输出一大段 reasoning_content，
-    轻则把 max_tokens 预算耗光导致 content 为空（用户看到空白回复），
-    重则任务执行/摘要这类短回复场景完全拿不到结果。
+    force_disable=True 时无视全局配置强制关闭，专供内部辅助调用（上下文摘要
+    max_tokens=512、任务规划 1024）——这类短请求一旦先输出一大段
+    reasoning_content 就会把预算耗光、content 为空，直接拿到空白结果。
+    其余调用一律跟随 DEFAULT_CONFIG['disable_thinking']，保证同一会话内
+    主对话 / 自动续写轮 / 子任务用同一套 chat template，KV 前缀不分叉。
+
     llama.cpp / vLLM 系服务端通过 chat_template_kwargs 透传模板参数，
     不认该字段的服务端会报 400 —— 调用方需负责降级重试（见
     _create_with_fallback）。
     """
     cfg = DEFAULT_CONFIG
-    if not cfg.get("disable_thinking", True):
-        return None
-    return {"chat_template_kwargs": {"enable_thinking": False}}
+    if force_disable or cfg.get("disable_thinking", True):
+        return {"chat_template_kwargs": {"enable_thinking": False}}
+    return None
 
 
-def _create_with_fallback(client, kwargs: dict[str, Any]):
+# 逐请求思考预算的兜底默认值（config.py 的 _DEFAULT_MODEL 里也有一份生效值）。
+# 0 / 负数 / 非整数 = 不启用。这是采样参数，不进 chat template，也不进
+# compute_identity：同一会话内固定一个值即可，不会让 KVMem 的 KV 前缀失效。
+DEFAULT_REASONING_BUDGET_TOKENS = 3072
+
+
+def _reasoning_budget_extra_body(force_disable: bool = False,
+                                budget: int | None = None) -> dict[str, Any]:
     """
-    带 thinking 关闭参数发起请求；服务端不认 chat_template_kwargs
-    （报 400 / BadRequest）时自动去掉该参数重试一次。
+    返回逐请求思考预算字段；无需限流时返回空 dict。
+
+    背景：thinking 开启时 reasoning_content 与 content 共用 max_tokens 预算，
+    27B 模型在多轮工具循环里能把思考膨胀到几万字符、把整个预算吃光，导致
+    答案被截断甚至只剩思考。llama.cpp b9982+ / KVMem fork 支持请求级
+    reasoning_budget_tokens：思考到达预算即收束转入正文，答案预算随之独立，
+    max_tokens 只当安全上限、不必再猜答案有多长。
+    实测本机 5757：预算 16 时 reasoning_tokens 90→17，content 仍完整、
+    finish_reason=stop，且不改 chat template（KV 前缀不受影响）。
+
+    仅 thinking 开启时发；内部辅助调用（force_disable）与全局
+    disable_thinking=true 都不需要预算。服务端不认该字段时由
+    _create_with_fallback 单独去掉它重试，不影响 thinking 开关。
+
+    budget（逐请求覆盖，前端「思考预算」换算而来）：
+        None —— 未显式指定，沿用 config 的 reasoning_budget_tokens；
+        0    —— 显式不限思考（留空=模型自适应），不发该字段；
+        >0   —— 按该值限流。
     """
-    extra = _thinking_extra_body()
+    cfg = DEFAULT_CONFIG
+    if force_disable or cfg.get("disable_thinking", True):
+        return {}
+    if budget is None:
+        raw = cfg.get("reasoning_budget_tokens", DEFAULT_REASONING_BUDGET_TOKENS)
+        try:
+            budget = int(raw)
+        except (TypeError, ValueError):
+            return {}
+    return {"reasoning_budget_tokens": budget} if budget > 0 else {}
+
+
+def _is_unknown_param_error(exc: Exception) -> bool:
+    """服务端不接受某个请求体字段时抛出的 400 / BadRequest / unknown 错误。"""
+    msg = str(exc).lower()
+    return "400" in msg or "badrequest" in msg or "unknown" in msg
+
+
+def _create_with_fallback(client, kwargs: dict[str, Any], *,
+                          force_disable_thinking: bool = False,
+                          reasoning_budget: int | None = None):
+    """
+    发起请求；统一附带两类扩展字段：
+      * chat_template_kwargs.enable_thinking  —— thinking 开关（模板参数）
+      * reasoning_budget_tokens               —— 思考预算（采样参数）
+
+    降级顺序：完整 extra_body → 去掉 reasoning_budget_tokens（旧版服务端不认
+    逐请求预算）→ 去掉全部 extra_body（服务端也不认 chat_template_kwargs）。
+    只对「参数不被接受」这类 400 重试，其它异常直接抛出。
+    """
+    extra = {
+        **(_thinking_extra_body(force_disable_thinking) or {}),
+        **_reasoning_budget_extra_body(force_disable_thinking, budget=reasoning_budget),
+    }
     if extra:
         try:
             return client.chat.completions.create(**kwargs, extra_body=extra)
         except Exception as e:  # noqa: BLE001
-            msg = str(e).lower()
-            if "400" not in msg and "badrequest" not in msg and "unknown" not in msg:
+            if not _is_unknown_param_error(e):
                 raise
+        # 先只摘掉思考预算，保留 thinking 开关——否则降级会把 disable_thinking
+        # 一起丢掉，配置明明关了思考却仍吐一大段 reasoning_content。
+        trimmed = {k: v for k, v in extra.items()
+                   if k != "reasoning_budget_tokens"}
+        if trimmed and trimmed != extra:
+            try:
+                return client.chat.completions.create(**kwargs,
+                                                      extra_body=trimmed)
+            except Exception as e:  # noqa: BLE001
+                if not _is_unknown_param_error(e):
+                    raise
     return client.chat.completions.create(**kwargs)
 
 
@@ -350,6 +502,8 @@ def call_llm(
     return_full: bool = False,
     temperature: float | None = None,
     max_tokens: int | None = None,
+    force_disable_thinking: bool = False,
+    reasoning_budget: int | None = None,
 ) -> Any:
     """
     调用大模型并返回其回复。
@@ -363,6 +517,9 @@ def call_llm(
         return_full: 为 True 时返回完整响应 dict（含 role / content 等），
                      否则仅返回生成的文本内容（str）。
         temperature / max_tokens: 可选采样参数；传 None 时使用模型默认值。
+        force_disable_thinking: 为 True 时无视全局配置强制关闭 thinking。
+                     内部辅助调用（摘要 / 任务规划）的小 max_tokens 预算必须传
+                     True；主对话不要用 call_llm，走 stream_llm / agent_loop。
 
     返回:
         大模型生成的文本（str），或完整响应（dict）。
@@ -371,7 +528,10 @@ def call_llm(
     kwargs = _build_completion_kwargs(
         model, messages, temperature=temperature, max_tokens=max_tokens
     )
-    response = _create_with_fallback(model.client, kwargs)
+    response = _create_with_fallback(
+        model.client, kwargs,
+        force_disable_thinking=force_disable_thinking,
+        reasoning_budget=reasoning_budget)
     if return_full:
         # 统一返回 dict，便于调用方按字段取用（兼容 pydantic 模型 / 普通对象 / dict）
         if hasattr(response, "model_dump"):
@@ -409,12 +569,16 @@ def stream_llm(
     temperature: float | None = None,
     max_tokens: int | None = None,
     stop_event=None,
+    reasoning_budget: int | None = None,
 ):
     """
     流式调用大模型，逐段 yield 数据（用于网页 SSE 对话）。
 
     每次 yield 一个 dict，类型如下：
         {"type": "delta", "content": "<新增文本片段>"}
+        {"type": "reasoning", "content": "<思考片段>"}
+                                  # thinking 开启时 reasoning_content 实时透出，
+                                  # 前端渲染成「💭 思考过程」折叠块
         {"type": "usage", "usage": {"input_tokens": int, "output_tokens": int,
                                     "cache": {"hit_tokens", "miss_tokens", "hit_ratio",
                                               "source", "confidence"},
@@ -456,6 +620,7 @@ def stream_llm(
                 "stream": True,
                 "stream_options": {"include_usage": True},
             },
+            reasoning_budget=reasoning_budget,
         )
         saw_content = False
         reasoning_buf: list[str] = []
@@ -481,17 +646,22 @@ def stream_llm(
                 fr = getattr(choice, "finish_reason", None)
                 if fr:
                     finish_reason = fr
-                if choice.delta and choice.delta.content:
-                    saw_content = True
-                    yield {"type": "delta", "content": choice.delta.content}
-                elif choice.delta:
-                    # thinking 模型：若服务端未关闭 thinking，先收集 reasoning，
-                    # 仅在整个流结束仍无正文时兜底转成 delta，避免用户看到空白回复
+                if choice.delta:
+                    c = getattr(choice.delta, "content", None)
+                    if c:
+                        saw_content = True
+                        yield {"type": "delta", "content": c}
+                    # thinking 开启时 reasoning_content 与 content 可能同片到达，
+                    # 不能用 elif 跳过：实时推 reasoning 事件给前端折叠块展示
                     rc = getattr(choice.delta, "reasoning_content", None)
                     if rc:
                         reasoning_buf.append(rc)
+                        yield {"type": "reasoning", "content": rc}
         if not saw_content and reasoning_buf:
-            yield {"type": "delta", "content": "".join(reasoning_buf)}
+            # 预算被思考耗光、一个正文字都没吐：思考已实时以 reasoning 事件
+            # 推进折叠块，这里只推一条短占位，避免把几万字符半成品当完整答案
+            # 写进 context.json（旧实现是把整段 thinking 再推一次 delta）。
+            yield {"type": "delta", "content": UNFINISHED_ANSWER_PLACEHOLDER}
         if last_usage is not None or last_timings is not None:
             cache = cache_stats_from_response(last_usage, timings=last_timings)
             usage_obj = {

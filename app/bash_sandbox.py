@@ -249,6 +249,13 @@ _BASE_ENV_KEYS = {
 }
 
 
+# Windows 控制台 / 文件默认编码是 GBK：不强制 UTF-8 时，子进程脚本 print
+# 中文即 UnicodeEncodeError（历史会话里反复出现），open() 不带 encoding
+# 读 UTF-8 文件也会 UnicodeDecodeError。PYTHONIOENCODING 管控制台，
+# PYTHONUTF8 管解释器全局默认编码（3.7+）。
+_FORCED_CHILD_ENV = {"PYTHONIOENCODING": "utf-8", "PYTHONUTF8": "1"}
+
+
 def _denied(name: str, deny: list[str]) -> bool:
     upper = name.upper()
     for pat in deny:
@@ -275,7 +282,8 @@ def build_child_env(cfg: dict | None) -> dict[str, str] | None:
     if mode not in ("inherit", "filtered", "minimal"):
         mode = "filtered"
     if mode == "inherit":
-        return None
+        # 继承全量环境，但强制 UTF-8（见 _FORCED_CHILD_ENV 注释）。
+        return {**os.environ, **_FORCED_CHILD_ENV}
     allow = {str(x) for x in (c.get("env_allow") or [])}
     deny = [str(x) for x in (c.get("env_deny") or [])]
     env: dict[str, str] = {}
@@ -288,6 +296,7 @@ def build_child_env(cfg: dict | None) -> dict[str, str] | None:
         if mode == "minimal" and name.upper() not in _BASE_ENV_KEYS:
             continue
         env[name] = value
+    env.update(_FORCED_CHILD_ENV)
     return env
 
 

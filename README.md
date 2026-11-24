@@ -13,30 +13,34 @@ dsone/
 ├── app/                  # 后端包
 │   ├── __init__.py
 │   ├── config.py         # 端口 / 路径 / 模型默认配置（优先读 ~/.dsone/config.json）
-│   ├── llm.py            # 模型封装（call_llm / stream_llm）
-│   ├── workspace.py      # 工作空间 / 项目 / 会话管理（创建 / 列表 / 上下文读写，三层目录）
+│   ├── llm.py            # 模型封装（call_llm / stream_llm，reasoning 预算与半成品判定）
+│   ├── workspace.py      # 工作空间 / 会话管理（创建 / 列表 / 上下文读写，三层目录）
 │   ├── server.py         # HTTP 服务 + SSE 对话 + 各 API 路由
 │   ├── prompt.py         # 系统提示词（全项目唯一事实来源）
 │   ├── memory.py         # 对话记忆（上下文读写 / 裁剪）
-│   ├── context_manager.py# 上下文分层管线（passthrough / auto / truncate / summary）
-│   ├── cache_profile.py  # 后端缓存能力档案（只读探测 + auto 策略解析）
+│   ├── context_manager.py# 上下文管线（完整历史 → 压缩阈值冻结摘要分叉 → 窗口硬上限强制裁剪）
+│   ├── tool_history.py   # 工具轨迹跨轮治理（落盘紧凑化 + 旧结果占位化，microcompact）
+│   ├── cache_profile.py  # 后端缓存能力档案（只读探测 + 档案解析）
 │   ├── tasks.py          # 任务分解（把复杂需求拆成子任务并依次执行）
 │   ├── agent_loop.py     # Agent 工具调用循环（ReAct 式 function calling）
 │   ├── llm_log.py        # LLM 对话日志（内存环形缓冲，供前端日志面板，不持久化）
-│   ├── tools.py          # 工具注册表 + 启动期平台剖面 + 内置工具（run_bash / run_code / run_tasks / websearch / webfetch）
+│   ├── tools.py          # 工具注册表 + 启动期平台剖面 + 内置工具（run_bash / run_code / run_tasks / websearch / webfetch / search_history / schedule_task / memory）
 │   ├── bash_process.py   # 进程生命周期（登记表 / Job Object / 进程树终止 / 后台守护），从 tools.py 抽出
 │   ├── bash_sandbox.py   # bash 纵深防御（网络 / 环境变量 / 硬拒绝 / 审计 / 孤儿登记），纯函数无状态
 │   ├── permissions.py    # Claude Code 风格文件权限（工作空间边界 / 读写分离 / 规则 / 审批）
+│   ├── file_diff.py      # 文件改动红绿 diff（独立 SSE 旁路，不进上下文）
+│   ├── stall.py          # 停滞检测（进展签名判定「卡住换方式」，与 max_rounds 保险丝分离）
+│   ├── steering.py       # 回合内引导（agent 回合进行中向邮箱投递补充指令）
+│   ├── scheduler.py      # 定时任务调度（cron / interval，到点向会话注入指令跑一轮 agent 回合）
 │   ├── mcp.py            # MCP 客户端（stdio / http / sse，工具发现、调用、连接生命周期）
 │   ├── mcp_config.py     # 市面通用 mcpServers JSON ↔ 内部 servers 列表互转（纯函数）
 │   └── skills.py         # Agent Skills（SKILL.md 解析 / 发现 / 安装 / 启停 / load_skill 工具）
 ├── static/
 │   ├── index.html        # 前端结构（左侧会话目录 + 右侧对话区 + 设置弹框 / 日志抽屉，无 CDN）
 │   ├── styles.css        # 前端样式（同上，无 CDN）
-│   └── app.js            # 前端逻辑（对话流、Markdown 渲染、会话树、设置弹框、上下文策略、工具调用卡片、日志面板）
+│   └── app.js            # 前端逻辑（对话流、Markdown 渲染、会话树、设置弹框、上下文策略、工具调用卡片、日志面板、定时任务 / CLI 注册表面板）
 ├── scripts/
 │   ├── demo_chat.py      # 可选：命令行直接调模型的示例
-│   ├── demo_context.py   # 可选：演示四种上下文策略（无需真实模型）
 │   ├── test_context_pipeline.py      # 单元：分层管线 + 能力档案 + 冻结摘要（95 断言）
 │   ├── test_e2e_context_pipeline.py  # 端到端：真实模型验证前缀命中与 L3（需服务 + 模型）
 │   ├── demo_tasks.py     # 可选：演示任务分解规划（无需真实模型）
@@ -101,14 +105,14 @@ python scripts/demo_chat.py
   默认工作空间则清空 `sessions/` 下全部会话）；状态行实时反馈保存结果。
     注：早期版本曾支持「工作空间级系统提示词 + 挂载文件」（项目级配置），现已从 UI 移除、回归容器；
     如需仍可经 `/api/project/update` 直接写 `system_prompt` / `files`（后端能力保留）。
-  - **模型与调用 → 模型配置**（model_id / api_base / api_key + 测试连接 +
+  - **模型与调用 → 模型配置**（model_id / api_base / api_key + `disable_thinking` /
+    `reasoning_budget_tokens`（思考预算，到点收束转正文）+ 测试连接 +
     **一键设置模型**：点「获取列表」从 api_base 拉取可用模型，下拉选中即自动填入并保存）、
     **采样参数**（`max_tokens` 默认 10240 / temperature + 任务清单执行前确认开关；
     旧版本保存在浏览器里的 1024 默认值会在首次加载时自动升级一次，用户之后手动改回的值不再被覆盖）、
-    **上下文策略**（自动 / 完整历史 / 固定前缀窗口 / 冻结摘要分叉，参数可实时调整并随对话生效；
-    面板顶部有可折叠的「后端缓存能力档案」，展示识别到的后端、匹配语义、上下文窗口与推荐策略）。
+    **上下文策略**（单一管线：完整历史 → 压缩阈值（默认 22000 token）冻结摘要分叉 → 窗口硬上限强制裁剪，`compression_threshold` 等参数可实时调整并随对话生效）。
   - **Agent → Agent 工具**（动态：随服务端 `config.json` 的 `tools.*` 自动列出每个工具 —— 当前含
-    `bash` / `code` / `run_tasks` / `websearch` / `webfetch`，新语言运行时在 `code.runtimes` 加记录即可；每张卡显示
+    `bash` / `code` / `run_tasks` / `websearch` / `webfetch` / `search_history` / `schedule_task` / `memory`，新语言运行时在 `code.runtimes` 加记录即可；每张卡显示
     「服务端：开/关」+「本会话：开 · 生效中 / 未生效（服务端关）/ 关」两个徽标、本会话启用开关、可编辑的服务端参数与「保存」按钮）、
     **MCP 服务器**（增删 / 编辑 / 测试外部 MCP 服务器，展示连接状态与已发现的工具名）、
     **Skills**（技能清单 / 安装 zip 或粘贴 SKILL.md / 启停 / 查看编辑，文件落 `.dsone/skills/`；
@@ -129,11 +133,11 @@ python scripts/demo_chat.py
 - **右侧会话主区域**：对话气泡、流式渲染、**Markdown 渲染**（代码块 / 表格 / 列表 / 引用等，已做 XSS 转义）、
   停止 / 清空、单条保存与整段导出；每条消息下方有「带入上下文」勾选框（默认勾选，取消即不发给模型）。
 - 顶栏「上下文」徽标会显示本轮实际发给模型的处理方式（如「完整历史 · 前缀稳定」/
-  「自动 → 冻结摘要分叉 · 复用冻结摘要」「⚠ 窗口保护强制裁剪」/「已排除 N 条」），
+  「冻结摘要分叉 · 复用冻结摘要」「⚠ 窗口保护强制裁剪」/「已排除 N 条」），
   悬停 tooltip 显示后端档案、估算历史 token 与计算身份指纹；由后端 `context` SSE 事件驱动。
 - 窄屏（≤760px）下侧边栏自动变为可滑出的抽屉（点「☰ 会话」展开）。
 - **「Agent 工具」面板**（⚙ 设置 → Agent → Agent 工具，默认关闭）：逐一列出生效配置
-  的 `tools.*` 中各工具（当前 `bash` / `code` / `run_tasks` / `websearch` / `webfetch`），每张卡可勾选
+  的 `tools.*` 中各工具（当前 `bash` / `code` / `run_tasks` / `websearch` / `webfetch` / `search_history` / `schedule_task` / `memory`），每张卡可勾选
   「本会话启用」（状态存浏览器 localStorage），随 `/api/chat` 以 `tool_states` 发给服务端；
   **只有服务端总开关与本会话开关同时打开**，本轮才会把该工具的 schema 挂给模型
   （如 `run_bash` 执行统一 shell 命令、`run_code` 执行代码、`websearch` 联网查资料、
@@ -255,16 +259,60 @@ D:/code/myapp/
 
 生效配置包含以下段落：
 
-- `model`：模型默认配置（`model_id` / `api_base` / `api_key` / `disable_thinking`），
-  覆盖 `/api/config` 与 `app/llm.py` 的默认值，也作为前端「模型配置」面板的默认值。
-  - `disable_thinking`（默认 `true`）：关闭 qwen3 系 thinking 模型的思考输出
-    （llama.cpp / vLLM 透传 `chat_template_kwargs`）。不关的话 max_tokens 预算会
-    被思考耗光，短回复场景（任务执行 / 摘要）直接拿到空白回复；服务端不认该字段
-    时自动降级重试（去掉参数再发一次）。换非 thinking 模型可改 `false`。
+- `model`：模型默认配置（`model_id` / `api_base` / `api_key` / `disable_thinking` /
+  `reasoning_budget_tokens`），覆盖 `/api/config` 与 `app/llm.py` 的默认值，也作为
+  前端「模型配置」面板的默认值。
+  - `reasoning_budget_tokens`（默认 `3072`，`0` = 不启用）：开启 thinking 时每次
+    请求允许模型最多用多少 token 思考，走 llama.cpp b9982+ / KVMem fork 的
+    `reasoning_budget_tokens` 请求级字段。思考原本与正文共用 `max_tokens`，长工具
+    循环里会膨胀到把预算吃光；限流后正文预算独立，`max_tokens` 只需当安全上限。
+    这是**采样参数**、不进 chat template / `compute_identity`，改它不会打废 KV
+    前缀缓存。服务端不认该字段时自动去掉它重试（保留 thinking 开关）。
+  - **自动续写默认关闭**：`app/agent_loop.py` 的 `AGENT_MAX_CONTINUE` 与
+    `app/server.py` 的 `TASK_MAX_CONTINUE` 均为 `0`；回答撞到 `max_tokens` 时只
+    下发 `truncated` 标记，由用户显式发送「继续」。代码路径保留，把常量改回 `3`
+    即可恢复旧行为。
+  - **半成品不进上下文**：`_strip_text_tool_calls()` 连被截断的未闭合
+    `<tool_call>` / `<function_calls>` 残片一起剥掉；`_extract_text_tool_calls()`
+    同时兼容 Qwen 系 `<invoke name=...>` + `<parameter name=...>`，非收尾轮照样
+    能兜底解析成真实调用。`_is_unfinished_answer()` 命中任一条即判定：占位本身、
+    文本工具调用标记、超长正文混入 `<think>` / `</think>` 残片、正文与
+    `reasoning_content` 同源（公共前缀 ≥500 且 ≥70%，或 ≥2000 字符且等间隔短
+    片段在**跨轮累积**思考文本中命中率 ≥60%），以及「`length` + 本轮有思考 +
+    正文是续写残片」的组合。命中后原文走 `delta_retract`（带 `unfinished`）SSE
+    旁路进入折叠思考块，气泡 / `context.json` 只留短占位
+    `UNFINISHED_ANSWER_PLACEHOLDER`。
+    **工具轮（带 `tool_calls`）同样判定**：只撤回 UI 显示是不够的，半成品正文
+    必须从 `assistant(tool_calls)` 里清空，否则后续每轮请求都背着它（2026-11-21
+    13:01 实测 21726 字符残片把上下文从 1.5 万撑到 20 万字符）。
+    最后一层组合判据覆盖「thinking 预算耗尽后在 content 里**新写**一段草稿」——
+    它与 reasoning 片段重合率仅 0.089，单靠重合率会漏判（13:11 实测 24437 字符）。
+    **单纯的 `finish_reason=length` 仍不算半成品** —— 正常长答案被截断时已写出
+    的部分必须保留，否则用户发「继续」模型接不上。
+  - **结束状态落盘**：`done` 事件触发 `save_agent_history` 写 `completion` 段
+    （`truncated` / `unfinished` / `finish_reason` / `continue_rounds`）。以前这些
+    只走 SSE，刷新后 `end_reason` 仍是 `completed`、复盘查不出哪一轮撞墙；现在前端
+    `renderAgentTrace` 回放时按它还原提示条。该段纯展示，不回喂模型。
+  - `disable_thinking`（配置文件里为 `false`，代码内置回退仍为 `true`）：设为 `true`
+    时关闭 qwen3 系 thinking 模型的思考输出（llama.cpp / vLLM 透传
+    `chat_template_kwargs`）。当前配置开启 thinking，模型在工具轮里生成的
+    `reasoning_content` 会实时以 `reasoning` SSE 事件推给前端，渲染成「💭 思考过程」
+    折叠块，并写入 `agent-history.json`（刷新后按消息 id 回放）。服务端不认该字段
+    时自动降级重试（去掉参数再发一次）。
+  - **内部辅助调用不受此项影响**：上下文摘要（`max_tokens=512`）与任务规划
+    （`max_tokens=1024`）经 `call_llm` 一律强制关闭 thinking，避免小预算被思考耗光
+    拿到空结果；主对话、自动续写轮、子任务则统一跟随本开关，保证同会话内 chat
+    template 前缀一致、KV 缓存不分叉。
+  - **改此值会让 `compute_identity` 指纹变化**，所有历史会话下一轮 KV 前缀缓存必然
+    全 miss 一次，属预期行为。
 - `context`：上下文管理策略（见下节）。
-- `tools`：Agent 工具配置（`bash` / `code` / `run_tasks` / `websearch` / `webfetch`，见「Agent 工具」节）。
-  `bash` / `websearch` / `webfetch` 默认关闭（前者高危、后两者联网），`code` 与 `run_tasks` 默认开启；
-  `code.runtimes` 是运行时注册表（id / exe / ext / template）。
+- `tools`：Agent 工具配置（`bash` / `code` / `run_tasks` / `websearch` / `webfetch` /
+  `search_history` / `schedule_task` / `memory`，见「Agent 工具」节）。
+  `bash` / `websearch` / `webfetch` 默认关闭（前者高危、后两者联网），其余默认开启
+  （本地只读 / 受控）；`code.runtimes` 是运行时注册表（id / exe / ext / template）。
+- `cli`：外部 CLI 注册表（登记经 `run_bash` 裸调用的 CLI：名称 + 用途注入系统提示词，
+  具体用法由关联的 `SKILL.md` 经 `load_skill` 按需加载，见前端「CLI 注册表」面板）。
+- `steering`：回合内引导（`enabled` / `max_pending` / `max_chars`，见「回合内引导（Steering）」小节）。
 - `permissions`：文件系统权限（`defaultMode` / `additionalDirectories` / `allow` /
   `ask` / `deny` / `filesystem.{allowWrite,denyWrite,denyRead,allowRead}` /
   `approval_timeout_seconds`），对齐 Claude Code，见「文件权限」节。
@@ -301,7 +349,7 @@ MCP 服务器字段白名单在 `_MCP_SERVER_FIELDS`，Skills 配置白名单在
 
 ## 上下文分层管线（拆给大模型）
 
-长对话会喂爆模型上下文窗口。后端在发请求**之前**按 `config.json` 的 `context.strategy`
+长对话会喂爆模型上下文窗口。后端在发请求**之前**按 `config.json` 的 `context` 段
 处理消息列表，只把「管理后」的上下文交给模型；前端显示与 `context.json` 存盘仍是完整历史
 （瞬时处理，不改写用户历史）。
 
@@ -313,7 +361,7 @@ tokenizer / chat template / 工具 schema 顺序）。差异只在缓存作用�
 | 层 | 内容 | 规则 |
 |---|---|---|
 | **L0 固定前缀** | system 提示词 + L3 运行说明 | 只在**浅拷贝**上追加 L3，不写回存盘历史；没有 system 时补一条代码默认 |
-| **L1 固定历史** | append-only 历史消息 | 不重排、不抽掉；相邻同角色合并在策略层做一次（确定性） |
+| **L1 固定历史** | append-only 历史消息 | 不重排、不抽掉；相邻同角色合并在管线层做一次（确定性） |
 | **L2 受控分叉** | 冻结摘要 / 中间段裁剪 | 只在会话边界触发一次，之后回到 append-only |
 | **L3 运行说明** | 工具指南、项目级设定 / 挂载文件清单、排除声明 | **冻结在第一条 system 末尾**，位置不随轮次移动；内容真变化才损失一次命中 |
 
@@ -324,28 +372,32 @@ tokenizer / chat template / 工具 schema 顺序）。差异只在缓存作用�
 > 一个字没变）。KVMem 还会把末尾 user 整体当 query 不复用其 KV，长文本放
 > 那里本身就进不了可复用前缀。现改为浅拷贝冻结在 system 末尾，重复注入也
 > 基于 `_runtime_base` 重建、不会累加。工具 schema 顺序固定为
-> `bash → code → run_tasks → websearch → webfetch → load_skill → MCP`
-> （`server.py:_TOOL_ORDER`），顺序本身属于计算身份。
+> `bash → code → run_tasks → websearch → webfetch → search_history → schedule_task → memory → load_skill → MCP`
+> （`server.py:_TOOL_ORDER`），顺序本身属于计算身份。`load_skill` 由 `skills_ctx` 单独
+> 驱动、恒为最后一个内置工具，新增内置工具插在它之前，否则 `compute_identity` 的
+> 工具名顺序会与实际 `tools=` schema 顺序错位。
 
-四种策略（system 始终保留在最前）：
+单一管线（system 始终保留在最前）：**完整历史 → 压缩阈值触发冻结摘要分叉 → 窗口硬上限强制裁剪**。
 
-1. **passthrough（完整历史式，默认）** —— 不裁剪、不摘要，完整历史交给后端 KV 缓存。
-   「带入上下文」逐条开关默认 `exclude_mode: annotate`：保留消息位置、正文换成固定
-   占位符，并在 L3 追加排除声明；`drop` 才回到「直接抽掉」的旧行为（会打断前缀，
-   徽标提示 `prefix_stable=false`）。
-2. **auto（跨后端自适应，推荐换后端时选）** —— 读后端能力档案决定本轮实际策略，
-   并在 `context` SSE 事件里回显 `strategy_reason` / `profile` / `identity`。
-3. **truncate（固定前缀 + 尾部窗口）** —— 保留 `keep_head_turns` 条最早的稳定锚，
-   超出 `max_history_turns` / `max_history_tokens` 时**只丢中间段**（旧实现从最早
-   消息开始丢，等于每轮把前缀作废）。
-4. **summary（一次性冻结摘要分叉）** —— 摘要生成后按会话目录落盘冻结
+1. **完整历史** —— 默认不裁剪、不摘要，完整历史交给后端 KV 缓存。
+   「带入上下文」逐条开关：保留消息位置、正文换成固定占位符，并在 L3 追加排除声明
+   （旧 `drop`「直接抽掉」行为已移除，它会打断前缀，徽标曾提示 `prefix_stable=false`）。
+2. **冻结摘要分叉** —— `history_tokens` 超过 `compression_threshold`（默认 22000 token；
+   0 = 不限制、只留窗口硬上限）时生成一次摘要并按会话目录落盘冻结
    （`<会话目录>/context-summary.json` 记录 `fork_index` / `summary_text` / `segments`），
-   分叉点固定后每轮只追加新消息、摘要逐字不变；只有近期消息再次超阈值才生成新分叉
-   （只损失一轮命中）。**不再每轮重算摘要**（旧行为每轮改前缀且每轮多一次 LLM 调用）。
+   分叉点固定后每轮只追加新消息、摘要逐字不变；只有上次分叉后的近期消息再超
+   `summary.trigger_tokens` / `trigger_turns` 才生成新分叉（只损失一轮命中）。
+   **不再每轮重算摘要**（旧行为每轮改前缀且每轮多一次 LLM 调用）。
    设 `summary.freeze: false` 可回到无状态旧行为。
+3. **窗口硬上限强制裁剪** —— `history_tokens` 接近后端 `max_context` 时强制
+   truncate 避免 vLLM / llama.cpp 直接 400；`truncate` 段参数（`keep_head_turns` /
+   `max_history_turns` / `max_history_tokens` / `reserve_response_tokens`）同时作为摘要生成
+   失败时的兜底：保留 `keep_head_turns` 条最早的稳定锚，超限时**只丢中间段**
+   （旧实现从最早消息开始丢，等于每轮把前缀作废）。
 
-无论选哪种策略，只要 `history_tokens` 接近后端 `max_context` 就会触发**硬上限保护**，
-强制切到 truncate 避免 vLLM / llama.cpp 直接 400。
+旧 `context.strategy`（passthrough / auto / truncate / summary）不再是独立选项：passthrough /
+summary 等价于「阈值下完整历史 + 阈值上冻结摘要分叉」，auto 已移除，truncate 并入硬上限与
+摘要失败兜底；旧配置里的 `strategy` 键仅为兼容保留（仍被读取），新配置用 `compression_threshold`。
 
 ### 工具结果的跨轮历史（`context.tool_history`）
 
@@ -358,7 +410,7 @@ Agent 循环内 `assistant(tool_calls)` / `role=tool` 本来就是标准协议�
 |---|---|---|
 | 紧凑化 | `max_result_chars`（2000）/ `max_arguments_chars`（1000）/ `head_ratio`（0.6） | 结果保首尾 + 固定省略标记，JSON 结构保持合法；**参数超长只裁短字符串值、保留真实字段名**（旧实现整体换成 `{"_note": ...}`，会被模型当参数模板照抄）。全文仍在 `agent-history.json`（context offloading）。**只作用于历史副本，本轮回喂模型仍用完整结果** |
 | 旧结果占位 | `keep_recent_rounds`（2，0=关闭） | 只留最近 N 轮完整结果，更早的换成固定占位符，**只占位化 `role=tool` 正文，不动 `assistant(tool_calls).arguments`**。**保留消息数量、角色序列与 `tool_call_id` 配对**，不删除消息；占位化写回磁盘后永久稳定，每轮最多分叉一次 |
-| 配对保护 | 始终开启 | 一个 API round（assistant + 其全部 tool 结果）是裁剪原子单位；`truncate` 边界自动对齐到组尾，所有策略出口再统一补齐/降级孤儿消息，换严格后端也不会 400 |
+| 配对保护 | 始终开启 | 一个 API round（assistant + 其全部 tool 结果）是裁剪原子单位；`truncate` 边界自动对齐到组尾，所有管线出口再统一补齐/降级孤儿消息，换严格后端也不会 400 |
 
 配置总开关 `enabled`（默认 `true`），关掉即回到旧行为。落盘消息带稳定 id
 （`<assistant_id>:tc:N` / `:tool:<call_id>`），`save_context(merge=True)` 按 id 去重；
@@ -422,14 +474,24 @@ token 估算采用 CJK 感知的启发式（中文约 1 token/字、英文约 4 
 
 ### 后端能力档案（CacheProfile）
 
-`app/cache_profile.py` 只读探测 `/props`（llama.cpp 系含 KVMem 的 `kvmem` 字段）、
-`/get_model_info`（SGLang）、`/api/tags`（Ollama）、`/v1/models`（vLLM / LM Studio），
-DeepSeek 按 host 直接判定；带 90 秒进程内缓存，失败降级 `unknown`（按最严格的
-严格前缀口径处理，`GET /api/config` 的 `backend_profile` 返回给前端展示）。
+`app/cache_profile.py` 只读探测 `/props`（llama.cpp 系共有端点）、
+`/v1/models`（KVMem / vLLM / SGLang / LM Studio）、`/get_model_info`（SGLang）、
+`/api/tags`（Ollama），DeepSeek 按 host 直接判定；带 90 秒进程内缓存，失败降级
+`unknown`（按最严格的严格前缀口径处理，`GET /api/config` 的 `backend_profile`
+随响应返回，前端在每轮请求日志的「上下文」详情中展示）。
+
+> **KVMem 双判据**：旧 fork 的 `/props` 带 `kvmem` 字段；新版
+> `radiance-kvmem-server`（radiance 1.17.0 实测）不再暴露该字段，
+> `/props.kvmem` / `/kvmem` 均 404、`/metrics` 也无 kvmem 指标，改由
+> `/v1/models` 的 `owned_by="radiance"` **且** `capabilities` 为非空字典来识别。
+> 两个判据命中任一都返回同一份 `kvmem` 档案（`retrieval` / `process` /
+> `passthrough`），`source` 分别是 `props` / `props+models`；标准 llama.cpp
+> 与探测失败路径不受影响。回归见 `scripts/test_cache_profile_radiance.py`
+> （纯 stub，37 条断言）。
 
 | 后端 | 匹配语义 | 作用域 | 建议 |
 |---|---|---|---|
-| KVMem | 检索式（token LCP + query 召回） | 进程内 RAM/SSD | 不需要压缩，passthrough 最优 |
+| KVMem | 检索式（token LCP + query 召回） | 进程内 RAM/SSD | 不需要压缩，完整历史最优 |
 | llama.cpp | slot 级严格前缀 | slot | 需要 L2 兜底、注意会话亲和 |
 | vLLM / SGLang | 块级 / token 级严格前缀 + LRU | 进程 | 必须 L2，`max_model_len` 是硬上限 |
 | DeepSeek API | 严格前缀 + 落盘缓存前缀单元 | 集群磁盘 | 完整历史优先 |
@@ -480,16 +542,87 @@ llama.cpp 系还会在 `timings` 里返回 `predicted_per_second` / `prompt_per_
 日志请求卡与顶栏徽标还会显示**计算身份指纹**（`compute_identity()`，模型 / api_base /
 提示词 / 工具顺序的短哈希）——指纹变化即意味着本轮前缀必然失效，便于解释命中率骤降。
 
+### 上下文压缩提示条与落盘（何时压缩过）
+
+压缩**真的发生**时（summary 新建分叉 / 摘要失败兜底裁剪 / 后端窗口硬上限保护
+强制裁剪 / truncate 实际丢条），该条助手消息上方出现一条 `.ctx-event-chip`
+压缩提示条，直接标出发生时刻，例如：
+
+```
+🗜 11-19 16:52:03 · 上下文压缩：丢弃中间 3 条 · 头部锚 2 条
+```
+
+悬停可看完整时间、策略、失败原因与压缩前后 token；完整历史（未达压缩阈值）等
+未压缩轮次既不显示也不落盘，避免刷屏。
+
+| 环节 | 实现 |
+|---|---|
+| 事件构造 | `app/server.py:build_context_event()` 把 `ctx_info` 归一成带 `key` / `time` / `kind` 的事件；未压缩返回 `None` |
+| 实时显示 | SSE `context` 事件附加 `context_event`（旁路字段）；前端 `renderContextChips()` 插到气泡上方 / 子任务分栏列 |
+| 落盘 | `_persist_context_event()` 按消息 id 写 `agent-history.json`：`context`（单值，兼容旧回放）+ `context_events`（按事件 key 累加去重） |
+| 历史回放 | `/api/agent_history` 返回 `by_message`，`renderAgentTrace()` 用同一个 `renderContextChips()` 还原提示条 |
+
+消息 id 归属：主 chat 用 `assistant_id`（SSE `assistant_id` 事件下发）；`/api/tasks`
+用 `task_start` 下发的 `msg_id`（前端用同一个 id 落盘 `context.json`），所以刷新后
+提示条仍还原到对应子任务的分栏列。一轮里多个并行子任务各自压缩时，
+`context_events` 会全部保留，不会互相覆盖。
+
+> 铁律：`context` / `context_events` 只存在于 `agent-history.json` 这个 sidecar
+> 与 SSE 旁路，**绝不写进 `context.json` 的 messages、工具结果或 tools schema**——
+> 否则会改动发给模型的 token 序列，打废 KVMem / 严格前缀缓存命中。
+
+回归自测（含「类方法被缩进吞掉」这类结构事故）：
+
+```bash
+python scripts/test_context_events.py               # 类结构 / 事件构造 / 落盘 / 接线
+node scripts/test_ui_context_events.js              # 前端纯函数（实时 + 回放）
+```
+
 演示与自测：
 
 ```bash
-python scripts/demo_context.py                     # 四种策略（无需真实模型）
 python scripts/test_context_pipeline.py           # 单元断言（95 条）
 python scripts/test_e2e_context_pipeline.py       # 端到端（需服务 + 本地模型）
 ```
 
 > P2 服务端参数（`--kvmem-conversations N` / `--kvmem-sink-tokens` / SSD 分层）仍未改动，
 > 需要重启模型服务且占内存；多工作空间来回切导致命中下降时再考虑。
+
+### 回合内引导（Steering）：改口但不打废前缀
+
+Agent 正在跑时，输入框里再敲一句（或点输入框旁的「✎ 补充」按钮）会走 `POST /api/steer` 投进当前请求的邮箱，
+**不新建 `/api/chat`**（同会话互斥会 409，且两条流基于同一份历史各自生成会让
+前缀分叉）。模型在**下一个轮边界**看到这条引导 —— 不打断正在生成的 token 流，
+不中止已发起的工具调用，因此是「轮边界级实时」，不是 token 级抢占。
+
+缓存保证（这是本功能的设计前提，改动时别破）：
+
+- 引导只在 `work` **末尾 append** 一条 `role=user` 消息；L0 固定 system（含冻结 L3）、
+  L1 历史、本轮已生成轨迹逐位不动，KVMem 的 128-token 块全部仍可命中。新增引导的
+  代价与正常追加一条 user 消息等价，不会 0 命中、不污染其它会话。
+- 绝不进 L0 / `runtime_blocks` / tools schema / `tool_result.result`；`steering.*`
+  是纯服务端内部控制参数，不进任何提示词，因此改开关不影响 `compute_identity`。
+  排队回执走 HTTP 响应 + `steering_applied` SSE 旁路事件，只给前端看。
+- 消息 id 固定为 `<assistant_id>:steer:<seq>`：`compact_trace` 按发生顺序写进
+  `context.json`，下一轮 `merge_disk_trace` 按同一顺序补回，保证
+  「模型看见的顺序 == 磁盘顺序 == 下一轮重建顺序」。前端**不**把引导塞进本地
+  `messages`（擅自插入会让它漂到工具轨迹之前，制造额外一次分叉）。
+- 唯一例外：注入发生在第 0 轮（尚未发出任何 LLM 请求、没有 KV 可损失）时，
+  引导并进末尾那条入口 user，合并规则与 `normalize_message_sequence` 完全相同，
+  使本轮与下一轮重建结果逐 token 一致。
+
+限制：普通 chat 模式没有轮边界，服务端不注册邮箱、`/api/steer` 返回 404；
+`run_tasks` 子任务不继承引导（避免子任务前缀分叉）；长工具执行期间引导会排队，
+可配合停止按钮加速。引导若直到回合收尾都未生效，前端明确提示重发，且不落盘。
+
+配置在 `config.json` 顶层 `steering` 段（支持 `POST /api/config/reload` 热生效）：
+
+```json
+"steering": { "enabled": true, "max_pending": 8, "max_chars": 2000 }
+```
+
+自测：`python scripts/test_steering.py`（69 条，含前缀恒等 / 指纹不变 / 落盘顺序 /
+HTTP 路由冒烟 / stub agent 循环 / 静态红线）。
 
 ## 拆分成任务执行（plan-and-execute）
 
@@ -561,10 +694,10 @@ python scripts/test_run_tasks_advanced.py
 python scripts/test_run_tasks_e2e.py   # 默认连 8090，见脚本头部 BASE
 ```
 
-## Agent 工具（bash / code / run_tasks / websearch / webfetch / load_skill / MCP）
+## Agent 工具（bash / code / run_tasks / websearch / webfetch / search_history / schedule_task / memory / load_skill / MCP）
 
 除了纯对话，Agent 还能**动手做事**：开启工具后，大模型自己决定何时调用、把结果用于后续
-回答（ReAct 式 function calling，`app/agent_loop.py`）。六个内置工具 + MCP 覆盖各类需求：
+回答（ReAct 式 function calling，`app/agent_loop.py`）。九个内置工具 + MCP 覆盖各类需求：
 
 | 工具 | 能力 | 入口 |
 |---|---|---|
@@ -573,9 +706,18 @@ python scripts/test_run_tasks_e2e.py   # 默认连 8090，见脚本头部 BASE
 | `run_tasks` | 拆解复杂需求：自动并行 / 分批执行子任务（见上一节） | `app/agent_loop.py:run_subtasks` |
 | `websearch` | 联网取证：查最新资料、核实事实，只查网页不改本机文件 | `app/tools.py:run_websearch` |
 | `webfetch` | 打开具体网址读正文：HTML 转纯文本，与 websearch 组成「先搜链接 → 再读原文」 | `app/tools.py:run_webfetch` |
+| `search_history` | 跨工作空间检索历史会话（含已归档）：匹配会话名 / 归档摘要 / 消息正文，纯本地只读 | `app/tools.py:run_search_history` |
+| `schedule_task` | 管理定时任务（cron / 固定间隔）：到点向目标会话注入指令自动跑一轮 agent 回合 | `app/tools.py:run_schedule_task` + `app/scheduler.py` |
+| `memory` | 跨会话长期记忆：读写 `~/.dsone/memory/<topic>.md` 主题笔记（偏好 / 项目约定） | `app/tools.py:run_memory` |
 | `load_skill` | 按需列出 / 读取已安装技能的完整说明与附件（见「Skills」节） | `app/skills.py:call_tool` |
 | `mcp__<服务器>__<工具>` | 外部 MCP 工具（工具数少时直接挂载） | `app/mcp.py:call_tool` |
 | `mcp_tools` | 工具多时的**按需发现入口**：`list` / `describe` / `call` | `app/mcp.py:dispatch_discovery` |
+
+**工具轨迹治理（tool_history）**：本轮的工具调用轨迹以标准 function calling 协议
+（`assistant(tool_calls)` + `role=tool`）写回会话历史，让模型下一轮能看到「上轮跑了什么、
+stdout 是什么」；同时落盘即紧凑化（单条结果保留首尾 + 省略标记，全文指向
+`agent-history.json`）、只保留最近 2 轮完整结果、更早的占位化（`app/tool_history.py`，
+`context.tool_history` 段可调），避免历史膨胀打断前缀缓存。
 
 **执行模型：单一 shell 收敛（2026-11-15）**：启动时由 `tools.platform_profile()`
 判定一次平台剖面 —— Windows 用 Git Bash、Linux 用 `/bin/bash`（缺失回落 `/bin/sh`）——
@@ -654,11 +796,14 @@ JDK 8 / 11 / 19 / 21 均实测通过（含中文输出、package、args、file �
 | `run_tasks` | `tools.run_tasks.enabled`，默认 `true` | 卡片内「本会话启用」，**首次默认开** | Agent 自主判断能否拆分任务并执行（见上一节） |
 | `websearch` | `tools.websearch.enabled`，默认 `false`（联网，手动开） | 卡片内「本会话启用」 | 联网搜索并回喂标题 / 链接 / 摘要 |
 | `webfetch` | `tools.webfetch.enabled`，默认 `false`（联网，手动开） | 卡片内「本会话启用」 | 抓取具体网址并回喂页面正文（默认拒绝内网地址） |
+| `search_history` | `tools.search_history.enabled`，默认 `true` | 卡片内「本会话启用」 | 跨工作空间检索历史会话（纯本地只读） |
+| `schedule_task` | `tools.schedule_task.enabled`，默认 `true` | 卡片内「本会话启用」 | 管理定时任务（单工作空间上限 20 个） |
+| `memory` | `tools.memory.enabled`，默认 `true` | 卡片内「本会话启用」 | 跨会话长期记忆（`~/.dsone/memory/`） |
 | MCP | `mcp.enabled`，默认 `false`（会启动外部进程，手动开） | 「MCP 服务器」面板的「本会话启用」 | 按 `context_mode` 全量挂载或只挂 `mcp_tools` 元工具 |
 | Skills | `skills.enabled`，默认 `true`（只读本地技能文件） | 「Skills」面板的「本会话启用」 | 有已启用技能时只挂 `load_skill`（清单按需返回） |
 
 > 前端「Agent 工具」面板**动态**读取服务端 `/api/config` 的 `tools.*`：当前有
-> `bash` / `code` / `run_tasks` / `websearch` / `webfetch`，未知工具走通用标签兜底。需要新的
+> `bash` / `code` / `run_tasks` / `websearch` / `webfetch` / `search_history` / `schedule_task` / `memory`，未知工具走通用标签兜底。需要新的
 > 语言运行时时在 `code.runtimes` 加记录即可，不必新增工具、也不必改前端。
 
 任一标记 `drivesAgent` 的内置工具的本会话开关打开，`/api/chat` 就会带
@@ -821,7 +966,12 @@ stdout 完全有效、且 stderr 为空 —— 这不是整条命令失败。此
 | `job_kill_on_close` / `max_process_memory_mb` / `max_job_memory_mb` | Windows Job Object 保护：`SetInformationJobObject` 设 `KILL_ON_JOB_CLOSE`（关句柄即杀整树，超时/重启不留孤儿）与单进程 / 整命令内存上限（默认 4096 / 8192 MB，填 0 关闭）。超时与「用户停止」统一走 `kill_bash` 同源的 job 杀树路径 |
 | `network_policy` | bash 网络出口：`off` / `log`（库默认，只记审计）/ `ask`（本项目默认）/ `deny_private`。复用私网判定拦内网扫描与云元数据地址，`network_allow_loopback` 默认放行 127.0.0.1，`network_allow_hosts` 可加白名单。**这是命令字符串预检，不是防火墙** |
 | `env_mode` / `env_allow` / `env_deny` | 子进程环境变量：`inherit` 完全继承 / `filtered`（默认，剔除 `*KEY/*TOKEN/*PASSWORD/*SECRET/*AUTH*` 等）/ `minimal`（只留 PATH、HOME、代理等运行必需白名单） |
-| `max_rounds` | 单次请求**最多几次模型调用**（默认 8）。最后一轮禁用工具并追加收尾指令，让模型直接给最终答案 → 正常 `completed`；tool 结果里带 `rounds_left` 提醒剩余预算。极端情况下循环仍走满才做一次不带 tools 的总结调用，并在总结推送之后发 `agent_end(max_rounds)` |
+| `max_rounds` | 单次请求的**轮数保险丝**（默认 8）。不是 bash 执行次数——每轮可并发多条命令。只有「确认不再续期」的最后一轮才禁用工具并追加收尾指令 → 正常 `completed`；tool 结果里 `rounds_left` 按动态预算计算。循环真走满才做一次不带 tools 的总结调用，并在总结推送之后发 `agent_end(max_rounds)` |
+| `stall_enabled` / `stall_threshold` | 停滞检测总开关（默认 `true`）与连续无进展阈值（默认 3）。达到阈值时在**当轮 tool 结果**里注入换策略引导（`stall_hint`，原 `hint` 为空时一并填入）并给模型 `stall_streak`，同时发 `stall_warning` SSE 给人看；有进展立即清零 |
+| `stall_extension_rounds` / `stall_max_extensions` | 预算将尽且最近一轮有进展时自动追加的轮数（默认 8）与最多续期次数（默认 2），发 `budget_extended` 事件。`max_rounds < 10` 的显式小预算不自动扩（保证既有回归行为不变）；`stall_extension_rounds=0` 关闭续期 |
+| `stall_hard_block_repeat` | 默认 `true`：连续 `threshold+2` 轮无进展后，拦下与上一轮命令指纹完全相同的 `run_bash` / `run_code` 调用（返回带 `stall_blocked` 的结果，不执行、不产生副作用）；换写法 / 换工具不受影响。整轮全被拦且仍不换策略时提前收尾总结 |
+
+> **为什么要拆开**：早期把「总轮数」同时当保险丝和「卡住换方式」用，结果正常多步改动在第 20 轮被强制收尾，而模型反复跑同一条失败命令反而能安稳烧完预算。现在 `max_rounds` 只兜底防跑飞，「换方式」由 `app/stall.py` 的进展签名判定（命令归一化 + `ok`/输出指纹 + `file_diff` 改动 + 回合内引导）。所有新信号只进当轮 tool 结果字段与 SSE 旁路，**不改 L0 / L3 / tools schema / `compute_identity`**，历史会话的 KVMem 前缀命中不受影响；`agent_end(max_rounds)` 另带 `stalled` / `extensions_used` 供 UI 区分收尾原因。
 | `bash_path` | 可选，统一 shell 的 `bash.exe` 绝对路径**或 Git 安装目录**；留空自动探测（PATH / 注册表 InstallPath / 各盘常见布局）。找不到时明确降级 cmd.exe |
 | `powershell_path` | 可选，仅给 `command_type=powershell` 桥接用；留空走 PATH 探测 |
 | `python_path` | 可选，`python.exe` 路径**或 conda / venv 环境目录**，给 `command_type=python` 桥接与裸 `python` 别名替换用；留空用服务进程自身的 `sys.executable` |
@@ -906,21 +1056,32 @@ stdout 完全有效、且 stderr 为空 —— 这不是整条命令失败。此
 （`run_bash` / `run_code` / `run_tasks` / `websearch` / `webfetch` 的 schema）调模型 → 模型返回 `tool_calls`
 则按名分发执行（SSE 推送 `tool_call` / `tool_result` 事件）并把结果以 `role=tool`
 消息追加进上下文 → 继续下一轮，直到模型给出纯文本答案。`run_tasks` 单独按序执行，
-其余工具调用（多个 `run_bash` / `run_code` / `websearch` / `webfetch`）视为彼此独立、并发执行。轮数上限见
-`max_rounds`；可用「停止」随时中断（bash 另可用卡片上的「■ 停止」精确杀某条命令）。
+其余工具调用（多个 `run_bash` / `run_code` / `websearch` / `webfetch`）视为彼此独立、并发执行。轮数保险丝见 `max_rounds`（有进展自动续期），「卡住换方式」由 `stall_*` 停滞检测负责；可用「停止」随时中断（bash 另可用卡片上的「■ 停止」精确杀某条命令）。
 
 **全程流式**（`app/agent_loop.py` 的 `_stream_model_call`）：模型每生成一个 chunk 就实时
 推送 `delta` 事件——本地大模型生成慢（实测一段回答要几十秒），流式保证页面边生成边显示，
-不会长时间只有「执行中…」然后结果一次性出现。`tool_calls` 按 OpenAI 流式协议分片归集
-（首片带 id/name，后续只带参数片段），流结束后统一执行。
+不会长时间只有「执行中…」然后结果一次性出现。开启 thinking 时，模型返回的
+`reasoning_content` 同样逐片实时以 `reasoning` 事件推送（早期实现只收集、有工具调用
+就整段丢弃，导致工具轮看不到思考），前端边生成边往「💭 思考过程」折叠块里累加。
+`tool_calls` 按 OpenAI 流式协议分片归集（首片带 id/name，后续只带参数片段），流结束后
+统一执行。
 流式整体失败且未推送任何内容时，自动降级为非流式重试一次（服务端不支持「流式 + tools」
 组合时也会去掉 tools 重试）；已推送过半途失败则不重试，避免前端重复渲染。
 
-SSE 事件：`delta`（最终答案，流式分片）、`delta_retract`（工具轮的思考文本撤回：
-流式期间它按 delta 实时推送过，随后发此事件让前端搬进思考折叠块）、`reasoning`（非流式
-降级路径下的工具轮思考）、`tool_call` / `tool_result` / `tool_progress`（长命令心跳，
-每 5 秒推送已等待秒数，避免界面看似卡死）、`agent_end`（completed / max_rounds /
-stopped）、`assistant_id`（本轮助手消息 id）。
+SSE 事件：`delta`（最终答案，流式分片）、`reasoning`（thinking 开启时模型
+`reasoning_content` 的实时分片，前端渲染成「💭 思考过程」折叠块并写入
+`agent-history.json`）、`delta_retract`（工具轮的正文文本撤回：流式期间它按 `delta`
+实时推送过，随后发此事件让前端从答案气泡撤回、追加进同一思考块；非流式降级路径下
+这段正文直接以 `reasoning` 事件推送）、`tool_call` / `tool_result` / `tool_progress`
+（长命令心跳，每 5 秒推送已等待秒数，避免界面看似卡死）、`agent_end`（completed /
+max_rounds / stopped）、`assistant_id`（本轮助手消息 id）。
+
+**所有展示事件都额外带 `round`**（当前 Agent 轮号，从 1 起）：由 `_attach_round`
+在 sse 出口统一注入，是纯展示字段，不进 `messages` / `tools schema` /
+`compute_identity`，不影响 KV 前缀缓存。前端按轮号把「本轮思考」和「本轮工具
+卡片」装进同一个 `.trace-round` 容器，避免多轮时思考全堆在顶部、bash 全堆在
+下面无法对应（一次响应可含多个 `tool_calls`，所以是「一段思考 ↔ 一批工具」，
+不是严格 1:1）。
 
 **断开即停**：SSE 写失败（客户端刷新/关闭）会立即置位内部停止信号，生成循环下一轮
 检查时退出——不会再出现"页面关了、后端还在烧 token"。
@@ -929,7 +1090,10 @@ stopped）、`assistant_id`（本轮助手消息 id）。
 `websearch` 显示搜索关键词 / 命中条数 / 标题链接摘要，`webfetch` 显示网址 / 抓取字符数 / 页面正文，
 `run_tasks` 显示子任务清单；
 实时状态、默认折叠输出）与 **💭 思考过程折叠块**（工具轮中模型的 reasoning，
-默认折叠、摘要行显示已生成字数，点开看全文）。
+默认折叠、摘要行显示轮号与已生成字数，点开看全文）。两者**按轮分组渲染**：
+每轮一个 `.trace-round` 容器，形如「第 N 轮 → 💭 第 N 轮思考 → 该轮的
+bash 卡片」，依次往下排；父任务、并行子任务分栏、刷新回放走同一套分组逻辑。
+普通 chat / 旧服务端没有 `round` 时一律归一到第 1 轮，行为与旧版一致。
 
 ### Agent 痕迹（刷新不丢）
 
@@ -939,13 +1103,23 @@ stopped）、`assistant_id`（本轮助手消息 id）。
 
 ```json
 {"by_message": {"<assistant消息id>": {
-   "reasoning": "模型的思考过程…",
+   "reasoning": "模型的思考过程…（全轮合并，兼容旧前端）",
    "tools": [{"call_id": "...", "command": "ls -la", "ok": true,
               "exit_code": 0, "stdout": "...", "error": "",
+              "round": 1,
               "arguments": {"command": "ls -la"},
               "duration_ms": 1234, "at": "..."}],
+   "rounds": [{"round": 1, "reasoning": "第 1 轮思考…",
+               "tools": [{"call_id": "...", "command": "ls -la", "ok": true}]},
+              {"round": 2, "reasoning": "第 2 轮思考…", "tools": []}],
    "end_reason": "completed"}}}
 ```
+
+`rounds` 是按轮分组的**展示快照**（每次事件全量覆盖，不做累加），前端回放时
+据此把思考与工具卡片放回同一组；`reasoning` / `tools` 两个单字段继续保留，
+供旧前端与老会话使用。老会话没有 `rounds` 时前端退回「单块思考 + 平铺工具
+卡片」，不会报错也不会强行重排。整个文件只给人看，绝不回喂模型。
+
 
 刷新页面后 `selectWorkspace` 会拉取 `GET /api/agent_history?workspace=<path>`，
 按消息 id 把思考块与工具卡片原样回放（思考块默认收起，点开可看）。回放时搜索 /
@@ -973,6 +1147,36 @@ python scripts/test_unified_shell.py
 # 设置面板 CDP 冒烟（会点一次保存，把发现的运行时写进 ~/.dsone/config.json；
 # 跑之前给临时服务设 DSONE_USER_CONFIG_PATH 指向临时文件，避免污染真实配置）
 env -u HTTP_PROXY -u HTTPS_PROXY node scripts/test_ui_unified_shell.js
+```
+
+### 文件改动 diff 卡片（词级高亮 / 展开完整改动）
+
+红绿 diff 卡片始终走**独立 `file_diff` SSE 旁路**：不进 `tool_result.result`、
+不进 messages、不进 tools schema。前端一律 `textContent` 渲染（用户文件里出现
+`<script>` 也只当文本）。
+
+- **词级高亮**：成对 `-` / `+` 行先整行 token 化，再对 token 序列做 LCS，只把
+  变化的整 token 包进 `<mark>`。顺序必须是「先 token 化、后叠 mark」，否则
+  字符串 / 注释会被词级分段从中间切断。长行（>400 字符 / >120 token）自动
+  退回整行渲染，避免 O(n²) 卡顿。
+- **语法着色**：自写正则按后缀识别关键字 / 字符串 / 注释 / 数字 / 函数名，
+  无 CDN、无第三方库；未知后缀不着色。`tok-*` 的 span 在 `mark` 之内。
+- **展开完整改动**：被 `MAX_HUNK_LINES` / `MAX_DIFF_CHARS` 截断的卡片带一个
+  `full_key`，点按钮走 `GET /api/file_diff/full?key=...` 重算完整 diff（上限
+  4000 行 / 40 万字符）。原文只存在服务端进程内 LRU（64 条 / 30 分钟）：不写盘、
+  不进上下文，接口只认随机 key、不接受路径参数。**服务重启或超时后按钮会明确
+  显示「已过期」**，不会拿 `git HEAD` 冒充本轮的 before 快照（那是累计改动，
+  和卡片显示的「本轮改动」不是一回事）。老会话回放的 diffs 没有 `full_key`，
+  不显示无效按钮。
+
+自测：
+
+```bash
+python scripts/test_file_diff.py       # 后端缓存 / 完整重算 / 四处接线静态断言
+node scripts/test_ui_diff_render.js    # 前端渲染纯函数（无需浏览器）
+# 真实浏览器：先起 CHAT_PORT=8099 临时服务
+DSONE_UI_URL=http://127.0.0.1:8099 node scripts/test_ui_file_diff.js  # 老卡片回归
+DSONE_UI_URL=http://127.0.0.1:8099 node scripts/test_ui_diff_full.js  # 新功能
 ```
 
 ## MCP 服务器（外部工具接入）
@@ -1166,14 +1370,14 @@ python scripts/test_llm_log_e2e.py
 
 ## 逐条上下文控制与归档
 
-除了上面的「策略级」裁剪，还支持**逐条**控制每条消息是否发给模型，以及「整轮上下文归档」：
+除了上面的「管线级」裁剪，还支持**逐条**控制每条消息是否发给模型，以及「整轮上下文归档」：
 
 - **逐条「带入上下文」开关**：会话里每条 user / assistant 消息下方都有一个「带入上下文」
   勾选框（默认勾选）。取消勾选即把该条标记 `include_in_context=false` —— 它**仍然显示、
   仍然存档**，但下一轮对话不会把它发给模型。切换会即时写回 `context.json`（经 `/api/context`）。
-  后端 `apply_context_strategy` 按 `context.passthrough.exclude_mode` 处理这些标记：
-  默认 `annotate` 保留消息位置、把正文换成固定占位符并在 L3（冻结在 system 末尾）追加排除声明（前缀稳定，
-  正文不发给模型）；设为 `drop` 才按旧行为抽掉消息（会打断前缀，徽标提示）。
+  后端 `apply_context_strategy` 处理这些标记：保留消息位置、把正文换成固定占位符并在
+  L3（冻结在 system 末尾）追加排除声明（前缀稳定，正文不发给模型）；旧 `drop`（直接抽掉）
+  行为已移除（会打断前缀）。
   system 提示词始终保留，顶栏徽标会显示「已排除 N 条」。
 - **归档 / 清空**会同时删除本会话的 `context-summary.json`，避免冻结摘要分叉串到新对话。
 - **「清空上下文」按钮**（顶栏）：把**全部历史**标记为「不带入下次上下文」（保留显示与存档），
@@ -1184,6 +1388,30 @@ python scripts/test_llm_log_e2e.py
 - **context.json 结构**：写入时为对象形式
   `{ "session_id": "<uuid>", "created_at": "...", "messages": [...] }`，其中 `session_id`
   标识「当前这一轮对话上下文」，归档后新建文件会换一个新的；旧版（直接是消息数组）仍兼容读取。
+
+## 会话归档与历史检索
+
+注意与上面的「清空上下文」区分：这里归档的是**整个会话**，不是把当前上下文另存一份。
+
+- 会话行的 `📦` 归档后**从常规列表隐藏，但文件原样保留** —— `context.json` /
+  `agent-history.json` / 产物一个都不删，`.workspace.json` 只多写 `archived` /
+  `archived_at` / `summary` 三个字段。归档会话收在工作空间下的「📦 已归档」折叠分组
+  里（默认收起），点开可看摘要、`↩` 一键恢复。侧栏搜索同时匹配会话名与归档摘要，
+  命中归档会话时自动展开该分组；刷新页面也不会自动选中已归档会话。归档当前正在看的
+  会话时会自动切到最近的常规会话（没有就新建）。
+- **归档摘要不额外调用大模型**：`workspace.build_archive_summary()` 纯本地一次线性
+  扫描，取首条用户诉求（主题）、最近一条用户提问、最后一条有效助手结论，压成单行并
+  截断到 220 字符；半成品占位、`assistant(tool_calls)` 工具轮、`<think>` / 文本工具
+  调用残片、超长思考草稿都会被跳过。保留原文关键词而不做抽象改写，是因为摘要同时是
+  `search_history` 的检索字段。空会话不写摘要（不覆盖已有值）。
+- **模型怎么翻历史**：`search_history`（默认开启，纯本地只读、不联网、不改文件）按关键词
+  搜所有工作空间的全部会话，命中优先级为会话名 > 归档摘要 > 消息正文（前两者命中就
+  不读正文），结果按 `updated_at` 倒序，回带会话名、工作空间、`archived` 标记、摘要与
+  命中片段。归档与非归档会话一视同仁，用户问「以前聊过什么 / 之前那个结论」都能找回，
+  不必重做。服务端 `tools.search_history.enabled` 与本会话开关同时为 true 才挂载；
+  `max_results`（1~20）/ `max_snippet_chars`（40~500）可在「Agent 工具」面板调整。
+- 回归：`scripts/test_session_archive.py`（62 项，含 handler 直调、摘要、归档后检索、
+  文件保留、工具链接线与前后端静态断言），另有 8099 临时实例上的 HTTP / CDP 冒烟。
 
 ## API 一览
 
@@ -1196,15 +1424,23 @@ python scripts/test_llm_log_e2e.py
 | POST | `/api/projects` | 新建 / 打开工作空间 |
 | POST | `/api/context` | 写入/清空对话上下文（messages 含逐条 `include_in_context` 标记） |
 | POST | `/api/context/archive` | 归档当前上下文为 `context-history-<时间戳>.json` 并新建空上下文 |
+| POST | `/api/session/archive` | 归档会话：标记 `archived` + 生成本地抽取式摘要（不调模型），文件原样保留 |
+| POST | `/api/session/unarchive` | 取消归档：清除标记、恢复显示，保留摘要供检索 |
 | POST | `/api/save_product` | 保存文件产物 |
-| POST | `/api/chat` | SSE 流式对话（带 `use_tools:true` 且服务端有工具开启时走 Agent 工具调用循环：bash / code / run_tasks / websearch / webfetch / load_skill / MCP；`tool_states` 逐工具本会话状态与服务端总开关做 AND 后决定本轮挂载，`use_mcp` / `use_skills` 分别控制 MCP / Skills） |
+| POST | `/api/chat` | SSE 流式对话（带 `use_tools:true` 且服务端有工具开启时走 Agent 工具调用循环：bash / code / run_tasks / websearch / webfetch / search_history / schedule_task / memory / load_skill / MCP；`tool_states` 逐工具本会话状态与服务端总开关做 AND 后决定本轮挂载，`use_mcp` / `use_skills` 分别控制 MCP / Skills） |
 | POST | `/api/cancel` | 中断当前生成（对话或任务执行通用，可带 `task_index` 只停某一子任务） |
+| POST | `/api/steer` | 回合内引导：向进行中的 agent 回合邮箱投递补充指令（下一个工具轮边界注入） |
+| POST | `/api/steer` | 回合内引导：`{request_id, text}` 把追加指令投进在途 Agent 回合，轮边界生效；只作用于 `/api/chat` 的 Agent 模式（见下节） |
 | POST | `/api/bash/stop` | 按 `call_id` 终止某条 bash 命令（含 `nohup &` 后台化的常驻服务） |
 | GET  | `/api/bash/orphans` | 列出服务重启后遗留的 bash 进程登记（只列不杀，附 `alive` 判定） |
+| GET  | `/api/jobs` | 当前工作空间的定时任务列表（`<工作空间>/.dsone/jobs.json`）+ 运行状态 |
+| GET  | `/api/cli` | 读取外部 CLI 注册表（config.json 顶层 `cli` 段） |
+| POST | `/api/cli` | 保存 CLI 注册表（`enabled` + `items`）并热重载 |
 | POST | `/api/plan` | 把复杂需求拆分成任务清单（返回 JSON） |
 | POST | `/api/tasks` | SSE 逐任务执行（plan-and-execute） |
 | GET  | `/api/prompt` | 返回系统提示词（前端启动时拉取） |
 | GET  | `/api/agent_history?workspace=<path>` | 读取 Agent 痕迹（思考 + 工具轨迹），供刷新后按消息 id 回放 |
+| GET  | `/api/file_diff/full?key=<key>` | 取回被截断改动的完整 diff（服务端进程内原文缓存，纯 UI 旁路；只认随机 key，重启 / 超时返回 `expired`） |
 | GET  | `/api/config` | 返回模型默认配置 + 上下文策略 + 工具配置 + `mcp` / `skills` / `permissions` 配置 + 生效提示词 + `prompts_overridden` 标记 + `backend_profile` 与 `cache_profile`，外加 `config_path` / `config_source` / `load_error` 配置来源诊断 |
 | POST | `/api/config` | 写回部分 `tools` / `prompts`（白名单校验 + 原子写 `~/.dsone/config.json` + 热重载，返回最新配置与来源诊断） |
 | POST | `/api/config/reload` | 从磁盘重新加载生效配置（手改配置后免重启），不写文件；返回来源诊断 + 最新 `tools` / `prompts` |

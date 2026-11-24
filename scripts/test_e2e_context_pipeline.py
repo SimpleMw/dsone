@@ -6,8 +6,11 @@
     DSONE_UI_URL=http://127.0.0.1:8099 python scripts/test_e2e_context_pipeline.py
 
 验证点：
-  - /api/config 能识别后端能力档案（KVMem）
-  - /api/chat 的 context 事件回显 auto 解析结果 / profile / 身份指纹
+  - /api/config 能识别后端能力档案（KVMem；旧 fork 靠 /props 的 kvmem 字段，
+    新版 radiance-kvmem-server 靠 /v1/models 的 owned_by + capabilities，
+    断言只验结果与来源，不依赖某个具体字段是否出现）
+  - /api/chat 的 context 事件回显显式 passthrough / profile / 身份指纹
+    （auto 策略已移除，改用显式 strategy，不再依赖旧 auto 解析行为）
   - L3 冻结在 system 末尾且跨轮逐位一致、存盘历史不落 L3 文本
   - 同一前缀连发两轮，第二轮出现缓存命中
   - usage 事件带服务端 prefill / decode 速度（usage.perf）
@@ -90,9 +93,20 @@ try:
     sess = post_json("/api/sessions", {"project": proj["path"], "name": "e2e_ctx"})
     proj_path, sid, sfolder = proj["path"], sess["id"], sess["folder"]
 
+    # 后端档案：新版 radiance-kvmem-server 的 /props 已不带 kvmem 字段，
+    # 改由 /v1/models 的 owned_by=radiance + capabilities 识别；旧 fork 仍由
+    # /props 识别。这里验「结果 + 来源可追溯」，不写死任一字段名。
     cfg = get_json("/api/config")
-    check("/api/config 识别 KVMem", cfg["backend_profile"]["backend"], "kvmem")
-    check("/api/config 缓存语义", cfg["backend_profile"]["match_mode"], "retrieval")
+    bp = cfg["backend_profile"]
+    check("/api/config 识别 KVMem", bp["backend"], "kvmem")
+    check("/api/config 缓存语义", bp["match_mode"], "retrieval")
+    check("KVMem 进程内作用域", bp["scope"], "process")
+    check("KVMem 不需要 slot 亲和", bp["affinity_required"], False)
+    check("KVMem 建议完整历史", bp["recommended_strategy"], "passthrough")
+    ok("后端来源可追溯（props / props+models）",
+       bp.get("source") in ("props", "props+models"))
+    ok("后端识别理由非空", bool(bp.get("reason")))
+    ok("档案精简视图带置信度", bool(bp.get("confidence")))
 
     base = [
         {"id": "s0", "role": "system", "content": SYSTEM,
@@ -104,12 +118,13 @@ try:
     ]
     body = {"project": proj_path, "session": sid, "messages": base, "max_tokens": 8,
             "temperature": 0, "use_tools": False,
-            "context_config": {"strategy": "auto"}}
+            "context_config": {"strategy": "passthrough"}}
 
     ev1 = post_sse("/api/chat", body)
     c1 = one(ev1, "context")
-    check("auto 解析为完整历史", c1.get("strategy"), "passthrough")
-    check("回显请求策略 auto", c1.get("requested_strategy"), "auto")
+    check("显式 passthrough 完整历史", c1.get("strategy"), "passthrough")
+    check("回显请求策略 passthrough",
+          c1.get("requested_strategy"), "passthrough")
     check("回显后端档案", c1.get("profile", {}).get("backend"), "kvmem")
     ok("回显身份指纹", bool(c1.get("identity")))
     check("annotate 前缀稳定", c1.get("prefix_stable"), True)
@@ -189,7 +204,7 @@ try:
         "messages": base,
         "tasks": [{"title": "t1", "instruction": "只回复 OK", "group": 1}],
         "max_tokens": 8, "temperature": 0,
-        "context_config": {"strategy": "auto"},
+        "context_config": {"strategy": "passthrough"},
     })
     errs = [e for e in ev3 if e.get("type") == "error"]
     check("/api/tasks 无错误事件", len(errs), 0)

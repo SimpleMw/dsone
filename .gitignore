@@ -36,3 +36,14 @@ scripts/_*
 # 临时文件与本次修复的备份
 *.tmp
 .workbuddy/backup-*/
+# 代码备份 / 临时脚本 / 打包产物
+*.bak-*
+/.dsone_tmp_*.py
+/static/*.tar.gz
+# 本机辅助脚本 / 基准测试报告
+/.restart-dsone-helper.bat
+/scripts/bench_256k_report.json
+/scripts/bench_256k_clean_report.json
+/scripts/bench_256k_session_report.json
+/scripts/bench_256k_smoke.json
+/.tmp_*

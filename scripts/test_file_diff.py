@@ -205,6 +205,74 @@ def test_opaque_reasons():
         check("二进制无正文", snap2.get(str(binp), {}).get("text") is None)
 
 
+def test_full_diff():
+    """「展开完整改动」：原文缓存、完整重算、非法/过期 key、三种 status。"""
+    fd._full_cache.clear()
+
+    def snap(text):
+        return {"/tmp/full_demo.py": {"sig": (hash(text), len(text)),
+                                     "text": text, "why": ""}}
+
+    old = "\n".join(f"value_{i} = {i}" for i in range(200))
+    new = "\n".join(f"value_{i} = {i + 1000}  # changed" for i in range(200))
+    ch = fd.diff_snapshots(snap(old), snap(new), ["/tmp"])[0]
+    check("截断改动带 full_key", bool(ch.get("full_key")), ch.get("full_key"))
+    eq("卡片行数受 MAX_HUNK_LINES 限制", len(ch["lines"]), fd.MAX_HUNK_LINES)
+    full = fd.full_diff(ch["full_key"])
+    eq("完整 diff ok", full["ok"], True)
+    check("完整 diff 行数多于卡片", len(full["lines"]) > len(ch["lines"]),
+          f'{len(full["lines"])} vs {len(ch["lines"])}')
+    eq("完整 diff 不再截断", full["truncated"], False)
+    eq("完整 diff 统计 +N", full["added"], 200)
+    eq("完整 diff 统计 −N", full["removed"], 200)
+    check("完整 diff 含最后一行新内容",
+          any(r.get("s") == "value_199 = 1199  # changed" for r in full["lines"]))
+    check("完整 diff 带路径字段", bool(full.get("path")))
+
+    # 未截断的改动不占缓存；opaque（拿不到正文）也不能给无效的取回凭证
+    small = fd.diff_snapshots(snap("a = 1\n"), snap("a = 2\n"), ["/tmp"])[0]
+    eq("未截断改动不注册缓存", small.get("full_key"), None)
+    p = "/tmp/opaque.bin"
+    oc = fd.diff_snapshots(
+        {p: {"sig": (1, 1), "text": None, "why": "too_large"}},
+        {p: {"sig": (2, 2), "text": None, "why": "too_large"}}, ["/tmp"])[0]
+    eq("opaque 改动无 full_key", oc.get("full_key"), None)
+
+    # 新增 / 删除文件走 _whole_file_rows 的 unlimited 分支
+    added = fd.diff_snapshots({}, snap(old), ["/tmp"])[0]
+    eq("新增文件也带 full_key", bool(added.get("full_key")), True)
+    fa = fd.full_diff(added["full_key"])
+    eq("新增完整行数", len(fa["lines"]), 200)
+    eq("新增完整 +N", fa["added"], 200)
+    deleted = fd.diff_snapshots(snap(old), {}, ["/tmp"])[0]
+    fdel = fd.full_diff(deleted["full_key"])
+    eq("删除完整行数", len(fdel["lines"]), 200)
+    eq("删除完整 −N", fdel["removed"], 200)
+
+    # 接口只认随机 key，绝不接受路径
+    for bad in ("../etc/passwd", "/tmp/full_demo.py", "fd_x", "", None):
+        eq(f"非法 key {bad!r} 被拒", fd.full_diff(bad).get("error"), "bad_key")
+    eq("未知 key 报过期", fd.full_diff("fd_" + "0" * 24).get("error"), "expired")
+    with fd._full_lock:
+        fd._full_cache[ch["full_key"]]["ts"] -= fd.FULL_CACHE_TTL + 1
+    eq("超时 key 报过期", fd.full_diff(ch["full_key"]).get("error"), "expired")
+
+    for i in range(fd.FULL_CACHE_MAX + 10):
+        fd.register_full_diff("x", "y", "modified", f"p{i}")
+    check("缓存条数受上限约束", len(fd._full_cache) <= fd.FULL_CACHE_MAX,
+          len(fd._full_cache))
+
+    # 新增的 UI 字段不能改变并行子任务的去重指纹
+    fd._seen.clear()
+    c1 = {"path": "a", "status": "modified",
+          "lines": [{"t": "add", "s": "x"}]}
+    eq("去重首条保留", len(fd.claim_changes([c1])), 1)
+    eq("full_key 不破坏去重指纹",
+       len(fd.claim_changes([{**c1, "full_key": "fd_abc"}])), 0)
+    fd._seen.clear()
+    fd._full_cache.clear()
+
+
 def test_dedup():
     fd._seen.clear()
     change = {"path": "a.txt", "status": "modified", "added": 1, "removed": 1,
@@ -405,6 +473,22 @@ def test_wiring():
     check("后端记录 opaque_reason", '"opaque_reason"' in read("app/file_diff.py"))
     check("后端定点文件优先读", "priority=True" in read("app/file_diff.py"))
     check("file_diff 排除内部元数据", "INTERNAL_NAMES" in read("app/file_diff.py"))
+    # 「展开完整改动」四处接线：后端函数 + GET 路由 + 前端渲染 + 样式
+    check("server 引入 file_diff 模块",
+          "from . import llm_log, cache_profile, file_diff" in sv)
+    check("server 提供完整 diff 路由", '"/api/file_diff/full"' in sv)
+    check("后端注册完整 diff 原文",
+          "def register_full_diff" in read("app/file_diff.py"))
+    check("后端提供 full_diff 取回", "def full_diff" in read("app/file_diff.py"))
+    check("前端共用渲染管线", "function renderDiffLines" in js)
+    check("前端词级 mark", "diff-add-mark" in js)
+    check("前端语法着色", "function diffTokenRegex" in js)
+    check("前端展开按钮", '"展开完整改动"' in js)
+    check("前端展开只认 key",
+          '"/api/file_diff/full?key=" + encodeURIComponent' in js)
+    check("样式含词级 mark", "mark.diff-add-mark" in css)
+    check("样式含语法着色", ".tok-kw" in css)
+    check("样式含展开按钮", ".diff-more" in css)
 
 
 def main():
@@ -412,6 +496,7 @@ def main():
     test_snapshot()
     test_opaque_and_limits()
     test_opaque_reasons()
+    test_full_diff()
     test_dedup()
     test_external_paths()
     test_history()

@@ -88,6 +88,18 @@ def check(label, got, want):
     print(("PASS " if ok else "FAIL ") + label + f" = {got!r}" + ("" if ok else f"（期望 {want!r}）"))
 
 
+# 生产默认：关闭自动续写（AGENT_MAX_CONTINUE=0），只下 truncated 标记，
+# 由用户显式发送「继续」走标准 chat 路径。
+_default_continue = agent_loop.AGENT_MAX_CONTINUE
+check("默认关闭自动续写", _default_continue, 0)
+r0 = run_case("默认关闭时不续写", [("半句答案", "length", [])])
+check("默认关闭：只调用一次", r0["calls"], 1)
+check("默认关闭：truncated=True", r0["end"].get("truncated"), True)
+check("默认关闭：continue_rounds=0", r0["end"].get("continue_rounds"), 0)
+
+# 以下用例仍覆盖续写循环代码本身：显式把常量改回 3（生产默认 0，随时可恢复）。
+agent_loop.AGENT_MAX_CONTINUE = 3
+
 # 用例 1：三轮续写后仍被截断 → truncated=True, continue_rounds=3
 r1 = run_case("续写预算用尽仍截断", [
     ("答案甲", "length", []),
@@ -99,7 +111,8 @@ check("用例1 调用次数", r1["calls"], 4)
 check("用例1 答案拼接", r1["text"], "答案甲续1续2续3")
 check("用例1 truncated", r1["end"].get("truncated"), True)
 check("用例1 continue_rounds", r1["end"].get("continue_rounds"), 3)
-check("用例1 meta", r1["meta"], {"truncated": True, "continue_rounds": 3})
+check("用例1 meta", r1["meta"], {"truncated": True, "continue_rounds": 3,
+                                 "unfinished": False, "finish_reason": "length"})
 check("用例1 续写指令事件数", r1["cont_n"], 3)
 check("用例1 主调用带 tools", bool(r1["events"][0]["tools"]), True)
 check("用例1 续写不带 tools", all(not e["tools"] for e in r1["events"][1:]), True)
@@ -118,7 +131,8 @@ check("用例2 调用次数", r2["calls"], 3)
 check("用例2 答案拼接", r2["text"], "答案甲续1续2完。")
 check("用例2 truncated", r2["end"].get("truncated"), False)
 check("用例2 continue_rounds", r2["end"].get("continue_rounds"), 2)
-check("用例2 meta", r2["meta"], {"truncated": False, "continue_rounds": 2})
+check("用例2 meta", r2["meta"], {"truncated": False, "continue_rounds": 2,
+                                 "unfinished": False, "finish_reason": "length"})
 
 # 用例 3：未截断 → 不续写
 r3 = run_case("未截断不续写", [("完整答案", "stop", [])])

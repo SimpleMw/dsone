@@ -26,6 +26,8 @@ import threading
 import uuid
 from datetime import datetime
 
+from .llm import (UNFINISHED_ANSWER_PLACEHOLDER,
+                  content_text)  # 多模态 content 的纯文本抽取（判空 / 标题）
 from .config import (SESSIONS_DIRNAME, WS_DATA_DIRNAME, WS_REGISTRY_PATH,
                      PROJECTS_ROOT)
 
@@ -215,7 +217,7 @@ def persist_incoming_user(folder: str, messages: list,
     new_user = next(
         (m for m in reversed(messages)
          if isinstance(m, dict) and m.get("role") == "user"
-         and str(m.get("content") or "").strip()), None)
+         and content_text(m.get("content")).strip()), None)
     if not isinstance(new_user, dict) or not new_user.get("id"):
         return None
     mid = str(new_user["id"])
@@ -308,11 +310,24 @@ def save_agent_history(folder: str, message_id: str, entry: dict) -> None:
     写入 / 更新某条 assistant 消息的 Agent 痕迹。
 
     entry 支持的部分字段：
-        reasoning:  str          模型的思考过程文本（工具轮中产生）
-        tools:      list[dict]   工具调用轨迹（含 command / ok / 输出等）
+        reasoning:  str          模型的思考过程文本（工具轮中产生，全轮合并）
+        tools:      list[dict]   工具调用轨迹（含 command / ok / 输出等，全轮）
+        rounds:     list[dict]   按轮分组的痕迹 [{round, reasoning, tools}]；
+                                 前端据此把每段思考与它产生的那批工具卡片放一起。
+                                 旧会话没有该字段时前端退回单块 + 平铺渲染。
         diffs:      list[dict]   本轮 run_bash 造成的文件改动（红绿 diff 回放）
         end_reason: str          completed | max_rounds | stopped
-    同一 message_id 重复写入时合并覆盖（流式中途更新）。
+        context:    dict         上下文压缩事件（summary 分叉 / 兜底裁剪 / 窗口保护），
+                                 前端据此在消息上方回放「压缩发生时刻」的提示条
+        context_events: list[dict] 同一消息下累加的全部压缩事件（并行子任务各写
+                                 一次时不会互相覆盖）；前端优先按它回放
+        completion:    dict       本轮结束状态 {truncated, unfinished,
+                                 finish_reason, continue_rounds}；以前只走 SSE，
+                                 刷新后查不到哪一轮被 max_tokens 截断，现落盘
+                                 供回放提示与事后复盘（纯展示，不回喂模型）
+    同一 message_id 重复写入时合并覆盖（流式中途更新）。rounds 每次都是
+    调用方给出的完整快照，整体替换即可，不做逐轮累加。
+    context_events 例外：按事件 key 追加去重，保留一轮里发生的每一次压缩。
     """
     if not folder or not message_id:
         return
@@ -324,9 +339,29 @@ def save_agent_history(folder: str, message_id: str, entry: dict) -> None:
             obj = load_agent_history(folder)
             by_message = obj.setdefault("by_message", {})
             cur = by_message.get(message_id) or {}
-            for key in ("reasoning", "tools", "diffs", "end_reason"):
-                if entry.get(key) not in (None, "", [], ):
-                    cur[key] = entry[key]
+            for key in ("reasoning", "tools", "rounds", "diffs", "end_reason",
+                        "context", "context_events", "completion"):
+                val = entry.get(key)
+                if val in (None, "", []):
+                    continue
+                if key == "context_events" and isinstance(val, list):
+                    # 一轮里可能发生多次压缩（主 chat + 多个并行子任务），
+                    # 按事件 key 追加去重，避免后写覆盖先写、历史只剩最后一条。
+                    merged = list(cur.get(key) or [])
+                    seen = {str(e.get("key")) for e in merged
+                            if isinstance(e, dict) and e.get("key")}
+                    for e in val:
+                        if not isinstance(e, dict):
+                            continue
+                        ek = str(e.get("key") or "")
+                        if ek and ek in seen:
+                            continue
+                        merged.append(e)
+                        if ek:
+                            seen.add(ek)
+                    cur[key] = merged
+                else:
+                    cur[key] = val
             # 思考文本是流式累积的：新片段拼到末尾而不是覆盖
             if entry.get("reasoning_delta"):
                 cur["reasoning"] = (cur.get("reasoning") or "") + entry["reasoning_delta"]
@@ -620,6 +655,37 @@ def _session_folder(root: str, sid: str) -> str:
     return os.path.join(ws_sessions_dir(root), sid)
 
 
+def reveal_path(project_folder: str, sid: str | None = None) -> str | None:
+    """返回应在系统文件管理器中打开的目录，并在该目录上唤起资源管理器。
+
+    · 只传 project：打开工作空间根目录；
+    · 传 session：打开该会话文件夹（sessions/<sid>），并选中其元数据文件。
+    目录不存在时返回 None，不抛异常。
+    """
+    import subprocess
+    import sys
+    root = _project_path(project_folder)
+    if sid:
+        sf = _session_folder(root, sid)   # 非法 sid 会抛 ValueError
+        if not os.path.isdir(sf):
+            return None
+        target, select = sf, os.path.join(sf, ".workspace.json")
+    else:
+        if not os.path.isdir(root):
+            return None
+        target, select = root, None
+    if sys.platform == "win32":
+        if select:
+            subprocess.Popen(["explorer", "/select,", select])
+        else:
+            subprocess.Popen(["explorer", target])
+    elif sys.platform == "darwin":
+        subprocess.Popen(["open", target])
+    else:
+        subprocess.Popen(["xdg-open", target])
+    return target
+
+
 def _is_session_dir(sf: str) -> bool:
     return os.path.isdir(sf) and (os.path.isfile(os.path.join(sf, "context.json"))
                                   or os.path.isfile(_session_meta_path(sf)))
@@ -745,8 +811,8 @@ def _title_from_messages(obj: dict | None) -> str:
         return "新会话"
     msgs = obj.get("messages") or []
     for m in msgs:
-        if isinstance(m, dict) and m.get("role") == "user" and str(m.get("content") or "").strip():
-            return str(m["content"]).strip()[:30]
+        if isinstance(m, dict) and m.get("role") == "user" and content_text(m.get("content")).strip():
+            return content_text(m["content"]).strip()[:30]
     return "新会话"
 
 
@@ -774,6 +840,8 @@ def list_sessions(project_folder: str) -> list[dict]:
             "folder": sf,
             "created_at": meta.get("created_at") or (obj or {}).get("created_at"),
             "updated_at": meta.get("updated_at") or (obj or {}).get("updated_at"),
+            "archived": bool(meta.get("archived")),
+            "summary": meta.get("summary") or "",
             "message_count": len((obj or {}).get("messages") or []),
         })
     items.sort(key=lambda x: x.get("updated_at") or x.get("created_at") or "", reverse=True)
@@ -872,6 +940,115 @@ def delete_session(project_folder: str, sid: str) -> bool:
     if not _is_session_dir(sf):
         return False
     shutil.rmtree(sf, ignore_errors=True)
+    return True
+
+
+_ARCHIVE_SUMMARY_MAX = 220
+_ARCHIVE_DRAFT_MARKERS = ("<tool_call>", "<function_calls>", "<think>", "</think>")
+
+
+def _summary_clip(text: str, limit: int) -> str:
+    """压成单行并按字符截断（摘要只用于列表展示与关键词检索）。"""
+    s = re.sub(r"\s+", " ", (text or "").strip())
+    if not s:
+        return ""
+    return s[:limit] + ("…" if len(s) > limit else "")
+
+
+def build_archive_summary(obj: dict | None,
+                          max_chars: int = _ARCHIVE_SUMMARY_MAX) -> str:
+    """从会话上下文**抽取式**生成简短归档摘要：纯本地，不额外调用大模型。
+
+    长会话的 context.json 可能几十万字符，仅为写 200 字摘要再跑一遍模型很不
+    划算（用户 2026-11-21 明确提过这个顾虑）。这里只做一次线性扫描，取三类
+    信息密度最高的片段，并保留原文关键词——摘要同时也是 `search_history` 的
+    检索字段，改写成抽象概括反而会丢失可搜性：
+
+      * 首条用户消息：会话主题；
+      * 最近一条用户消息：聊到哪儿了；
+      * 最后一条「有效」助手回复：跳过占位、工具轮消息、超长思考草稿残片。
+
+    返回空字符串表示没有可总结的内容（调用方此时不要覆盖已有摘要）。
+    """
+    msgs = (obj or {}).get("messages") or []
+    if not isinstance(msgs, list):
+        return ""
+    users: list[str] = []
+    last_answer = ""
+    for m in msgs:
+        if not isinstance(m, dict):
+            continue
+        text = content_text(m.get("content")).strip()
+        if not text:
+            continue
+        role = m.get("role")
+        if role == "user":
+            users.append(text)
+        elif role == "assistant" and not m.get("tool_calls"):
+            if (text == UNFINISHED_ANSWER_PLACEHOLDER or len(text) > 4000
+                    or any(k in text for k in _ARCHIVE_DRAFT_MARKERS)):
+                continue
+            last_answer = text
+    seg: list[str] = []
+    if users:
+        seg.append("主题：" + _summary_clip(users[0], 70))
+        if len(users) > 1 and users[-1] != users[0]:
+            seg.append("近况：" + _summary_clip(users[-1], 45))
+    if last_answer:
+        seg.append("末答：" + _summary_clip(last_answer, 70))
+    if not seg:
+        return ""
+    seg.append(f"{len(msgs)} 条消息")
+    return _summary_clip("；".join(seg), max_chars)
+
+
+def archive_session(project_folder: str, sid: str, summary: str | None = None) -> bool:
+    """归档会话：在 .workspace.json 标记 archived / archived_at / summary，不移动文件。
+
+    归档后前端从常规列表隐藏（移入「已归档」分组）；文件原样保留，
+    可被 search_history 工具检索。summary 为 None 时不改动已有摘要。
+    """
+    if not valid_session_id(sid):
+        return False
+    root = _project_path(project_folder)
+    sf = _session_folder(root, sid)
+    if not _is_session_dir(sf):
+        return False
+    meta = _read_session_meta(sf) or {
+        "session_id": sid, "created_at": datetime.now().isoformat(timespec="seconds"),
+    }
+    meta["archived"] = True
+    meta["archived_at"] = datetime.now().isoformat(timespec="seconds")
+    if summary is not None:
+        meta["summary"] = summary
+    meta["updated_at"] = datetime.now().isoformat(timespec="seconds")
+    try:
+        _write_json(_session_meta_path(sf), meta)
+    except OSError:
+        return False
+    return True
+
+
+def unarchive_session(project_folder: str, sid: str) -> bool:
+    """取消归档：清除 archived / archived_at 标记（保留原 summary 供检索）。"""
+    if not valid_session_id(sid):
+        return False
+    root = _project_path(project_folder)
+    sf = _session_folder(root, sid)
+    if not _is_session_dir(sf):
+        return False
+    meta = _read_session_meta(sf)
+    if meta is None:
+        return False
+    if "archived" not in meta and "archived_at" not in meta:
+        return True    # 本就未归档，视为成功
+    meta.pop("archived", None)
+    meta.pop("archived_at", None)
+    meta["updated_at"] = datetime.now().isoformat(timespec="seconds")
+    try:
+        _write_json(_session_meta_path(sf), meta)
+    except OSError:
+        return False
     return True
 
 

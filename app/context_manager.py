@@ -21,13 +21,11 @@
   放那儿的长文本本身就进不了可复用前缀。
 
   L0/L1 一旦发出就永不改写（L3 是浅拷贝追加，不写回存盘历史）。这样换后端时
-  不需要重写策略，只要调整 L2 的触发阈值（见 app/cache_profile.py 的 auto 策略）。
+  不需要重写策略，只要调整 L2 的触发阈值。
 
-四种策略（config.json 的 context.strategy）：
+三种策略（config.json 的 context.strategy）：
   - passthrough（完整历史式，默认）：不裁剪、不摘要，L3 运行说明冻结于 L0。
     适用于带 KV 前缀缓存的后端；也是检索式后端（KVMem）的最优解。
-  - auto（自适应）：读后端能力档案决定本轮实际用 passthrough / summary /
-    truncate，并在 context 事件里回显选择理由；跨后端部署推荐。
   - truncate（固定前缀 + 尾部窗口）：保留 L0 之后最早的 keep_head_turns 条
     作为稳定锚，超出预算时只丢「中间段」，不再从最早消息开始丢。
   - summary（一次性冻结摘要分叉）：摘要生成后落盘冻结并固定分叉点，
@@ -38,9 +36,8 @@
   - 所有策略都保留 system 提示词在最前，不被裁剪或摘要。
   - 本模块只负责「算出来要发给模型哪些消息」，不修改调用方的原始历史
     （前端 / 存盘仍保留完整对话）。属于「拆给大模型」的瞬时处理。
-  - 「带入上下文」逐条开关默认改为 annotate：保留消息位置、把内容换成固定
-    占位符，并在 L3 冻结排除声明。抽掉消息会让角色序列错位、整条前缀报废，
-    因此只在显式配置 exclude_mode=drop 时才使用旧行为。
+  - 「带入上下文」逐条开关：保留消息位置、把内容换成固定占位符，并在 L3
+    冻结排除声明。抽掉消息会让角色序列错位、整条前缀报废，因此不做抽掉。
   - token 估算是启发式（CJK 感知），用于做预算；若需精确值可后续接入 tokenizer。
 """
 from __future__ import annotations
@@ -50,6 +47,7 @@ import json
 import re
 from typing import Any, Callable
 
+from .llm import content_text, _merge_content  # 多模态 content 的纯文本抽取 / 合并
 from .tool_history import (repair_tool_pairs, restore_legacy_argument_placeholders,
                            tool_rounds)
 
@@ -86,12 +84,27 @@ def estimate_tokens(text: str | None) -> int:
     return cjk_count + latin_tokens
 
 
+# 单张图片的 token 预算（固定值，不按 base64 长度计——那会把预算算爆）。
+# 常见视觉后端一张图约 1~2k token，取 1024 作为保守上限。
+IMAGE_TOKEN_BUDGET = 1024
+
+
 def _msg_tokens(message: dict[str, Any]) -> int:
     content = message.get("content")
-    if not isinstance(content, str):
-        # 非文本消息（如图片）无法估算，仅计结构开销
-        return _MSG_OVERHEAD
-    total = estimate_tokens(content) + _MSG_OVERHEAD
+    if isinstance(content, list):
+        # 多模态：文本片段正常估算，图片片段按固定预算计
+        total = _MSG_OVERHEAD
+        for p in content:
+            if isinstance(p, dict):
+                if p.get("type") == "image_url":
+                    total += IMAGE_TOKEN_BUDGET
+                else:
+                    total += estimate_tokens(str(p.get("text") or ""))
+    elif isinstance(content, str):
+        total = estimate_tokens(content) + _MSG_OVERHEAD
+    else:
+        # 其他非文本消息无法估算，仅计结构开销
+        total = _MSG_OVERHEAD
     # assistant(tool_calls) 的正文往往是空的，但 function.arguments 会原样
     # 进 chat template（写文件的 heredoc 可能几万字符）。只算 content 会严重
     # 低估预算，导致 guard / truncate 形同虚设。
@@ -118,16 +131,14 @@ def split_system(messages: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], 
 
 # ----------------------- 默认策略配置 -----------------------
 DEFAULT_CONTEXT_CONFIG: dict[str, Any] = {
-    # passthrough（完整历史/前缀缓存）| auto（按后端档案自适应）
-    # | truncate（固定前缀+尾部窗口）| summary（一次性冻结摘要分叉）
+    # 兼容旧配置：passthrough/summary 等价（阈值下完整历史、阈值上冻结摘要
+    # 分叉），truncate 为阈值上的压缩方式（固定前缀+尾部窗口）
     # 默认 passthrough：本机 5757 是检索式 KVMem，完整历史即最优；
-    # 换 llama.cpp / vLLM 等严格前缀后端时建议切 auto。
+    # 换 llama.cpp / vLLM 等严格前缀后端时建议切 summary。
     "strategy": "passthrough",
-    "passthrough": {
-        # annotate = 保留消息位置 + 固定占位 + 尾部排除声明（前缀稳定）
-        # drop     = 旧行为，直接抽掉消息（会打断前缀）
-        "exclude_mode": "annotate",
-    },
+    # 单一压缩阈值（token 数，原「内存安全阀」阈值）：历史达到该值即触发
+    # 压缩（方式由 strategy 决定）。0 = 不限制，只保留后端窗口硬上限保护。
+    "compression_threshold": 22000,
     "truncate": {
         "max_history_turns": 40,
         "max_history_tokens": 16000,
@@ -145,7 +156,6 @@ DEFAULT_CONTEXT_CONFIG: dict[str, Any] = {
         ),
         "summary_role": "system",
         "fallback_to_truncate": True,
-        "freeze": True,            # 摘要生成后冻结，不再每轮重算
     },
     # 工具结果跨轮历史的体积治理（详见 app/tool_history.py）
     "tool_history": {
@@ -187,8 +197,8 @@ def normalize_message_sequence(messages: list[dict[str, Any]]) -> list[dict[str,
         )
         if can_merge:
             prev = dict(prev)
-            prev["content"] = (str(prev.get("content") or "") + "\n\n"
-                               + str(m.get("content") or ""))
+            # 多模态 list content 用统一合并函数（图片不丢、str/list 混用安全）
+            prev["content"] = _merge_content(prev.get("content"), m.get("content"))
             merged_ids = list(prev.get("_merged_ids") or [])
             if m.get("id"):
                 merged_ids.append(m["id"])
@@ -344,63 +354,7 @@ def strategy_truncate(
     return out, info
 
 
-# ----------------------- 策略二：摘要压缩（旧行为，保留兼容） -----------------------
-def strategy_summary(
-    system: list[dict[str, Any]],
-    rest: list[dict[str, Any]],
-    cfg: dict[str, Any],
-    summarize_fn: Callable[[list[dict[str, Any]]], str] | None,
-) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-    """无状态摘要：每轮重新划分 old / recent 并重新调用模型生成摘要。
-
-    保留给 demo / 旧调用方与 freeze=False 的场景。生产路径应走
-    strategy_summary_frozen —— 本实现会让摘要文本每轮都变，前缀每轮失效。
-    """
-    trigger_turns = int(cfg.get("trigger_turns", 0) or 0)
-    trigger_tokens = int(cfg.get("trigger_tokens", 0) or 0)
-    keep_recent = int(cfg.get("keep_recent_turns", 0) or 0)
-    summary_role = cfg.get("summary_role", "system")
-
-    over_turns = trigger_turns > 0 and len(rest) > trigger_turns
-    over_tokens = trigger_tokens > 0 and count_tokens(rest) > trigger_tokens
-
-    info: dict[str, Any] = {
-        "strategy": "summary",
-        "original_turns": len(rest),
-        "managed_turns": len(rest),
-        "triggered": bool(over_turns or over_tokens),
-        "summarized": False,
-    }
-    if not (over_turns or over_tokens):
-        return list(rest), info
-
-    if keep_recent > 0 and len(rest) > keep_recent:
-        old = rest[:-keep_recent]
-        recent = rest[-keep_recent:]
-    else:
-        old = list(rest)
-        recent = []
-
-    if not old or summarize_fn is None:
-        return list(rest), info
-
-    summary_text = summarize_fn(old)
-    if not isinstance(summary_text, str) or not summary_text.strip():
-        return list(rest), info
-
-    summary_msg = {
-        "role": summary_role,
-        "content": "【历史对话摘要】\n" + summary_text.strip(),
-    }
-    new_rest = [summary_msg] + recent
-    info["summarized"] = True
-    info["compressed_turns"] = len(old)
-    info["managed_turns"] = len(new_rest)
-    info["summary_tokens"] = estimate_tokens(summary_msg["content"])
-    return new_rest, info
-
-
-# ----------------------- 策略三：一次性冻结摘要分叉 -----------------------
+# ----------------------- 策略二：一次性冻结摘要分叉 -----------------------
 def strategy_summary_frozen(
     rest: list[dict[str, Any]],
     cfg: dict[str, Any],
@@ -447,7 +401,7 @@ def strategy_summary_frozen(
         "summarized": False,
     }
 
-    # 与旧的 strategy_summary 保持一致：未超阈值时原样返回，绝不因为
+    # 与 truncate 策略一致：未超阈值时原样返回，绝不因为
     # 「还没有摘要」就对一段很短的历史强行生成首个分叉。
     need_fork = over_turns or over_tokens
     if need_fork and recent:
@@ -509,7 +463,7 @@ def apply_context_strategy(
         config:              上下文策略配置 dict（缺省 DEFAULT_CONTEXT_CONFIG）。
         summarize_fn:        摘要函数（仅 summary 策略需要）。
         profile:             后端能力档案（cache_profile.detect_profile 的返回值），
-                             auto 策略与「上下文硬上限保护」据此决策。
+                             「上下文硬上限保护」据此决策。
         identity:            计算身份指纹（compute_identity），只用于观测。
         summary_state:       冻结摘要状态（由调用方从会话目录读入）。
         save_summary_state:  冻结摘要状态持久化回调。
@@ -524,12 +478,10 @@ def apply_context_strategy(
     system, rest = split_system(messages)
     history_tokens = count_tokens(messages)
 
-    # auto / 硬上限保护：把「后端能不能装下这段历史」放在最前面裁决
+    # 硬上限保护：把「后端能不能装下这段历史」放在最前面裁决
     from .cache_profile import for_api, resolve_strategy  # 局部导入避免循环依赖
     strategy, reason, guard = resolve_strategy(
         cfg, profile, history_tokens=history_tokens, history_turns=len(rest))
-    if strategy not in ("passthrough", "truncate", "summary"):
-        strategy, reason = "passthrough", f"未知策略 {requested}，回退完整历史"
 
     # guard=True 时，裁剪预算必须按「后端真实窗口」算，而不是配置里固定的
     # max_history_tokens：n_ctx=4096 的后端上 guard 已触发，但 16000 的预算
@@ -544,14 +496,12 @@ def apply_context_strategy(
         cfg["truncate"] = trunc_cfg
 
     runtime_blocks: list[str] = []
-    exclude_mode = str((cfg.get("passthrough") or {}).get("exclude_mode")
-                       or "annotate")
     excluded = [m for m in messages
                 if isinstance(m, dict) and m.get("role") != "system"
                 and m.get("include_in_context", True) is False]
     excluded_count = len(excluded)
 
-    if strategy == "passthrough" and exclude_mode == "annotate":
+    if strategy == "passthrough":
         # 前缀缓存模式：完整历史原样下发，不裁剪、不摘要、不重排。
         # 「不带入上下文」改成固定占位（保留消息数量与角色序列）+ L3 冻结排除声明，
         # 不再抽掉中间消息——抽掉会让后续所有 token 错位，所有后端都全 miss。
@@ -574,42 +524,22 @@ def apply_context_strategy(
             "managed_turns": len(managed) - len(system),
             "dropped_turns": 0,
             "managed_tokens": count_tokens(managed),
-            # annotate 模式保留消息数量与角色序列，前缀结构仍然稳定；
-            # 只有 drop 模式抽掉消息才会让之后的 token 全部错位。
-            "prefix_stable": exclude_mode == "annotate" or excluded_count == 0,
+            # 排除消息保留位置与角色序列（固定占位），前缀结构仍然稳定。
+            "prefix_stable": True,
             "prefix_note": ("排除消息改为固定占位，消息序列不变"
                             if excluded_count else "system 与历史均为 append-only"),
             "note": "完整历史交给后端 KV 缓存，未裁剪/摘要",
         }
-        if excluded_count and exclude_mode == "annotate":
+        if excluded_count:
             info["note"] = "排除消息改为固定占位，前缀结构保持稳定"
     else:
-        # 旧行为 / 非 passthrough：按 include_in_context 逐条过滤
+        # 非 passthrough：按 include_in_context 逐条过滤后走摘要 / 裁剪
         active = [m for m in rest if m.get("include_in_context", True)]
-        if strategy == "passthrough":
-            # drop 模式仍然是 passthrough：只按开关过滤，不做任何裁剪/摘要。
-            # 之前会落进 truncate 分支静默裁掉中间段，info 却仍报 passthrough。
-            new_rest, info = list(active), {
-                "strategy": "passthrough",
-                "original_turns": len(rest),
-                "managed_turns": len(active),
-                "dropped_turns": 0,
-                "managed_tokens": count_tokens(active),
-                "prefix_stable": excluded_count == 0,
-                "prefix_note": ("drop 模式抽掉消息，后续 token 会整体错位"
-                                if excluded_count else "system 与历史均为 append-only"),
-                "note": "完整历史（已按「带入上下文」开关过滤）交给后端，未裁剪/摘要",
-            }
-        elif strategy == "summary":
+        if strategy == "summary":
             try:
-                if cfg.get("summary", {}).get("freeze", True) \
-                        and (summary_state is not None or save_summary_state is not None):
-                    new_rest, info = strategy_summary_frozen(
-                        active, cfg.get("summary", {}), summarize_fn,
-                        summary_state, save_summary_state)
-                else:
-                    new_rest, info = strategy_summary(
-                        system, active, cfg.get("summary", {}), summarize_fn)
+                new_rest, info = strategy_summary_frozen(
+                    active, cfg.get("summary", {}), summarize_fn,
+                    summary_state, save_summary_state)
             except Exception as exc:  # noqa: BLE001
                 if cfg.get("summary", {}).get("fallback_to_truncate", True):
                     new_rest, info = strategy_truncate(system, active,
@@ -647,7 +577,6 @@ def apply_context_strategy(
     info["original_total"] = len(messages)
     info["managed_total"] = len(managed)
     info["excluded"] = excluded_count
-    info["exclude_mode"] = exclude_mode
     info["runtime_blocks"] = runtime_blocks
     info["history_tokens"] = history_tokens
     return managed, info

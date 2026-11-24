@@ -18,7 +18,8 @@ import uuid
 from copy import deepcopy
 from typing import Any
 
-from .prompt import (BASH_TOOL_PROMPT, CODE_TOOL_PROMPT, SYSTEM_PROMPT,
+from .prompt import (BASH_TOOL_PROMPT, CODE_TOOL_PROMPT, MEMORY_TOOL_PROMPT,
+                     SCHEDULE_TASK_PROMPT, SYSTEM_PROMPT,
                      TASK_TOOL_PROMPT, WEBFETCH_TOOL_PROMPT,
                      WEBSEARCH_TOOL_PROMPT)
 from .mcp_config import (NAME_RE as _MCP_NAME_RE, infer_transport,
@@ -32,9 +33,15 @@ from .permissions import (DEFAULT_PERMISSIONS as _PERM_DEFAULTS,
 # 用 RLock：save_* 持锁后还要调用 reload_config()。
 _CONFIG_LOCK = threading.RLock()
 
-# HTTP 服务监听地址 / 端口（可用环境变量 CHAT_PORT 覆盖）
-HOST = "127.0.0.1"
+# HTTP 服务监听地址 / 端口（可用环境变量 CHAT_HOST / CHAT_PORT 覆盖）
+# 手机 / 其它设备访问：CHAT_HOST=0.0.0.0 监听局域网（务必同时设 CHAT_TOKEN，
+# 否则同网段任何人都能操作这台机器）；更安全的做法是走 Tailscale 等 VPN，保持 127.0.0.1。
+HOST = os.environ.get("CHAT_HOST", "127.0.0.1")
 PORT = int(os.environ.get("CHAT_PORT", "8080"))
+
+# 访问 token：设置后所有 /api/* 请求必须携带正确的 X-DSone-Token 头（或 ?token= 查询参数）。
+# 留空 = 不启用（仅建议 127.0.0.1 本地监听时使用）；非本地监听时 server 启动会给出警告。
+CHAT_TOKEN = os.environ.get("CHAT_TOKEN", "").strip()
 
 # 项目根目录（dsone/）
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -94,24 +101,35 @@ _DEFAULT_MODEL: dict[str, Any] = {
     "api_base": "http://127.0.0.1:5757/v1",
     "api_key": "sk-no-key-required",  # 本地服务无需真实 key
     # 是否关闭 qwen3 系 thinking 模型的思考输出（llama.cpp / vLLM 透传
-    # chat_template_kwargs）。关闭后 max_tokens 预算全用于正文，避免短回复
-    # 场景（任务执行 / 摘要）被思考耗光导致空回复；服务端不认该字段时自动降级重试。
+    # chat_template_kwargs）。这是「完全无配置文件」时的保守回退；实际生效值由
+    # config.json 覆盖（当前两份配置均为 false = 开启思考，思考内容实时推给前端
+    # 渲染成「💭 思考过程」折叠块）。内部辅助调用（摘要 512 / 规划 1024）经
+    # call_llm 强制关闭 thinking，见 llm._create_with_fallback 的
+    # force_disable_thinking；服务端不认该字段时自动降级重试。
+    # 注意：此值在 compute_identity 指纹内，改动会让历史会话下一轮 KV 全 miss 一次。
     "disable_thinking": True,
+    # 开启 thinking 时，单次请求允许模型最多用多少 token 思考（llama.cpp b9982+
+    # / KVMem fork 的逐请求 reasoning_budget_tokens）。思考与正文原本共用
+    # max_tokens，长工具循环里思考能膨胀到几万字符把预算吃光；限流后正文预算
+    # 独立，不再需要靠猜 max_tokens 或自动续写兜底。
+    # 这是**采样参数**、不进 chat template，也不在 compute_identity 指纹内，
+    # 因此改动不会打废 KV 前缀缓存。0 / 负数 = 不启用（回到旧行为）；
+    # 服务端不认该字段时 llm._create_with_fallback 会自动去掉重试。
+    "reasoning_budget_tokens": 3072,
 }
 
 # 上下文管理策略默认配置（详见 app/context_manager.py）
 _DEFAULT_CONTEXT: dict[str, Any] = {
-    # passthrough（完整历史/前缀缓存）| auto（按后端能力档案自适应）
-    # | truncate（固定前缀 + 尾部窗口）| summary（一次性冻结摘要分叉）
-    # 本机 5757 是 llama-kvmem-server（自带 128-token KV 块跨轮复用），
+    # 兼容旧配置：passthrough/summary 等价（阈值下完整历史、阈值上冻结摘要
+    # 分叉），truncate 为阈值上的压缩方式（固定前缀+尾部窗口）。
+    # 本机 5757 是 radiance-kvmem-server（自带 128-token KV 块跨轮复用），
     # 默认用 passthrough 把完整历史交给后端，避免裁剪打断公共前缀；
-    # 换 llama.cpp / vLLM 等严格前缀后端时把 strategy 改成 auto。
+    # 换 llama.cpp / vLLM 等严格前缀后端时把 strategy 改成 summary。
     "strategy": "passthrough",
-    "passthrough": {
-        # annotate = 排除消息改成固定占位 + 尾部声明（前缀稳定）
-        # drop     = 旧行为，直接抽掉消息（会打断前缀）
-        "exclude_mode": "annotate",
-    },
+    # 单一压缩阈值（token 数，原「内存安全阀」阈值）：历史达到该值即触发
+    # 压缩（方式由 strategy 决定），避免本机 KV 历史缓存撑爆内存。
+    # 0 = 不限制，只保留后端窗口硬上限保护。
+    "compression_threshold": 22000,
     "truncate": {
         "max_history_turns": 40,        # 历史条数最大值（非 system 消息），0 表示不限
         "max_history_tokens": 16000,    # 历史 token 最大值，0 表示不限
@@ -129,7 +147,6 @@ _DEFAULT_CONTEXT: dict[str, Any] = {
         ),
         "summary_role": "system",        # 摘要消息的角色：system | user
         "fallback_to_truncate": True,    # 摘要失败时是否回退到丢弃式
-        "freeze": True,                 # 摘要生成后冻结并固定分叉点，不再每轮重算
     },
     # 工具结果写回历史后的体积治理（详见 app/tool_history.py）
     "tool_history": {
@@ -145,6 +162,15 @@ _DEFAULT_CONTEXT: dict[str, Any] = {
 # 探测失败或 KVMem / llama.cpp 难以区分时，可在 config.json 的 cache_profile
 # 段写 {"backend": "...", "max_context": 32768, ...} 强制指定。
 _DEFAULT_CACHE_PROFILE: dict[str, Any] = {}
+
+# 回合内引导（Steering）：纯服务端内部控制参数。
+# 铁律：这一段**绝不注入 L0 / L3 / tools schema / 任何提示词**，
+# 因此开关变化不影响 compute_identity，也不会让历史会话前缀失效。
+_DEFAULT_STEERING: dict[str, Any] = {
+    "enabled": True,       # 是否允许在 agent 回合内投递引导
+    "max_pending": 8,      # 单回合同一时刻最多排队几条
+    "max_chars": 2000,     # 单条引导的最大字符数（超出截断，不报错）
+}
 
 # Agent 工具默认配置（详见 app/tools.py / app/agent_loop.py）
 # bash 工具默认关闭：开启后大模型可执行 shell 命令，请在知晓风险后手动打开。
@@ -165,7 +191,14 @@ _DEFAULT_TOOLS: dict[str, Any] = {
         "env_mode": "filtered",         # inherit / filtered / minimal
         "env_allow": [],                # env_mode 下额外保留的变量名
         "env_deny": [],                 # 额外剔除的变量名（支持 XXX* 前缀）
-        "max_rounds": 8,                # 单次请求最多几次模型调用；最后一轮禁用工具强制出结论
+        "max_rounds": 8,                # 单次请求的轮数保险丝；有进展时可按下面规则自动续期
+        # 停滞检测（2026-11-19）：把「卡住换方式」从「总轮数上限」里拆出来。
+        # 纯服务端参数，不进 L0 / L3 / tools schema / compute_identity。
+        "stall_enabled": True,            # 关掉即回到旧的纯倒计时行为
+        "stall_threshold": 3,             # 连续 N 轮无进展 → 回喂换策略引导
+        "stall_extension_rounds": 8,      # 预算将尽且有进展时每次追加的轮数（0 = 不续期）
+        "stall_max_extensions": 2,        # 最多续期几次
+        "stall_hard_block_repeat": True,  # 仍打转时拦下与上一轮完全相同的命令
         # 可选：启动期平台剖面 / 兼容桥接的内部兜底路径；留空 = 自动探测。
         # 这三个字段不在设置面板暴露输入框，需要指定时直接编辑 config.json；
         # Python / Java 等解释器统一在 tools.code.runtimes 里登记。
@@ -193,6 +226,14 @@ _DEFAULT_TOOLS: dict[str, Any] = {
     },
     # 代码执行（run_code）：运行时放在配置层，新增 Python / Java / Node 环境
     # 只加一条记录，不改 tools schema（也就是不改 compute_identity 指纹）。
+    "schedule_task": {
+        "enabled": True,               # 定时任务：到点向会话注入指令跑一轮 agent 回合
+        "max_jobs_per_workspace": 20,  # 单工作空间任务数上限
+    },
+    "memory": {
+        "enabled": True,               # 长期记忆：~/.dsone/memory/*.md
+        "max_content_chars": 20000,   # read/search 单次回喂模型的最大字符数
+    },
     "code": {
         "enabled": True,
         "timeout_seconds": 60,         # 单段代码超时（秒）
@@ -239,6 +280,14 @@ _DEFAULT_TOOLS: dict[str, Any] = {
         "allow_private": False,        # 是否允许抓取内网 / 本机地址（默认拒绝，防 SSRF）
         "verify_ssl": True,            # 校验 HTTPS 证书；仅在内网自签 / 代理证书环境临时关闭
     },
+    # 跨会话历史检索（search_history）：按关键词搜索所有工作空间的全部会话
+    # （含已归档），匹配会话名 / 归档摘要 / 消息正文。纯本地只读操作：
+    # 不改文件、不联网，默认开启。
+    "search_history": {
+        "enabled": True,               # 是否允许 Agent 调用 search_history
+        "max_results": 10,             # 单次搜索回喂的最大结果条数
+        "max_snippet_chars": 200,      # 命中片段回喂长度（字符）
+    },
 }
 
 # Claude Code 风格的文件系统权限（config.json 顶层 permissions 段）。
@@ -278,6 +327,17 @@ _DEFAULT_SKILLS: dict[str, Any] = {
     "max_content_chars": 20000,   # load_skill 单次回喂模型的最大字符数
 }
 
+# 外部 CLI 注册表（顶层 cli 段）：登记「本机装了哪些命令行工具」，与 mcp / skills
+# 同层但互不混入——mcp 段是 MCP server 专属，skills 目录是技能文件专属，
+# cli 段是 bash 路线 CLI 的专属登记处（agent 经 run_bash 直接调用，不包 MCP）。
+# 刻意保持薄：只放 command / description / 关联 skill / 风险级；命令树与参数细节
+# 一律写进关联的 SKILL.md（load_skill 按需加载），不进 config，避免双份维护。
+# 默认 enabled=true：登记本身只往 system prompt 注入几行清单，不执行任何命令。
+_DEFAULT_CLI: dict[str, Any] = {
+    "enabled": True,
+    "items": {},                   # name -> {command, description, skill, risk}
+}
+
 # 提示词默认配置（纯文本层，默认值定义在 app/prompt.py）。
 # 两层结构：config.json 的 prompts.* 为非空字符串时覆写，为空/缺失时回落
 # 下列代码默认值——「代码默认（永远兜底）+ config.json 覆写（前端可编辑）」。
@@ -290,6 +350,8 @@ _DEFAULT_PROMPTS: dict[str, str] = {
     "run_tasks_prompt": TASK_TOOL_PROMPT,  # run_tasks 拆分指南（启用拆分时追加）
     "websearch_tool_prompt": WEBSEARCH_TOOL_PROMPT,  # websearch 搜索指南（启用搜索时追加）
     "webfetch_tool_prompt": WEBFETCH_TOOL_PROMPT,   # webfetch 抓取指南（启用抓取时追加）
+    "schedule_task_prompt": SCHEDULE_TASK_PROMPT,   # schedule_task 定时任务指南（启用时追加）
+    "memory_tool_prompt": MEMORY_TOOL_PROMPT,       # memory 长期记忆指南（启用时追加）
     # 已删除 mcp_tool_prompt / skill_tool_prompt：两者早就不注入上下文，用法分别由
     # mcp_tools 元工具与各工具 schema、load_skill 的 description 承载。旧 config.json
     # 里残留的这两个键属于未知字段，读取时会被忽略，不再出现在面板 / 写入白名单。
@@ -424,9 +486,18 @@ MCP_CONFIG: dict[str, Any] = _build_mcp_config(_APP_CONFIG.get("mcp", {}))
 SKILLS_CONFIG: dict[str, Any] = _deep_merge(_DEFAULT_SKILLS,
                                             _APP_CONFIG.get("skills", {}))
 
+
+# 外部 CLI 注册表（顶层 cli 段；用法清单注入 system prompt，见 app/tools.py）
+CLI_CONFIG: dict[str, Any] = _deep_merge(_DEFAULT_CLI,
+                                         _APP_CONFIG.get("cli", {}))
+
 # 文件系统权限（顶层 permissions 段；判定逻辑在 app/permissions.py）
 PERMISSIONS_CONFIG: dict[str, Any] = _deep_merge(
     _DEFAULT_PERMISSIONS, _APP_CONFIG.get("permissions", {}))
+
+# 回合内引导（顶层 steering 段；邮箱实现在 app/steering.py）
+STEERING_CONFIG: dict[str, Any] = _deep_merge(
+    _DEFAULT_STEERING, _APP_CONFIG.get("steering", {}))
 
 
 def reload_config() -> None:
@@ -452,8 +523,11 @@ def _reload_config_unlocked() -> None:
                               _APP_CONFIG.get("cache_profile", {}))
     new_mcp = _build_mcp_config(_APP_CONFIG.get("mcp", {}))
     new_skills = _deep_merge(_DEFAULT_SKILLS, _APP_CONFIG.get("skills", {}))
+    new_cli = _deep_merge(_DEFAULT_CLI, _APP_CONFIG.get("cli", {}))
     new_permissions = _deep_merge(_DEFAULT_PERMISSIONS,
                                   _APP_CONFIG.get("permissions", {}))
+    new_steering = _deep_merge(_DEFAULT_STEERING,
+                               _APP_CONFIG.get("steering", {}))
     DEFAULT_CONFIG.clear(); DEFAULT_CONFIG.update(new_model)
     CONTEXT_CONFIG.clear(); CONTEXT_CONFIG.update(new_context)
     TOOLS_CONFIG.clear(); TOOLS_CONFIG.update(new_tools)
@@ -461,7 +535,9 @@ def _reload_config_unlocked() -> None:
     CACHE_PROFILE_CONFIG.clear(); CACHE_PROFILE_CONFIG.update(new_profile)
     MCP_CONFIG.clear(); MCP_CONFIG.update(new_mcp)
     SKILLS_CONFIG.clear(); SKILLS_CONFIG.update(new_skills)
+    CLI_CONFIG.clear(); CLI_CONFIG.update(new_cli)
     PERMISSIONS_CONFIG.clear(); PERMISSIONS_CONFIG.update(new_permissions)
+    STEERING_CONFIG.clear(); STEERING_CONFIG.update(new_steering)
     # 配置变了（尤其 api_base / 模型）必须让探测缓存失效
     from . import cache_profile, mcp
     cache_profile.invalidate()
@@ -499,9 +575,23 @@ def get_skills_config() -> dict[str, Any]:
     return deepcopy(SKILLS_CONFIG)
 
 
+def get_cli_config() -> dict[str, Any]:
+    """返回当前外部 CLI 注册表（副本）。"""
+    return deepcopy(CLI_CONFIG)
+
+
 def get_permissions_config() -> dict[str, Any]:
     """返回当前生效的文件系统权限配置（副本）。"""
     return deepcopy(PERMISSIONS_CONFIG)
+
+
+def get_steering_config() -> dict[str, Any]:
+    """返回回合内引导配置（副本）。
+
+    每次 /api/steer 都重新读，保证 POST /api/config/reload 后热生效；
+    读的是副本，调用方原地改不会污染全局单例。
+    """
+    return deepcopy(STEERING_CONFIG)
 
 
 def get_prompts_overridden() -> dict[str, bool]:
@@ -536,6 +626,11 @@ _TOOL_FIELD_SCHEMA: dict[str, dict[str, tuple[str, tuple[int, int] | tuple[str, 
         "env_allow": ("list_str", None),
         "env_deny": ("list_str", None),
         "max_rounds": ("int", (1, 100)),
+        "stall_enabled": ("bool", None),
+        "stall_threshold": ("int", (1, 20)),
+        "stall_extension_rounds": ("int", (0, 32)),
+        "stall_max_extensions": ("int", (0, 8)),
+        "stall_hard_block_repeat": ("bool", None),
         "bash_path": ("str", None),
         "powershell_path": ("str", None),
         "python_path": ("str", None),
@@ -573,6 +668,12 @@ _TOOL_FIELD_SCHEMA: dict[str, dict[str, tuple[str, tuple[int, int] | tuple[str, 
         "max_redirects": ("int", (0, 10)),
         "allow_private": ("bool", None),
         "verify_ssl": ("bool", None),
+    },
+    # 跨会话历史检索：纯本地只读，参数钳制与 run_search_history 保持一致。
+    "search_history": {
+        "enabled": ("bool", None),
+        "max_results": ("int", (1, 20)),
+        "max_snippet_chars": ("int", (40, 500)),
     },
 }
 
@@ -1028,6 +1129,88 @@ def _save_mcp_config_unlocked(partial: dict) -> tuple[bool, str]:
     if not _write_config_json(base):
         return False, "写入 ~/.dsone/config.json 失败（请检查目录权限）"
     reload_config()   # 内部会 mcp.invalidate()，按指纹断掉变更过的连接
+    return True, ""
+
+
+# ===================== CLI 注册表写入（顶层 cli 段持久化） =====================
+# 与 mcp / skills 同理：items 是嵌套对象，不进 save_tools_config 的扁平字段白名单。
+# 字段白名单 + 范围钳制；命令树 / 参数细节不在此维护（写进关联 SKILL.md）。
+_CLI_ITEM_FIELDS = {
+    "command": "str",            # 必填：可执行命令（如 lark-cli、gh、rg）
+    "description": "str",        # 必填：一句话用途（进 system prompt 清单）
+    "skill": "str",              # 可选：关联技能名（load_skill 按需加载用法）
+    "risk": "enum",              # read（只读，默认）/ write（有副作用，执行前需确认）
+}
+
+
+def _coerce_cli_item(name: str, raw: Any) -> tuple[dict, str]:
+    if not isinstance(raw, dict):
+        return {}, f"cli.items.{name} 必须是对象"
+    item: dict[str, Any] = {}
+    for key, val in raw.items():
+        kind = _CLI_ITEM_FIELDS.get(key)
+        if not kind:
+            return {}, f"cli.items.{name} 含未知字段：{key}"
+        if kind == "enum":
+            val = str(val or "read").strip().lower()
+            if val not in ("read", "write"):
+                return {}, f"cli.items.{name}.risk 只能是 read / write"
+        else:
+            val = str(val or "").strip()
+        item[key] = val
+    if not item.get("command"):
+        return {}, f"cli.items.{name} 缺少 command"
+    if not item.get("description"):
+        return {}, f"cli.items.{name} 缺少 description"
+    item.setdefault("risk", "read")
+    return item, ""
+
+
+def save_cli_config(partial: dict) -> tuple[bool, str]:
+    """保存外部 CLI 注册表（读-改-写-重载整段持锁，避免并发保存丢失更新）。"""
+    with _CONFIG_LOCK:
+        return _save_cli_config_unlocked(partial)
+
+
+def _save_cli_config_unlocked(partial: dict) -> tuple[bool, str]:
+    """把提交的 cli 段写入用户级配置并热重载。返回 (ok, error)。
+
+    partial 支持：enabled（bool）/ items（name -> {command, description, skill, risk}）。
+    items 整体替换（注册表条目少，无局部合并的必要）。
+    """
+    if not isinstance(partial, dict):
+        return False, "cli 配置必须是对象"
+    for key in partial:
+        if key not in ("enabled", "items"):
+            return False, f"未知 cli 配置字段：{key}"
+    base = _read_raw_config()
+    if base is None:
+        return False, "生效配置解析失败，已保留原文件未修改（详见服务端日志）"
+    cur = dict(base.get("cli") or {})
+    enabled = partial.get("enabled", cur.get("enabled", True))
+    if not isinstance(enabled, bool):
+        return False, "cli.enabled 必须是布尔值"
+    if "items" in partial:
+        raw_items = partial["items"]
+        if not isinstance(raw_items, dict):
+            return False, "cli.items 必须是对象"
+        if len(raw_items) > 32:
+            return False, "CLI 条目上限 32 个"
+        items: dict[str, Any] = {}
+        for name, raw in raw_items.items():
+            name = str(name or "").strip()
+            if not name:
+                return False, "cli.items 的键不能为空"
+            item, err = _coerce_cli_item(name, raw)
+            if err:
+                return False, err
+            items[name] = item
+    else:
+        items = dict(cur.get("items") or {})
+    base["cli"] = {"enabled": enabled, "items": items}
+    if not _write_config_json(base):
+        return False, "写入 ~/.dsone/config.json 失败（请检查目录权限）"
+    reload_config()
     return True, ""
 
 

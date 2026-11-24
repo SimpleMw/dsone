@@ -35,6 +35,23 @@ _LOCK = threading.Lock()
 
 _TIMEOUT = 1.2  # 单个探测请求的超时（秒）；宁可降级也不能让对话卡住
 
+# 长会话内存安全阀：KVMem / Radiance 这类后端把历史 KV 块换出到主机 RAM，
+# 完整历史逐轮递增时，每轮 SESSION_FORK + PREFIX_CAPTURE 会让「历史缓存」
+# 只增不减。2026-11-19 实测：65535 逻辑窗口下历史到 38932 token 时，
+# 12 GiB 的 RAM 历史缓存已占 10.41 GiB，加上每轮约 4.7 GiB 临时分配，
+# 把 16 GB 内存的机器撑到提交 20 GB，后端 0xc0000409 崩溃。
+# 旧 auto 策略的阈值是 0.6×窗口 + trigger_turns/trigger_tokens；这里按两道
+# 约束取小值：相对窗口 0.35、以及估算口径的绝对上限 22000 token。
+# 取绝对上限的原因：内存占用只跟历史长度线性相关，跟窗口无关；模板默认
+# Context=262144，纯按比例会算出 9 万 token 的阈值，等于没有保护。
+# 口径换算：dsone 的 count_tokens 是低估估算（实测同一段历史估算 26223，
+# 后端真实 prompt 38932，约 1.48×），22000 估算约对应后端 3.2 万 token，
+# 此时 RAM 历史缓存约 8~9 GiB / 12 GiB，还有一轮以上的余量。
+# 可在 context_config 里传 memory_guard_ratio=0 关闭，或用
+# memory_guard_ratio / memory_guard_tokens 自定义两道阈值。
+MEMORY_GUARD_RATIO = 0.35
+MEMORY_GUARD_TOKENS = 22000
+
 
 def _root_of(api_base: str) -> str:
     """把 .../v1 形式的 api_base 还原成服务根地址。"""
@@ -60,6 +77,36 @@ def _has(url: str) -> bool:
         return True
     except Exception:  # noqa: BLE001
         return False
+
+
+def _models_payload(api_base: str, root: str) -> dict | None:
+    """拉 /v1/models 并返回首条模型记录；任何异常都返回 None。"""
+    base = (api_base or "").rstrip("/")
+    if not base.endswith("/v1"):     # api_base 没写 /v1 时按服务根补上
+        base = root.rstrip("/") + "/v1"
+    try:
+        models = _http_json(base + "/models")
+    except Exception:  # noqa: BLE001
+        return None
+    data = models.get("data") if isinstance(models, dict) else None
+    if isinstance(data, list) and data and isinstance(data[0], dict):
+        return data[0]
+    return None
+
+
+def _is_radiance_kvmem(entry: dict | None) -> bool:
+    """新版 radiance-kvmem-server 的 /props 不再暴露 kvmem 字段。
+
+    实测（2026-11-21，radiance 1.17.0）：/props 顶层与全文都没有 kvmem，
+    /props.kvmem 与 /kvmem 均 404，/metrics 也无相关指标；只有 /v1/models
+    带该 fork 的专有扩展 —— owned_by="radiance" + capabilities 字典。
+    两个条件同时成立才认定，避免把标准 llama.cpp / 别的 radiance 构建误判。
+    """
+    if not isinstance(entry, dict):
+        return False
+    owned = str(entry.get("owned_by") or "").strip().lower()
+    caps = entry.get("capabilities")
+    return owned == "radiance" and isinstance(caps, dict) and bool(caps)
 
 
 def _base_profile() -> dict[str, Any]:
@@ -98,12 +145,24 @@ def _from_deepseek(p: dict, host: str) -> dict:
     return p
 
 
-def _from_llamacpp(p: dict, props: dict) -> dict:
-    """llama.cpp 系（含 KVMem fork）：/props 是它们共有的能力端点。"""
-    is_kvmem = "kvmem" in props
+def _from_llamacpp(p: dict, props: dict, *, kvmem_via: str = "") -> dict:
+    """llama.cpp 系（含 KVMem fork）：/props 是它们共有的能力端点。
+
+    kvmem_via="models" 表示新版 radiance-kvmem-server 由 /v1/models 的
+    owned_by=radiance + capabilities 判定，/props 里已无 kvmem 字段；
+    旧 fork 仍按 "/props 含 kvmem 字段" 判定，两者共用同一份档案。
+    """
+    is_kvmem = ("kvmem" in props) or kvmem_via == "models"
     gen = props.get("default_generation_settings") or {}
     n_ctx = gen.get("n_ctx") or props.get("n_ctx")
     slots = props.get("total_slots")
+    if kvmem_via == "models":
+        reason = ("/v1/models 的 owned_by=radiance + capabilities：新版 KVMem "
+                  "fork，检索式 KV 块复用（/props 不再暴露 kvmem 字段）")
+    elif is_kvmem:
+        reason = "/props 含 kvmem 字段：检索式 KV 块复用，进程内 RAM/SSD 分层"
+    else:
+        reason = "/props 为标准 llama.cpp：slot 级严格前缀，缓存随 slot 轮换失效"
     p.update({
         "backend": "kvmem" if is_kvmem else "llama.cpp",
         "label": "llama-kvmem-server" if is_kvmem else "llama.cpp llama-server",
@@ -115,10 +174,8 @@ def _from_llamacpp(p: dict, props: dict) -> dict:
         "hit_fields": ["usage.prompt_cache_hit_tokens", "timings.cache_n",
                        "slots.n_prompt_tokens_cache"],
         "confidence": "high",
-        "source": "props",
-        "reason": ("/props 含 kvmem 字段：检索式 KV 块复用，进程内 RAM/SSD 分层"
-                   if is_kvmem else
-                   "/props 为标准 llama.cpp：slot 级严格前缀，缓存随 slot 轮换失效"),
+        "source": "props+models" if kvmem_via == "models" else "props",
+        "reason": reason,
         "recommended_strategy": "passthrough" if is_kvmem else "summary",
     })
     return p
@@ -155,11 +212,16 @@ def probe_backend(api_base: str, model_id: str = "") -> dict[str, Any]:
     if "deepseek.com" in host:
         return _from_deepseek(p, host)
 
-    # 2) llama.cpp 系：/props（KVMem fork 会多一个 kvmem 字段）
+    # 2) llama.cpp 系：/props 是共有端点。新版 radiance-kvmem-server 不再
+    #    往 /props 写 kvmem 字段，需再用 /v1/models 的专有字段确认一次。
     try:
         props = _http_json(root + "/props")
         if isinstance(props, dict) and props:
-            return _from_llamacpp(p, props)
+            via = ""
+            if "kvmem" not in props and _is_radiance_kvmem(
+                    _models_payload(api_base or "", root)):
+                via = "models"
+            return _from_llamacpp(p, props, kvmem_via=via)
     except Exception:  # noqa: BLE001
         pass
 
@@ -190,28 +252,22 @@ def probe_backend(api_base: str, model_id: str = "") -> dict[str, Any]:
         pass
 
     # 5) /v1/models 的 owned_by 兜底：vLLM / LM Studio / 其它 OpenAI 兼容服务
-    try:
-        models = _http_json((api_base or root).rstrip("/") + "/models")
-        data = models.get("data") if isinstance(models, dict) else None
-        owned = ""
-        if isinstance(data, list) and data and isinstance(data[0], dict):
-            owned = str(data[0].get("owned_by") or "")
-        low = owned.lower()
-        if "vllm" in low or "sglang" in low:
-            return _from_vllm(p, owned)
-        if "lmstudio" in low or "lm studio" in low:
-            p.update({
-                "backend": "lmstudio", "label": "LM Studio",
-                "match_mode": "slot_prefix", "scope": "slot",
-                "max_context": None, "total_slots": None,
-                "affinity_required": True, "hit_fields": ["timings.prompt_n"],
-                "confidence": "medium", "source": "models",
-                "reason": "LM Studio 基于 llama.cpp；命中字段通常缺失，观测会降级",
-                "recommended_strategy": "summary",
-            })
-            return p
-    except Exception:  # noqa: BLE001
-        pass
+    entry = _models_payload(api_base or "", root)
+    owned = str(entry.get("owned_by") or "") if entry else ""
+    low = owned.lower()
+    if "vllm" in low or "sglang" in low:
+        return _from_vllm(p, owned)
+    if "lmstudio" in low or "lm studio" in low:
+        p.update({
+            "backend": "lmstudio", "label": "LM Studio",
+            "match_mode": "slot_prefix", "scope": "slot",
+            "max_context": None, "total_slots": None,
+            "affinity_required": True, "hit_fields": ["timings.prompt_n"],
+            "confidence": "medium", "source": "models",
+            "reason": "LM Studio 基于 llama.cpp；命中字段通常缺失，观测会降级",
+            "recommended_strategy": "summary",
+        })
+        return p
 
     return p
 
@@ -247,20 +303,17 @@ def invalidate() -> None:
 def resolve_strategy(config: dict | None, profile: dict | None,
                      *, history_tokens: int = 0,
                      history_turns: int = 0) -> tuple[str, str, bool]:
-    """按后端档案解析本轮实际使用的策略。
+    """解析本轮实际使用的策略（显式配置直通；auto 已移除）。
 
     返回 (strategy, reason, guard)：
-      - guard=True 表示触发了「上下文硬上限保护」，无视用户选的策略强制裁剪。
+      - guard=True 表示触发了强制保护，无视用户/前端选的策略：
+        「窗口硬上限」→ truncate；「压缩阈值」（compression_threshold，
+        原长会话内存安全阀）→ 按用户 strategy 压缩（summary / truncate）。
     """
     cfg = config or {}
     chosen = str(cfg.get("strategy") or "passthrough")
     p = profile or {}
-    backend = p.get("backend") or "unknown"
-    match_mode = p.get("match_mode") or "strict_prefix"
     max_ctx = p.get("max_context")
-    summary_cfg = cfg.get("summary") or {}
-    trigger_tokens = int(summary_cfg.get("trigger_tokens") or 0)
-    trigger_turns = int(summary_cfg.get("trigger_turns") or 0)
 
     # 硬上限保护放在最前面：无论用户选了哪种策略（包括显式 passthrough），
     # 都不能把超过后端窗口的历史原样发过去——vLLM / llama.cpp 会直接 400。
@@ -270,24 +323,43 @@ def resolve_strategy(config: dict | None, profile: dict | None,
             return "truncate", (f"上下文已达后端窗口上限（{history_tokens} / {max_ctx} token），"
                                 "强制裁剪避免请求失败"), True
 
-    if chosen != "auto":
-        return chosen, "用户/服务端显式指定", False
+    # 单一压缩阈值（原「长会话内存安全阀」与用户策略的合并）：本机 KV 历史
+    # 缓存（RAM/SSD 分层）的占用与历史长度近似线性，且每轮 fork 都会留下新
+    # 快照，历史无保护地涨到硬上限前内存往往先爆。阈值优先取
+    # compression_threshold（int，token 数；0=不限制，只留窗口硬上限）；
+    # 未配置或非法时回退旧口径 min(ratio×窗口, memory_guard_tokens)。
+    # 云端落盘缓存（scope=disk，如 DeepSeek API）没有本机内存压力，跳过。
+    if isinstance(max_ctx, (int, float)) and max_ctx > 0 and history_tokens \
+            and p.get("scope") != "disk":
+        soft = 0
+        threshold = cfg.get("compression_threshold")
+        if isinstance(threshold, int) and not isinstance(threshold, bool) \
+                and threshold >= 0:
+            soft = threshold
+        else:
+            ratio = cfg.get("memory_guard_ratio", MEMORY_GUARD_RATIO)
+            try:
+                ratio = float(ratio)
+            except (TypeError, ValueError):
+                ratio = MEMORY_GUARD_RATIO
+            if ratio > 0:
+                try:
+                    cap = int(cfg.get("memory_guard_tokens", MEMORY_GUARD_TOKENS))
+                except (TypeError, ValueError):
+                    cap = MEMORY_GUARD_TOKENS
+                by_ratio = int(max_ctx * ratio)
+                bounds = [v for v in (by_ratio, cap) if v > 0]
+                soft = min(bounds) if bounds else 0
+        if soft > 0 and history_tokens >= soft:
+            if chosen == "truncate":
+                return "truncate", (f"上下文历史已达 {history_tokens} token"
+                                     f"（压缩阈值 {soft}，后端窗口 {max_ctx}），"
+                                     "按用户指定方式压缩：固定前缀+尾部窗口"), True
+            return "summary", (f"上下文历史已达 {history_tokens} token"
+                                f"（压缩阈值 {soft}，后端窗口 {max_ctx}），"
+                                "强制冻结摘要分叉，避免本机 KV 历史缓存撑爆内存"), True
 
-    # 检索式 / 超大窗口：完整历史最划算，压缩反而打断前缀
-    if match_mode == "retrieval":
-        return "passthrough", "后端为检索式 KV 复用，完整历史即可，无需压缩", False
-    if isinstance(max_ctx, (int, float)) and max_ctx >= 128000:
-        return "passthrough", f"后端窗口 {max_ctx} token 充裕，优先保持前缀稳定", False
-
-    # 严格前缀 + 有限窗口：接近阈值时启用一次性压缩分叉，否则仍保持完整历史
-    compress_at = trigger_tokens or (int(max_ctx * 0.6) if isinstance(max_ctx, (int, float)) else 0)
-    over_tokens = bool(compress_at and history_tokens and history_tokens > compress_at)
-    over_turns = bool(trigger_turns and history_turns and history_turns > trigger_turns)
-    if over_tokens or over_turns:
-        return "summary", (f"严格前缀后端（{backend}）历史已达压缩阈值，"
-                           "启用冻结摘要分叉（只损失一轮命中）"), False
-    return "passthrough", (f"严格前缀后端（{backend}）历史尚在预算内，"
-                           "保持完整历史以获得最高命中率"), False
+    return chosen, "用户/服务端显式指定", False
 
 
 def observe_hit_fields(profile: dict, hit_source: str) -> dict:
@@ -317,6 +389,9 @@ def for_api(profile: dict | None) -> dict:
         "total_slots": p.get("total_slots"),
         "affinity_required": bool(p.get("affinity_required")),
         "confidence": p.get("confidence", "low"),
+        # 识别来源（props / props+models / models / host / override+...）：
+        # 后端契约变化时，这是排查误判的第一手线索，只作诊断不进上下文。
+        "source": p.get("source", "fallback"),
         "recommended_strategy": p.get("recommended_strategy", "passthrough"),
         "reason": p.get("reason", ""),
         "hit_fields": p.get("hit_fields") or [],

@@ -2,11 +2,23 @@
 <html lang="zh-CN">
 <head>
 <meta charset="UTF-8" />
-<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
 <title>本地大模型对话</title>
 <link rel="stylesheet" href="styles.css" />
 </head>
 <body>
+<!-- 访问 token 门：后端启用 CHAT_TOKEN 且本地 token 无效时显示（手机 / 局域网访问用） -->
+<div class="token-gate" id="tokenGate" style="display:none">
+  <div class="token-gate-box">
+    <div class="token-gate-title">🔐 需要访问 token</div>
+    <p class="hint">dsone 服务已启用访问 token 校验。请输入 token（即启动服务时的 CHAT_TOKEN 环境变量值）后重试。</p>
+    <input class="token-gate-input" id="tokenInput" type="password" placeholder="输入访问 token" autocomplete="off">
+    <div class="token-gate-row">
+      <button class="btn" id="tokenOkBtn">连接</button>
+      <span class="token-gate-err" id="tokenErr"></span>
+    </div>
+  </div>
+</div>
 <div class="app">
   <!-- ===================== 左侧：会话目录（只放会话相关内容） ===================== -->
   <aside class="sidebar" id="sidebar">
@@ -47,19 +59,31 @@
       <div class="title">会话</div>
       <div class="sp"></div>
       <div class="ctx-badge" id="ctxBadge">上下文：默认</div>
+      <button class="btn more-btn" id="moreBtn" title="更多操作" aria-label="更多操作">⋯</button>
       <button class="btn" id="taskToggleBtn" title="显示 / 隐藏右侧任务执行面板">📋 任务</button>
       <button class="btn" id="logToggleBtn" title="查看实际发给大模型的内容与真实返回（含 tool_call，内存中不持久化）">📜 日志</button>
       <button class="btn" id="clearCtxBtn" title="将全部历史标记为“不带入下次上下文”（保留显示与存档）">清空上下文</button>
       <button class="btn" id="clearBtn" title="归档当前对话为 context-history-时间戳 并新建对话">清空</button>
     </div>
 
-    <div id="log"></div>
+    <div class="log-wrap">
+      <nav class="turn-rail" id="turnRail" aria-label="对话时间轴"></nav>
+      <div id="log"></div>
+      <button class="jump-btn jump-top"    id="jumpTopBtn"    title="回到顶部"  aria-label="回到顶部">↑</button>
+      <button class="jump-btn jump-bottom" id="jumpBottomBtn" title="回到底部"  aria-label="回到底部">↓</button>
+    </div>
     <div class="typing" id="typing"></div>
 
     <div class="composer">
-      <textarea id="input" rows="1" placeholder="输入消息，Enter 发送 / Shift+Enter 换行（支持 Markdown）"></textarea>
+      <div class="composer-main">
+        <textarea id="input" rows="1" placeholder="输入消息，Enter 发送 / Shift+Enter 换行（支持 Markdown，可粘贴 / 拖拽图片）"></textarea>
+        <div class="img-previews" id="imgPreviews" style="display:none"></div>
+      </div>
+      <button class="send attach" id="attachBtn" title="添加图片（最多 4 张，随消息一起发给模型；也可直接粘贴或拖拽图片到输入框）">📎</button>
+      <input type="file" id="attachInput" accept="image/*" multiple style="display:none">
       <button class="send" id="sendBtn">发送</button>
       <button class="send task" id="planBtn" title="把当前输入拆成多个子任务并依次执行">🔧 拆分执行</button>
+      <button class="send steer" id="steerBtn" style="display:none" title="补充：不打断当前生成，下一步生效（仅 Agent 模式）">✎ 补充</button>
       <button class="send stop" id="stopBtn" style="display:none">停止</button>
     </div>
   </main>
@@ -146,6 +170,14 @@
           <span class="tab-ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/><path d="M9 7h7M9 11h5"/></svg></span>
           Skills
         </button>
+        <button class="settings-tab" data-pane="cli">
+          <span class="tab-ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="m7 9 3 3-3 3M13 15h4"/></svg></span>
+          CLI 注册表
+        </button>
+        <button class="settings-tab" data-pane="jobs">
+          <span class="tab-ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 3"/></svg></span>
+          定时任务
+        </button>
         <button class="settings-tab" data-pane="prompts">
           <span class="tab-ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4z"/></svg></span>
           提示词
@@ -224,9 +256,13 @@
             <p class="pane-desc">每次发送时以输入框当前值为准，并自动记住上次设定。</p>
           </div>
           <div class="cfg-body" id="grp-sample">
-            <label>max_tokens
-              <input id="maxTokens" type="number" value="10240" min="1" />
+            <label>思考预算（tokens）
+              <input id="thinkingBudget" type="number" min="1" placeholder="留空 = 模型自适应" />
             </label>
+            <label>正文预算（tokens）
+              <input id="contentBudget" type="number" min="1" placeholder="留空 = 模型自适应" />
+            </label>
+            <p class="hint">两项都填时总预算 = 思考 + 正文；只填一项则另一项由模型自适应。留空不发送，沿用服务端默认。</p>
             <label>temperature
               <input id="temperature" type="number" value="0.7" step="0.1" min="0" max="2" />
             </label>
@@ -244,30 +280,38 @@
             <p class="pane-desc">决定发送给模型的历史消息如何组织，直接影响前缀缓存命中率。</p>
           </div>
           <div class="cfg-body" id="grp-context">
-            <div class="cfg-card expanded">
-              <div class="tool-cfg-head cfg-card-toggle" id="backendProfileToggle">后端缓存能力档案 <span class="cfg-card-chev">▾</span></div>
-              <div class="cfg-card-body" id="backendProfileBody">
-                <div id="backendProfileBox" class="hint">读取中…</div>
-                <p class="hint">只读探测 /props、/v1/models 等端点；识别失败一律按「严格前缀」保守处理。需要强制指定时改服务端 config.json 的 <code>cache_profile</code> 段（改完需重启或调 POST /api/config）。</p>
-              </div>
-            </div>
+            <!-- 压缩只有「冻结摘要分叉」一种，下面各节是它的自动状态与兜底，无需手动切换；实际生效状态见顶栏「上下文」徽标 -->
+            <p class="hint">压缩只有<b>「冻结摘要分叉」</b>一种，以下各节是它的自动状态与兜底，无需手动切换；每轮实际生效的状态会在顶栏「上下文」徽标回显。</p>
 
-            <label>策略
-              <select id="ctxStrategy">
-                <option value="auto">自动：按后端档案自适应（跨后端推荐）</option>
-                <option value="passthrough">完整历史（前缀缓存命中，推荐本地 KVMem）</option>
-                <option value="truncate">固定前缀 + 尾部窗口（小上下文兜底）</option>
-                <option value="summary">一次性冻结摘要分叉（长会话压缩）</option>
-              </select>
-            </label>
+            <div style="font-weight:600;margin:14px 0 4px">压缩（冻结摘要分叉）</div>
 
-            <!-- 自动模式说明 -->
-            <div id="autoCfg" style="display:none">
-              <p class="hint">读取后端能力档案决定每轮实际策略：检索式 / 超大窗口后端保持完整历史；严格前缀后端在接近窗口上限时启用冻结摘要分叉；无论选哪种策略，历史超过后端窗口都会强制裁剪以免请求失败。</p>
-              <p class="hint">实际生效的策略、选择理由会在顶栏「上下文」徽标与「📜 日志」里逐轮回显。</p>
+            <!-- 冻结摘要分叉（压缩本体） -->
+            <div id="summaryCfg">
+              <label>压缩阈值（token，历史估算超过即分叉，0=不限制）
+                <input id="ctxThreshold" type="number" min="0" />
+              </label>
+              <p class="hint">这是原「内存安全阀」阈值，防止本机 KVMem 历史缓存把内存撑爆；未超阈值时完整历史原样发送（前缀稳定）。</p>
+              <label>再分叉触发条数（上次分叉后的近期消息超过即新分叉，0=不限）
+                <input id="ctxTrigTurns" type="number" min="0" />
+              </label>
+              <label>再分叉触发 token（同上）
+                <input id="ctxTrigTokens" type="number" min="0" />
+              </label>
+              <label>分叉后保留最近条数（不压缩）
+                <input id="ctxKeepRecent" type="number" min="0" />
+              </label>
+              <label>摘要消息角色
+                <select id="ctxSumRole">
+                  <option value="system">system</option>
+                  <option value="user">user</option>
+                </select>
+              </label>
+              <p class="hint">摘要一旦生成就固定分叉点，之后每轮只追加新消息，前缀不再漂移；只有近期消息再次超阈值才生成新分叉（只损失一轮命中）。摘要状态存本会话目录的 <code>context-summary.json</code>。</p>
+            <p class="hint">摘要调用失败时自动降级为「固定前缀 + 尾部窗口」兜底裁剪，无需手动干预。</p>
             </div>
 
             <!-- 固定前缀 + 尾部窗口 -->
+            <div style="font-weight:600;margin:14px 0 4px">兜底：固定前缀 + 尾部窗口（摘要调用失败时自动启用）</div>
             <div id="truncateCfg">
               <label>历史条数最大值（0=不限）
                 <input id="ctxMaxTurns" type="number" min="0" />
@@ -284,35 +328,10 @@
               <p class="hint">超出预算时只丢中间段，保留 system 之后最早的 N 条作为稳定前缀锚 + 最近的尾部窗口。</p>
             </div>
 
-            <!-- 冻结摘要分叉 -->
-            <div id="summaryCfg" style="display:none">
-              <label>触发条数（近期消息超过即分叉，0=不限）
-                <input id="ctxTrigTurns" type="number" min="0" />
-              </label>
-              <label>触发 token（近期消息超过即分叉，0=不限）
-                <input id="ctxTrigTokens" type="number" min="0" />
-              </label>
-              <label>分叉后保留最近条数（不压缩）
-                <input id="ctxKeepRecent" type="number" min="0" />
-              </label>
-              <label>摘要消息角色
-                <select id="ctxSumRole">
-                  <option value="system">system</option>
-                  <option value="user">user</option>
-                </select>
-              </label>
-              <label class="check"><input id="ctxFreeze" type="checkbox" checked /> 冻结摘要（生成后落盘复用，不每轮重算）</label>
-              <p class="hint">摘要一旦生成就固定分叉点，之后每轮只追加新消息，前缀不再漂移；只有近期消息再次超阈值才生成新分叉（只损失一轮命中）。摘要状态存本会话目录的 <code>context-summary.json</code>。</p>
-            </div>
 
             <!-- 完整历史 / 前缀缓存 -->
-            <div id="passthroughCfg" style="display:none">
-              <label>「不带入上下文」的处理方式
-                <select id="ctxExcludeMode">
-                  <option value="annotate">固定占位 + 冻结声明（前缀稳定，推荐）</option>
-                  <option value="drop">直接抽掉消息（会打断前缀）</option>
-                </select>
-              </label>
+            <div style="font-weight:600;margin:14px 0 4px">完整历史（压缩未触发时的常态）</div>
+            <div id="passthroughCfg">
               <p class="hint">不裁剪、不摘要，每轮把完整历史原样发给后端，由推理服务的 KV 前缀缓存自行检索与复用。工具指南、项目级设定、挂载文件清单、排除声明等运行说明统一<b>冻结在第一条 system 消息末尾</b>（只改浅拷贝、不写回存盘历史），位置不随轮次移动，跨轮前缀逐位一致；只有内容真变化时才会损失一次命中。</p>
               <p class="hint">回答流式输出时，底部状态栏会实时显示输出速度（tok/s）、已输出 token 数与缓存命中率；本轮统计到达后立即切换为实测值，悬停状态栏可看服务端 prefill / decode 速度与命中口径，逐轮详情见「📜 日志」。切换模型 / 工具开关 / 提示词会让「计算身份」变化，本轮前缀失效一次属预期。</p>
             </div>
@@ -334,6 +353,7 @@
             </div>
             <p class="pane-desc">服务端总开关与参数写入用户级配置并热重载；「本会话启用」存浏览器，两层都开才生效。首次保存会以项目根 <code>config.json</code> 的完整内容为基底复制到 <code>~/.dsone/config.json</code>，之后项目根只作只读兜底。</p>
             <div class="hint" id="toolsConfigSource">配置来源：加载中…</div>
+            <div class="hint" id="toolsPureChatNote"></div>
           </div>
           <div class="cfg-body" id="grp-tools">
             <p class="hint" id="toolsHint">加载中…</p>
@@ -365,6 +385,18 @@
           </div>
         </section>
 
+        <!-- 外部 CLI 注册表（动态：登记裸 bash 调用的 CLI；配置写回 config.json 顶层 cli 段） -->
+        <section class="settings-pane" id="pane-cli" data-pane="cli">
+          <div class="pane-head">
+            <div class="pane-title">CLI 注册表</div>
+            <p class="pane-desc">登记通过 <code>run_bash</code> 裸调用的外部 CLI 工具：只把「名称 + 用途」注入系统提示词，具体用法由关联的 <code>SKILL.md</code>（load_skill）按需加载。与 MCP / Skills 互不干扰；配置写回 <code>config.json</code> 顶层 <code>cli</code> 段并热重载。</p>
+          </div>
+          <div class="cfg-body" id="grp-cli">
+            <p class="hint" id="cliHint">加载中…</p>
+            <!-- 全局开关卡 + 每个 CLI 一张配置卡，由 app.js 动态渲染 -->
+          </div>
+        </section>
+
         <!-- 提示词（可编辑：角色设定 + 工具使用指南；留空 = 恢复代码默认） -->
         <section class="settings-pane" id="pane-prompts" data-pane="prompts">
           <div class="pane-head">
@@ -386,6 +418,18 @@
           <div class="cfg-body" id="grp-ws-settings">
             <p class="hint" id="wsSettingsHint">加载中…</p>
             <!-- 工作空间设置卡片由 app.js 动态渲染 -->
+          </div>
+        </section>
+
+        <!-- 定时任务（工作空间级 jobs.json：cron/interval 到点自动触发一轮 agent 回合） -->
+        <section class="settings-pane" id="pane-jobs" data-pane="jobs">
+          <div class="pane-head">
+            <div class="pane-title">定时任务</div>
+            <p class="pane-desc">到点以 user 消息形式自动触发目标会话（默认当前会话）跑一轮完整 agent 回合；权限审批照常生效。任务存于 <code>&lt;工作空间&gt;/.dsone/jobs.json</code>。cron 为 5 字段（分 时 日 月 周，周 0=周日）。</p>
+          </div>
+          <div class="cfg-body" id="grp-jobs">
+            <p class="hint" id="jobsHint">加载中…</p>
+            <!-- 任务卡片由 app.js 动态渲染 -->
           </div>
         </section>
 

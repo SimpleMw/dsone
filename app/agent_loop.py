@@ -16,16 +16,30 @@ Agent 工具调用循环（ReAct 式 function calling）。
   3. 若模型直接给出文本（无 tool_calls）→ 即最终答案，
      流式期间已分片推给前端（前端按普通 delta 渲染，体验与流式一致）；
   4. 最终答案达到生成长度上限（finish_reason=length，即 max_tokens 截断）→
-     **自动续写**：把已生成文本作为 assistant 消息入上下文，追一条"紧接上文
-     续写、不要重复"的指令再调模型（不带 tools），最多 AGENT_MAX_CONTINUE 轮；
-     仍不完整则如实标记 truncated 下发前端（与 /api/tasks 的 TASK_MAX_CONTINUE 同策）；
-  5. max_rounds = 本次请求最多几次模型调用（不是"工具轮用完后还能再调一次"）。
-     最后一轮禁用工具并追加收尾指令，让模型直接给最终答案 → 正常 completed；
-     tool 结果里带 rounds_left 提醒剩余预算。极端情况下循环仍走满（for/else）
-     才做一次不带 tools 的总结调用，并在总结推送之后发 agent_end(max_rounds)。
+     只标记 truncated 下发前端，由用户显式发送「继续」走标准 chat 路径。
+     自动续写代码路径保留但默认关闭（AGENT_MAX_CONTINUE=0，
+     与 /api/tasks 的 TASK_MAX_CONTINUE 同策）：实测续写轮照样开 thinking、
+     还把几万字符半成品塞回上下文，常常连续 3 轮空转，延迟翻倍却救不回答案；
+     业界主流也是「只给截断信号、由客户端决定」。把常量改回 3 即可恢复旧行为：
+     把已生成文本作为 assistant 消息入上下文，追一条"紧接上文续写、不要重复"
+     的指令再调模型（不带 tools），仍不完整则标记 truncated。
+  5. max_rounds = 本次请求的**轮数保险丝**，不是「工具执行次数」，也不是
+     「卡住换方式」的开关（2026-11-19 拆开）。每轮可并发跑多条 run_bash；
+     轮数将尽但近期有进展时按 tools.bash.stall_* 自动续期，正常多步改动
+     不再被固定天花板腰斩。只有确认不再续期的最后一轮才禁用工具并追加
+     收尾指令 → 正常 completed。
+  6. 停滞检测（app/stall.py）：每轮算「进展签名」，连续 N 轮无进展才在**当轮
+     tool 结果**里注入换策略引导、必要时拦下与上一轮完全相同的命令；有进展
+     立即清零。给人的提醒走 stall_warning / budget_extended SSE 旁路。
+     tool 结果里的 rounds_left 按动态预算计算；循环真走满才做一次不带 tools
+     的总结调用，并在总结推送之后发 agent_end(max_rounds)。
 
 事件协议（通过 sse 回调推送，前端 /api/chat 的 SSE 消费）：
-    {"type": "reasoning",     "content": "..."}   # 工具轮中模型的思考/计划文本
+    所有事件都额外带 "round": n（当前轮号，从 1 起），由 _attach_round 在 sse
+    出口统一注入；纯展示字段，不进 messages / tools schema / compute_identity。
+    前端据此把本轮思考与本轮工具卡片装进同一个 .trace-round 分组容器。
+    {"type": "reasoning",     "content": "..."}   # thinking 的 reasoning_content 实时分片；
+                                                   # 非流式降级路径下也用于工具轮正文/思考
     {"type": "delta",         "content": "..."}   # 最终答案文本（流式分片）
     {"type": "delta_retract", "content": "..."}   # 工具轮：流式期间误按答案推送的
                                                    # 文本撤回，前端改入思考块
@@ -36,7 +50,11 @@ Agent 工具调用循环（ReAct 式 function calling）。
     {"type": "tool_result",   "name": "...", "result": "<JSON 字符串>",
                               "ok": bool, "duration_ms": int}
     {"type": "tool_progress", "call_id": "...", "elapsed": 秒}   # 长命令心跳
-    {"type": "agent_continue", "round": n}        # 最终答案被 max_tokens 截断，自动续写中
+    {"type": "agent_continue", "round": n}        # 自动续写中（默认关闭，仅常量 >0 时出现）
+    {"type": "stall_warning",  "round": n, "streak": k, "repeated": ["..."]}
+                              # 连续 k 轮无进展；已回喂模型换策略引导（纯 UI 旁路）
+    {"type": "budget_extended","round": n, "added": m, "budget": b, "extensions_used": x}
+                              # 有进展且预算将尽 → 自动续 m 轮（纯 UI 旁路）
     {"type": "agent_end",     "reason": "completed"|"max_rounds"|"stopped",
                               "truncated": bool,   # 最终答案仍被长度上限截断（续写预算用尽）
                               "continue_rounds": int}  # 本次自动续写轮数（0 = 未续写）
@@ -88,14 +106,19 @@ from . import mcp as mcp_client
 from . import skills as skills_mod
 from . import tool_history as tool_hist
 from . import file_diff
+from . import steering as steer_mod
+from . import stall as stall_mod
 from .llm import (_get_model, _create_with_fallback, cache_stats,
                   cache_stats_from_response, perf_stats, response_field,
-                  usage_field)
+                  usage_field, UNFINISHED_ANSWER_PLACEHOLDER, _merge_content)
 from .tasks import normalize_agent_tasks
 from .tools import (bash_tool_schema, code_tool_schema, run_bash, run_code,
                     run_tasks_tool_schema, webfetch_tool_schema,
-                    websearch_tool_schema, get_shell_label)
-from .tools import run_webfetch, run_websearch
+                    websearch_tool_schema, get_shell_label,
+                    search_history_tool_schema,
+                    schedule_task_tool_schema, memory_tool_schema)
+from .tools import (run_webfetch, run_websearch, run_search_history,
+                    run_schedule_task, run_memory)
 from .workspace import save_agent_history
 
 # 本轮模型调用的 KV 前缀缓存命中统计（线程局部：并行子任务各跑在自己线程里，
@@ -136,9 +159,12 @@ MAX_SUBTASKS = 6
 SUBTASK_RESULT_CHARS = 1500
 
 # 最终答案被 max_tokens 截断时的自动续写轮数上限（与 server 的 TASK_MAX_CONTINUE 同策）。
-# 实测背景：27B 本地模型一篇"详细介绍"很容易顶到 1024 上限，不续写用户会看到
-# 断在半句的回答（2026-10-25 用户实测：自我介绍 + 黑洞科普双问，答案截断）。
-AGENT_MAX_CONTINUE = 3
+# 默认 0 = 关闭自动续写，只下发 truncated 标记，由用户显式发送「继续」。
+# 关闭原因（2026-11-19 会话实测）：thinking 开启时续写轮不关思考、预算又被
+# 3.9 万字符半成品挤占，连续 3 轮空转没产出一句结论；用户手动发「继续」反而
+# 立刻恢复。加上逐请求 reasoning_budget_tokens 后，答案被思考挤光的情况基本
+# 不会再发生。代码路径完整保留，改回 3 即可恢复旧行为（回滚零成本）。
+AGENT_MAX_CONTINUE = 0
 
 # 最后一轮（禁用工具后）追加给模型的收尾指令。追加在 work 之后只影响本轮
 # 调用，不写回存盘历史；前缀仍与上一轮逐 token 一致。
@@ -174,6 +200,30 @@ _TC_CLOSE = "</" + "tool_call" + ">"
 _PM_OPEN = "<" + "parameter"
 _PM_CLOSE = "</" + "parameter" + ">"
 
+# Qwen 系还会把调用写成 <function_calls><invoke name=...>...</invoke>
+# </function_calls>。旧实现只认 <tool_call>，这类纯工具调用文本会被当成
+# 最终答案原样落盘（2026-11-21 会话实测 521 字符的收尾轮）。
+_FC_OPEN = "<" + "function_calls" + ">"
+_FC_CLOSE = "</" + "function_calls" + ">"
+_IV_OPEN = "<" + "invoke"
+_IV_CLOSE = "</" + "invoke" + ">"
+
+# 剥离顺序：外层容器先整段丢掉，避免留下空壳标签。
+_TEXT_TOOL_BLOCKS = ((_FC_OPEN, _FC_CLOSE),
+                     (_TC_OPEN, _TC_CLOSE),
+                     (_IV_OPEN, _IV_CLOSE))
+
+
+def _has_text_tool_markers(content: str) -> bool:
+    """正文里是否带文本形态的工具调用容器标记。
+
+    只认两个完整容器开标记（`<tool_call>` / `<function_calls>`）：它们几乎不会
+    出现在正常答案里。`<invoke` 前缀太短（`<invoke_something>` 之类也会命中），
+    不参与半成品判定，只在 `_strip_text_tool_calls` 里按配对闭标记剥离。
+    """
+    return bool(content) and (
+        _TC_OPEN in content or _FC_OPEN in content)
+
 
 def _tag_attr(text: str, tag: str) -> str:
     """取 tag 属性里的名字（tag=xxx 或 tag name=xxx 两种写法），找不到返回 ""。"""
@@ -191,77 +241,227 @@ def _tag_attr(text: str, tag: str) -> str:
     return head.strip('"').strip("'")
 
 
-def _extract_text_tool_calls(content: str) -> list[dict]:
-    """从文本输出中兜底解析 tool_call 标记（小模型不用协议时）。
+def _collect_text_parameters(body: str, args: dict) -> None:
+    """把 <parameter=key>值</parameter> / <parameter name=key>值</parameter>
+    收集进 args；值可能被模型做过 HTML 转义（&quot; / &amp;），反转义回原文。"""
+    k = 0
+    while True:
+        ps = body.find(_PM_OPEN, k)
+        if ps < 0:
+            break
+        pe = body.find(">", ps)
+        if pe < 0:
+            break
+        ce = body.find(_PM_CLOSE, pe)
+        if ce < 0:
+            break
+        key = _tag_attr(body[ps:pe + 1], "parameter")
+        if key:
+            args[key] = html.unescape(body[pe + 1:ce].strip())
+        k = ce + len(_PM_CLOSE)
 
-    兼容三种形态：JSON 体、属性标签（function=name 配 parameter=key）、
-    带 name 属性的标签（function name=... 配 parameter name=...）。
-    返回与结构化 tool_calls 同构的列表（id / name / arguments 为 JSON 字符串）。
+
+def _extract_text_tool_calls(content: str) -> list[dict]:
+    """从文本输出中兜底解析工具调用（小模型不用 function calling 协议时）。
+
+    兼容三类容器：
+      * `<tool_call>...</tool_call>`：body 可为 JSON，或 `<function=name>` /
+        `<function name=name>` 配 `<parameter=key>` / `<parameter name=key>`；
+      * `<function_calls>` 包住的 `<invoke name=name>`，参数写在
+        `<parameter name=key>值</parameter>` 里（Qwen 系常见）；
+      * 单独出现的 `<invoke name=name>`。
+    返回与结构化 tool_calls 同构的列表（arguments 为 JSON 字符串）。
     """
     out: list[dict] = []
     rest = content or ""
     n = 0
-    while True:
-        s = rest.find(_TC_OPEN)
-        if s < 0:
-            break
-        e = rest.find(_TC_CLOSE, s)
-        if e < 0:
-            break
-        body = rest[s + len(_TC_OPEN):e].strip()
-        rest = rest[e + len(_TC_CLOSE):]
-        name, args = "", {}
-        if body.startswith("{"):
-            try:
-                data = json.loads(body)
-                name = str(data.get("name") or "")
-                raw = data.get("arguments")
-                args = raw if isinstance(raw, dict) else _parse_arguments(raw)
-            except (TypeError, ValueError):
-                name, args = "", {}
-        if not name:
-            name = _tag_attr(body, "function")
-            k = 0
-            while True:
-                ps = body.find(_PM_OPEN, k)
-                if ps < 0:
-                    break
-                pe = body.find(">", ps)
-                if pe < 0:
-                    break
-                ce = body.find(_PM_CLOSE, pe)
-                if ce < 0:
-                    break
-                key = _tag_attr(body[ps:pe + 1], "parameter")
-                if key:
-                    # 模型可能把内容做了 HTML 转义（&quot; / &amp; 等），反转义回原文
-                    args[key] = html.unescape(body[pe + 1:ce].strip())
-                k = ce + len(_PM_CLOSE)
-        if name:
-            out.append({"id": "call_text_%d" % n, "name": name,
-                        "arguments": json.dumps(args, ensure_ascii=False)})
-            n += 1
+    # (开标记, 闭标记, 名字是否写在开标签上, 开标签 tag 名)
+    blocks = ((_TC_OPEN, _TC_CLOSE, False, ""),
+              (_IV_OPEN, _IV_CLOSE, True, "invoke"))
+    for opener, closer, name_on_open, open_tag in blocks:
+        pos = 0
+        while True:
+            s = rest.find(opener, pos)
+            if s < 0:
+                break
+            gt = rest.find(">", s)
+            if gt < 0:
+                break
+            e = rest.find(closer, gt)
+            if e < 0:
+                break
+            body = rest[gt + 1:e].strip()
+            pos = e + len(closer)
+            name, args = "", {}
+            if body.startswith("{"):
+                try:
+                    data = json.loads(body)
+                    name = str(data.get("name") or "")
+                    raw = data.get("arguments")
+                    args = raw if isinstance(raw, dict) else _parse_arguments(raw)
+                except (TypeError, ValueError):
+                    name, args = "", {}
+            if not name and name_on_open:
+                name = _tag_attr(rest[s:gt + 1], open_tag)
+            if not name:
+                name = _tag_attr(body, "function")
+            _collect_text_parameters(body, args)
+            if name:
+                out.append({"id": "call_text_%d" % n, "name": name,
+                            "arguments": json.dumps(args, ensure_ascii=False)})
+                n += 1
     return out
 
 
 def _strip_text_tool_calls(content: str) -> str:
-    """清掉文本里的 tool_call 块，避免存入上下文后模型下一轮继续模仿该格式。"""
-    if not content or _TC_OPEN not in content:
-        return content or ""
-    parts: list[str] = []
-    rest = content
-    while True:
-        s = rest.find(_TC_OPEN)
-        if s < 0:
-            parts.append(rest)
+    """清掉文本里的工具调用块，避免存入上下文后模型下一轮继续模仿该格式。
+
+    未闭合的块（回答被 max_tokens 截断时常见）也一并丢弃：从第一个开标记
+    起直到结尾都是半截计划，不是给用户的结论。旧实现只认 `<tool_call>`，
+    两万多字符的 `<function=...>` 残片、以及 `<function_calls>` 纯调用文本
+    都会整段留在答案里。
+    """
+    if not _has_text_tool_markers(content):
+        # 单独出现的 <invoke ...>...</invoke>（没有外层容器）仍要剥，但要求
+        # 闭标记配对：孤立的 "<invoke" 可能只是普通文本，不能整段丢弃。
+        if not (_IV_OPEN in content and _IV_CLOSE in content):
+            return content or ""
+    for opener, closer in _TEXT_TOOL_BLOCKS:
+        if opener == _IV_OPEN and closer not in content:
+            continue
+        parts: list[str] = []
+        rest = content
+        while True:
+            s = rest.find(opener)
+            if s < 0:
+                parts.append(rest)
+                break
+            parts.append(rest[:s])
+            e = rest.find(closer, s)
+            if e < 0:
+                break  # 未闭合：rest[:s] 已收好，后面整段丢弃
+            rest = rest[e + len(closer):]
+        content = "".join(parts).strip()
+    return content
+
+
+def _common_prefix_len(a: str, b: str) -> int:
+    n = 0
+    for x, y in zip(a, b):
+        if x != y:
             break
-        parts.append(rest[:s])
-        e = rest.find(_TC_CLOSE, s)
-        if e < 0:
-            parts.append(rest[s:])
-            break
-        rest = rest[e + len(_TC_CLOSE):]
-    return "".join(parts).strip()
+        n += 1
+    return n
+
+
+def _reasoning_overlap_ratio(content: str, reasoning: str,
+                             seed: int = 40, step: int = 100,
+                             max_seeds: int = 200) -> float:
+    """正文里等间隔取短片段，统计有多少能在 reasoning 里找到。
+
+    比公共前缀更宽：既覆盖「整段思考复述进正文」，也覆盖「thinking 通道
+    中途切到 content、模型继续写草稿」——后者正文是思考的续写，公共前缀
+    为 0，但正文里反复出现与思考相同的计划 / 代码段落。2026-11-21 会话
+    实测：26266 字符思考草稿命中 81.7%，同一会话的正常答案命中 0%。
+
+    短片段（40 字符）对块边界偏移不敏感；均匀采样封顶，避免超长正文
+    对 reasoning 做 O(n*m) 级别扫描。
+    """
+    if not content or not reasoning:
+        return 0.0
+    n = (len(content) - seed) // step + 1
+    if n <= 0:
+        return 0.0
+    stride = max(1, n // max_seeds)
+    hit = total = 0
+    for i in range(0, n, stride):
+        total += 1
+        if content[i * step:i * step + seed] in reasoning:
+            hit += 1
+    return hit / total if total else 0.0
+
+
+# thinking 通道被预算切断时，模型会把思考的尾部（甚至整段）写进 content：
+# 开标签留在 reasoning 里、闭合标签落到 content 里，是这类残片最硬的证据。
+_THINK_OPEN = "<" + "think" + ">"
+_THINK_CLOSE = "</" + "think" + ">"
+_THINK_MIN_LEN = 2000
+_FRAGMENT_HEADS = set(")]}`.,;:") | {'"', "'"}
+
+
+def _has_think_fragment(content: str) -> bool:
+    """正文里是否混入 <think> / </think> 残片。
+
+    只对超长正文启用：短答案里引用标签（例如解释模型行为）不该被误判。
+    """
+    return bool(content) and len(content) >= _THINK_MIN_LEN and (
+        _THINK_OPEN in content or _THINK_CLOSE in content)
+
+
+def _looks_like_continuation(content: str, reasoning: str) -> bool:
+    """正文是否像「从本轮 reasoning 半截处接上」的续写残片。
+
+    thinking 预算耗尽后模型会在 content 通道继续写草稿；后半段是「新写的」，
+    与本轮 reasoning 的片段重合率可能为 0（2026-11-21 13:11 实测 0.089），
+    但正文开头必然是引号 / 括号 / 小写字母这类接不上的残片：
+      reasoning 末尾 `row.appendChild(el("span", "sess`
+      content 开头  `", ...));`
+    """
+    if not content or not reasoning:
+        return False
+    head = content.lstrip()[:1]
+    if not head:
+        return False
+    if head in _FRAGMENT_HEADS:
+        return True
+    tail = reasoning.rstrip()[-1:]
+    if tail and tail not in "。！？.!?\n" and (head.islower() or head in "(*+-"):
+        return True
+    return False
+
+
+def _is_unfinished_answer(content: str, reasoning: str, *,
+                          finish_reason: str = "",
+                          reasoning_all: str = "") -> bool:
+    """判断本轮正文是不是「半成品」，不该被当成完整结论写进 context.json。
+
+    命中任一强特征即判定：
+      * 占位本身（上一路径已把只有思考的情况换成了占位）；
+      * 正文里还有文本工具调用标记（`<tool_call>` / `<function_calls>` /
+        `<invoke ...>`）—— 模型仍在写调用计划而非结论，收尾轮尤其常见；
+      * 超长正文混入 `<think>` / `</think>` 残片 —— thinking 通道被切断；
+      * 正文与 reasoning_content 有很长的公共前缀 —— 整段思考复述进正文；
+      * 正文超长且与（跨轮累积的）思考片段重合率 ≥60% —— 复述前几轮思考；
+      * `length` + 本轮有思考 + 正文是续写残片 —— 思考被切断后在 content
+        里继续写新草稿（2026-11-21 13:11 实测 24437 字符、重合率仅 0.089）。
+
+    刻意**不**把单纯的 finish_reason=length 算进来：一篇正常长答案被截断时，
+    已写出的部分仍要留在上下文里，否则用户发「继续」模型无从接起。
+    """
+    if not content:
+        return False
+    if content == UNFINISHED_ANSWER_PLACEHOLDER:
+        return True
+    if _has_text_tool_markers(content):
+        return True
+    if _has_think_fragment(content):
+        return True
+    # 复述的是前几轮思考时，本轮 reasoning 里找不到；改用跨轮累积文本。
+    ref = reasoning_all or reasoning
+    if reasoning:
+        n = _common_prefix_len(content, reasoning)
+        if n >= 500 and n >= len(content) * 0.7:
+            return True
+        # 只对明显超长的正文启用：正常长答案（哪怕贴了代码片段）几乎不可能
+        # 让 60% 以上的等间隔片段都落在自己的思考文本里，实测命中率为 0%。
+        if (len(content) >= 2000
+                and _reasoning_overlap_ratio(content, ref) >= 0.6):
+            return True
+        # 最后一层只认明确组合，不把「length」单独当半成品。
+        if (finish_reason == "length" and len(content) >= 2000
+                and _looks_like_continuation(content, reasoning)):
+            return True
+    return False
 
 
 def _normalize_tool_calls(msg: Any) -> list[dict]:
@@ -422,6 +622,7 @@ def _placeholder_arguments_result(name: str, arguments: dict) -> dict | None:
 _TOOL_CFG_KEY = {
     "run_bash": "bash", "run_code": "code", "run_tasks": "run_tasks",
     "websearch": "websearch", "webfetch": "webfetch", "load_skill": "load_skill",
+    "schedule_task": "schedule_task", "memory": "memory",
 }
 
 
@@ -598,6 +799,8 @@ def _build_sub_tools(bash_cfg: dict | None,
         subs.append(websearch_tool_schema())
     if TOOLS_CONFIG.get("webfetch", {}).get("enabled"):
         subs.append(webfetch_tool_schema())
+    if TOOLS_CONFIG.get("search_history", {}).get("enabled"):
+        subs.append(search_history_tool_schema())
     if skills_ctx:
         subs.append(skills_mod.load_skill_tool_schema())
     if mcp_discovery:
@@ -685,6 +888,21 @@ def _execute_tool(name: str, arguments: dict, bash_cfg: dict | None,
             cap = int(cfg.get("max_chars") or 12000)
             cfg["max_chars"] = max(200, min(max_chars, cap))
         return run_webfetch(url, cfg=cfg, on_progress=on_progress)
+    if name == "search_history":
+        # 跨会话历史检索：结果数上限以服务端配置为准，模型只能调小（夹取 1~20）。
+        query = str(arguments.get("query") or "")
+        cfg = dict(TOOLS_CONFIG.get("search_history") or {})
+        max_results = arguments.get("max_results")
+        if isinstance(max_results, int) and max_results > 0:
+            cfg["max_results"] = max(1, min(max_results, 20))
+        return run_search_history(query, cfg=cfg, on_progress=on_progress)
+    if name == "schedule_task":
+        # 定时任务管理：工作空间 / 当前会话 / 任务数上限由 server 注入 bash_cfg
+        return run_schedule_task(arguments,
+                                 ctx=bash_cfg.get("_schedule_ctx") or {})
+    if name == "memory":
+        # 长期记忆：参数上限以服务端配置为准（tools.py 内做钳制）
+        return run_memory(arguments, cfg=dict(TOOLS_CONFIG.get("memory") or {}))
     return {"ok": False, "error": f"未知工具：{name}", "env": get_shell_label(),
             "exit_code": None, "stdout": "", "stderr": f"未知工具：{name}",
             "truncated": False}
@@ -758,13 +976,16 @@ def _accum_tool_call_frag(tc_frags: dict, tc: Any) -> None:
 
 def _stream_model_call(model, kwargs: dict, *,
                        sse: Callable[[dict], None],
-                       stop_event=None) -> dict:
+                       stop_event=None,
+                       reasoning_budget: int | None = None) -> dict:
     """
-    流式调用模型：content 分片**实时**经 sse 以 delta 事件推送
-    （模型边生成、前端边显示），tool_calls 分片归集，流结束后统一返回。
+    流式调用模型：content 分片**实时**经 sse 以 delta 事件推送、
+    reasoning_content 分片实时以 reasoning 事件推送（思考折叠块），
+    前端边生成边显示；tool_calls 分片归集，流结束后统一返回。
 
     返回 dict:
         content       —— 本轮完整文本（可能为空，如纯工具轮）
+        reasoning     —— 本轮完整思考文本（reasoning_content 累积，可能为空）
         tool_calls     —— [{"id","name","arguments"(JSON 字符串)}]，已归集
         finish_reason  —— "stop" / "tool_calls" / "length" 等（截断判断用）
         pushed         —— 是否已有文本推给前端（True 时调用方不可再降级
@@ -780,6 +1001,7 @@ def _stream_model_call(model, kwargs: dict, *,
     tc_frags: dict[int, dict] = {}
     finish_reason = None
     pushed = False
+    unfinished = False   # 本轮是否只产出了思考 / 半成品（主循环据此走旁路）
     err = None
     _round_cache.value = None  # 每轮先清空，避免沿用上一轮的命中数据
     # usage 与 timings 可能分处不同 chunk，收集完后统一发一次 usage 事件
@@ -791,6 +1013,7 @@ def _stream_model_call(model, kwargs: dict, *,
         stream = _create_with_fallback(
             model.client,
             kwargs | {"stream": True, "stream_options": {"include_usage": True}},
+            reasoning_budget=reasoning_budget,
         )
         for chunk in stream:
             if stop_event is not None and stop_event.is_set():
@@ -818,8 +1041,11 @@ def _stream_model_call(model, kwargs: dict, *,
                 pushed = True
             rc = _msg_field(delta, "reasoning_content")
             if rc:
-                # thinking 模型未关闭 thinking：先收集，仅整轮无正文时兜底
+                # thinking 开启：实时推 reasoning 事件（前端思考折叠块 + server 落盘）。
+                # 不能只收集不推送——旧写法在有 tool_calls 时会把整段思考丢掉，
+                # 用户只看到一串 bash 卡片和最后的结论。
                 reasoning_parts.append(rc)
+                sse({"type": "reasoning", "content": rc})
                 pushed = True   # 已有产出，中途失败不得整轮重放
             # 不要 continue：部分实现会在同一 delta 里同时带正文尾部与 tool_calls 首片
             tcs = _msg_field(delta, "tool_calls") or []
@@ -851,20 +1077,25 @@ def _stream_model_call(model, kwargs: dict, *,
         sse({"type": "usage", "usage": usage_obj})
 
     content = "".join(content_parts)
+    reasoning = "".join(reasoning_parts)
     tool_calls = [
         {"id": f["id"] or ("call_%d" % idx), "name": f["name"],
          "arguments": f["arguments"]}
         for idx, f in sorted(tc_frags.items())
         if f["name"] or f["arguments"]
     ]
-    if not content and not tool_calls and reasoning_parts:
-        # 整轮只有思考没有正文（thinking 未关）：兜底当作答案推送，
-        # 避免用户看到空白回复（与 stream_llm 的策略一致）
-        content = "".join(reasoning_parts)
+    if not content and not tool_calls and reasoning:
+        # 预算被思考耗光、一个正文字都没吐：思考已实时推 reasoning 事件，
+        # 这里只推短占位，避免把整段 thinking 当答案塞进 messages / 落盘
+        # （与 stream_llm 的策略一致）。全文仍在思考折叠块里可见。
+        content = UNFINISHED_ANSWER_PLACEHOLDER
         sse({"type": "delta", "content": content})
         pushed = True
-    return {"content": content, "tool_calls": tool_calls,
+        unfinished = True
+    return {"content": content, "reasoning": reasoning,
+            "tool_calls": tool_calls,
             "finish_reason": finish_reason, "pushed": pushed, "error": err,
+            "unfinished": unfinished,
             "cache": getattr(_round_cache, "value", None)}
 
 
@@ -884,8 +1115,7 @@ def _merge_same_role(messages: list[dict]) -> list[dict]:
         content = m.get("content")
         if content is None:
             content = ""
-        elif not isinstance(content, str):
-            content = str(content)
+        # 多模态 list content 原样保留（str() 会把图片片段变成垃圾文本）
         prev = merged[-1] if merged else None
         can_merge = (
             prev is not None
@@ -895,12 +1125,76 @@ def _merge_same_role(messages: list[dict]) -> list[dict]:
             and role != "tool"
         )
         if can_merge:
-            prev["content"] = (prev.get("content") or "") + "\n\n" + content
+            prev["content"] = _merge_content(prev.get("content"), content)
         else:
             item = dict(m)
             item["content"] = content
             merged.append(item)
     return merged
+
+
+def apply_steering(work: list[dict], msg: dict | None,
+                   trace_out: list[dict] | None = None,
+                   sse: Callable[[dict], None] | None = None,
+                   round_no: int = 0,
+                   merge_tail_user: bool = False) -> bool:
+    """把一条回合内引导 append 到 work 末尾——**唯一允许的注入方式**。
+
+    铁律：绝不插入历史中部、绝不改写已有消息、绝不碰 L0 / tools schema。
+    work 前缀（L0 + L1 + 本轮已生成轨迹）逐 token 不变，KVMem 的 128-token
+    块全部仍可命中；新增引导的代价等于正常追加一条 user 消息。
+
+    唯一例外 merge_tail_user=True（只在 run_agent_loop 的**第 0 轮**）：
+    此时还没发出过任何 LLM 请求，压根没有 KV 前缀可损失；把引导并进末尾
+    那条入口 user，使 work 与「下一轮 apply_context_strategy 用
+    normalize_message_sequence 合并磁盘里两条相邻 user」的结果逐 token
+    一致。若这里仍保留两条独立 user，后续轮次直发 work 而下一轮却合并，
+    就会在 steer 处制造一次额外分叉。合并规则与 normalize 完全相同。
+
+    trace_out 始终追加**独立**的 steer 消息：compact_trace 按发生顺序写进
+    context.json，下一轮 merge_disk_trace 再按同一顺序补回。
+    steering_applied 是纯 UI 旁路事件，绝不进 tool_result / 任何回喂字段。
+    """
+    if not isinstance(msg, dict) or not isinstance(work, list):
+        return False
+    tail = work[-1] if work and isinstance(work[-1], dict) else None
+    can_merge = bool(
+        merge_tail_user and tail and tail.get("role") == "user"
+        and not tail.get("tool_calls")
+        and not steer_mod.is_steer_message(tail))
+    if can_merge:
+        merged = dict(tail)
+        # 末尾 user 可能带图片（list content）：用统一合并函数，图片不丢
+        merged["content"] = _merge_content(tail.get("content"), msg.get("content"))
+        merged_ids = list(merged.get("_merged_ids") or [])
+        if msg.get("id"):
+            merged_ids.append(msg["id"])
+        if merged_ids:
+            merged["_merged_ids"] = merged_ids
+        work[-1] = merged
+    else:
+        work.append(dict(msg))
+    if trace_out is not None:
+        trace_out.append(dict(msg))
+    if sse is not None:
+        sse({"type": "steering_applied", "id": msg.get("id") or "",
+             "content": msg.get("content") or "", "round": round_no})
+    return True
+
+
+def _attach_round(emit: Callable[[dict], None],
+                  holder: list[int]) -> Callable[[dict], None]:
+    """给所有 SSE 展示事件补上当前轮号（纯 UI 旁路，绝不进 messages）。
+
+    holder[0] 由主循环在每轮开始更新；工具执行线程的心跳 / 结果也在本轮内
+    到达，读到的仍是本轮号。用 setdefault 保证调用方显式写好的 round
+    （如 steering_applied）不被覆盖。子任务循环有自己独立的 holder。
+    """
+    def _wrapped(obj: dict) -> None:
+        o = dict(obj)
+        o.setdefault("round", holder[0])
+        emit(o)
+    return _wrapped
 
 
 def run_agent_loop(
@@ -909,6 +1203,7 @@ def run_agent_loop(
     *,
     temperature: float | None = None,
     max_tokens: int | None = None,
+    reasoning_budget: int | None = None,
     stop_event=None,
     max_rounds: int = DEFAULT_MAX_ROUNDS,
     sse: Callable[[dict], None] | None = None,
@@ -926,6 +1221,7 @@ def run_agent_loop(
     result_meta: dict | None = None,
     task_index: int | None = None,
     trace_out: list[dict] | None = None,
+    steering=None,
 ) -> str:
     """
     执行一轮带工具调用的对话，返回最终答案文本（可能为空，如被中断）。
@@ -953,13 +1249,20 @@ def run_agent_loop(
                          req_id+task_index 精确杀掉该子任务的 bash，而不影响其余
                          并行子任务。顶层请求为 None。
         trace_out:       可选列表——按发生顺序回填本轮真实产生的
-                         assistant(tool_calls) / role=tool 消息（不含入参历史），
-                         供服务端写回存盘历史，让下一轮模型能看见真实 stdout。
+                         assistant(tool_calls) / role=tool 消息，以及回合内
+                         引导的 role=user 消息（不含入参历史），供服务端写回
+                         存盘历史，让下一轮模型能看见真实 stdout 与引导。
                          子任务循环不传，其子工具结果不进主历史（避免膨胀）。
+        steering:       SteeringMailbox——在每个轮边界 drain 一次并 append 到
+                         work 末尾（绝不插入中部 / 绝不改写已有消息）。只有主
+                         循环传，子任务不继承，避免子任务前缀分叉。
     """
-    if sse is None:
-        def sse(_obj: dict) -> None:  # noqa: E702
-            return
+    # 展示事件统一带轮号：前端据此把「本轮思考」和「本轮工具卡片」装进同一组，
+    # 避免多轮时思考全堆在顶部、bash 全堆在下面无法对应。纯展示字段，
+    # 不进 messages / tools schema / compute_identity，KV 前缀不受影响。
+    _downstream = sse if sse is not None else (lambda _o: None)
+    _round_holder = [0]
+    sse = _attach_round(_downstream, _round_holder)
 
     if model is None:
         model = _get_model(config)
@@ -978,8 +1281,26 @@ def run_agent_loop(
             and str(base_messages[-1].get("content") or "").strip() == request_prompt.strip()):
         base_messages = base_messages[:-1]
     final_parts: list[str] = []
+    # 跨轮累积思考文本，只用于本地比对半成品，绝不进 messages / tools schema /
+    # compute_identity。模型会把「前几轮的思考」复述进本轮正文（2026-11-21
+    # 13:01 实测 21726 字符与累积 reasoning 重合 100%），只比本轮会漏判。
+    reasoning_all_parts: list[str] = []
     max_rounds = max(1, int(max_rounds))
     tools_active = bool(tools)
+    # ---- 停滞检测 + 进展驱动的预算（2026-11-19）----
+    # 旧实现拿「总轮数」同时当保险丝和「卡住换方式」的开关，正常多步改动
+    # 会被第 N 轮的强制收尾腰斩。现在：max_rounds 只做基础预算，有进展自动
+    # 续期；「换方式」由 stall 状态机按连续无进展轮数单独触发。
+    stall_cfg = stall_mod.resolve_config(bash_cfg)
+    tracker = stall_mod.StallTracker(stall_cfg)
+    base_budget = max_rounds
+    active_budget = base_budget
+    extensions_used = 0
+    hard_cap = base_budget + (
+        stall_cfg["extension_rounds"] * stall_cfg["max_extensions"]
+        if stall_cfg["enabled"] and base_budget >= stall_mod.MIN_AUTO_EXTEND_ROUNDS
+        else 0)
+    exhausted = False
     # run_tasks 防重跑：整个请求只允许真正执行一次任务拆分。
     # 小模型常见“汇总轮不满意再拆一次”，没有这道约束就会把整组子任务
     # 原样重跑（token 双倍、用户等待双倍）。
@@ -998,21 +1319,42 @@ def run_agent_loop(
     diff_extra_files: set[str] = set()
     diff_extra_dirs: set[str] = set()
 
-    for _round in range(max_rounds):
+    for _round in range(hard_cap):
+        # 本轮号随所有展示事件下发（含 reasoning / delta_retract / tool_call /
+        # tool_result），前端按它分组；轮首设置一次，整个工具执行阶段都不变。
+        _round_holder[0] = _round + 1
+        # 预算没续上：不禁用工具、不打断正在跑的改动，直接走统一收尾。
+        if _round >= active_budget:
+            exhausted = True
+            break
         # 本轮是否发生过“文本 tool_call 兜底解析”（入上下文前要剥掉标记）
         text_tool_calls = False
-        # 最后一轮强制出结论：旧逻辑把最终答案轮也占掉一个工具轮，模型每轮都
-        # 调工具就会用满 N 轮 → 先发 agent_end(max_rounds)，再额外做第 N+1 次
-        # 收尾总结调用；任务明明做完也被标成「轮数上限」。现在第 N 轮禁用工具
-        # 并明确告知模型收尾，最多 N 次模型调用，正常完成走 completed。
-        no_tools_this_round = (max_rounds > 1 and _round == max_rounds - 1)
+        steered_this_round = False
+        changes: list = []
+        # 只有「确认不再续期」的最后一轮才禁用工具强制出结论。可能续期的
+        # 那一轮照常挂工具，轮末按真实进展决定是否追加预算 —— 这正是
+        # 旧实现把正常批量改动砍在第 20 轮的原因。
+        can_extend = tracker.can_extend(base_budget, extensions_used)
+        no_tools_this_round = (active_budget > 1
+                               and _round == active_budget - 1
+                               and not can_extend)
         if stop_event is not None and stop_event.is_set():
             sse({"type": "agent_end", "reason": "stopped"})
             break
 
+        # ---- 回合内引导：轮边界把排队指令 append 到 work 末尾 ----
+        # 只在轮首 drain，不打断正在生成的 token 流、不中止工具执行。
+        # 前缀（L0 + L1 + 本轮已生成轨迹）保持逐位一致，KVMem 命中不归零。
+        # 普通 chat 模式没有轮边界，server 侧不创建 mailbox，这里 steering 为 None。
+        injected = steering.drain() if steering is not None else None
+        if injected:
+            steered_this_round = True
+            apply_steering(work, injected, trace_out, sse, _round + 1,
+                           merge_tail_user=(_round == 0))
         call_messages = work
         if no_tools_this_round and tools_active:
-            call_messages = work + [{"role": "user", "content": _LAST_ROUND_PROMPT}]
+            call_messages = work + [
+                {"role": "user", "content": _LAST_ROUND_PROMPT}]
         kwargs = {
             "model": model.model_id,
             "messages": call_messages,
@@ -1032,7 +1374,8 @@ def run_agent_loop(
         round_started = time.monotonic()
         # 日志：登记本轮实际发出的 messages + 参数（面板"📤 发给模型"）
         call_entry = _log_llm_call(sse, request_id, loop_id, _round + 1, model, kwargs)
-        sres = _stream_model_call(model, kwargs, sse=sse, stop_event=stop_event)
+        sres = _stream_model_call(model, kwargs, sse=sse, stop_event=stop_event,
+                                  reasoning_budget=reasoning_budget)
         streamed = sres["pushed"]
         round_finish = ""  # 本轮 finish_reason（"length" = 被 max_tokens 截断）
 
@@ -1050,7 +1393,8 @@ def run_agent_loop(
             # 流式失败轮可能残留的命中数据，避免日志把上轮命中率记到本轮。
             _round_cache.value = None
             try:
-                resp = _create_with_fallback(model.client, kwargs | {"stream": False})
+                resp = _create_with_fallback(model.client, kwargs | {"stream": False},
+                                             reasoning_budget=reasoning_budget)
                 # 非流式降级路径同样读 usage（含 timings 多口径），保证日志里也有命中统计
                 resp_usage = _msg_field(resp, "usage")
                 resp_timings = response_field(resp, "timings")
@@ -1086,6 +1430,16 @@ def run_agent_loop(
                 break
             content = _msg_field(m, "content") or ""
             tool_calls = _normalize_tool_calls(m)
+            reasoning_text = _msg_field(m, "reasoning_content") or ""
+            if reasoning_text:
+                # 非流式降级路径同样要推思考（前端折叠块 + server 落盘）
+                _push_text(sse, reasoning_text, event_type="reasoning")
+            if not content and not tool_calls and reasoning_text:
+                # 只有思考没正文也无工具调用：思考已推 reasoning 事件，
+                # 只留短占位（与流式路径一致，绝不把整段 thinking 当答案落盘）；
+                # 有工具调用时不兜底，否则下面会把同一段思考再推一遍。
+                content = UNFINISHED_ANSWER_PLACEHOLDER
+                sres["unfinished"] = True
             streamed = False
             round_finish = _msg_field(choice, "finish_reason") or ""
             _log_llm_response(sse, call_entry, request_id, loop_id, _round + 1,
@@ -1093,6 +1447,9 @@ def run_agent_loop(
                               content=content, tool_calls=tool_calls,
                               finish_reason=_msg_field(choice, "finish_reason") or "",
                               extra={"fallback": True})
+            # 降级响应的思考不在 sres 里，补回去供下面的半成品判定比对
+            if reasoning_text:
+                sres["reasoning"] = reasoning_text
         elif sres["error"] is not None:
             # 流式中途失败（已推送部分文本）：如实报错并收尾。
             # 不重试——重发会让前端重复渲染已显示的内容。
@@ -1124,27 +1481,66 @@ def run_agent_loop(
                               content=content, tool_calls=tool_calls,
                               finish_reason=sres.get("finish_reason") or "")
 
+        # 本轮思考纳入跨轮累积（只用于半成品比对，不进上下文）。封顶 20 万
+        # 字符，避免超长会话里每轮做无界字符串扫描。
+        cur_reasoning = sres.get("reasoning") or ""
+        if cur_reasoning:
+            reasoning_all_parts.append(cur_reasoning)
+        reasoning_all = "".join(reasoning_all_parts)[-200000:]
+
         # 兜底：小模型（xxs-128k 实测）多轮工具循环后可能不走 function calling
-        # 协议，而把调用写成文本 tool_call 标记。从文本切出调用继续循环，
-        # 避免原始标记被当最终答案推给用户。
+        # 协议，而把调用写成文本 tool_call 标记（<tool_call> 或 Qwen 系的
+        # <function_calls><invoke ...>）。从文本切出调用继续循环，避免原始
+        # 标记被当最终答案推给用户。
+        # 收尾轮（no_tools_this_round）刻意**不解析执行**：本轮没挂 tools、轮数
+        # 已尽，解析出来只会去跑本不该跑的命令。这些标记由下面的
+        # _strip_text_tool_calls（含未闭合块）剥掉，并让 _is_unfinished_answer
+        # 把整段「我准备去跑 sed…」判成半成品走旁路，而不是当最终答案落盘。
         if (not tool_calls and not no_tools_this_round
-                and _TC_OPEN in (content or "")):
+                and _has_text_tool_markers(content)):
             tool_calls = _extract_text_tool_calls(content)
             text_tool_calls = bool(tool_calls)
 
         if not tool_calls:
             # 无工具调用：模型给出最终答案。
-            # 流式路径下文本已逐 chunk 推送（streamed=True），这里只记账；
+            # 流式路径下原文已逐 chunk 推送（streamed=True），这里只记账；
             # 非流式降级路径才需要补推。
-            content = _strip_text_tool_calls(content)
-            if not streamed:
+            raw_content = content or ""   # 已推给前端 / 会被 persist 的原始文本
+            content = _strip_text_tool_calls(raw_content)
+            unfinished = (bool(sres.get("unfinished"))
+                          or _is_unfinished_answer(
+                              raw_content, cur_reasoning,
+                              finish_reason=round_finish,
+                              reasoning_all=reasoning_all))
+            if unfinished and raw_content != UNFINISHED_ANSWER_PLACEHOLDER:
+                # 半成品只给人看：流式路径把原文从答案气泡撤回到该轮
+                # 思考/计划块（旁路），非流式路径直接以 reasoning 事件推送；
+                # 两端都只把短占位写进 messages / context.json，避免几万字符
+                # 思考复述被后续每一轮背着（2026-11-19 会话实测 3.9 万字符）。
+                if streamed:
+                    # unfinished=True 让前端把撤回的原文塞进折叠思考块，
+                    # 而不是默认展开的「计划」卡片——几万字符不该糊在页面上。
+                    sse({"type": "delta_retract", "content": raw_content,
+                         "unfinished": True})
+                    _push_text(sse, UNFINISHED_ANSWER_PLACEHOLDER)
+                else:
+                    _push_text(sse, raw_content, event_type="reasoning")
+                    _push_text(sse, UNFINISHED_ANSWER_PLACEHOLDER)
+                content = UNFINISHED_ANSWER_PLACEHOLDER
+            elif unfinished:
+                # 上游（流式兜底 / 非流式降级）已把 content 换成占位；
+                # 非流式路径还没推给前端，这里补推一次。
+                content = UNFINISHED_ANSWER_PLACEHOLDER
+                if not streamed:
+                    _push_text(sse, content)
+            elif not streamed:
                 _push_text(sse, content)
             final_parts.append(content)
-            # 达到生成长度上限（max_tokens）被截断 → 自动续写：把已生成文本作为
-            # assistant 消息入上下文，追一条"紧接上文续写"的指令再调模型（不带
-            # tools，防止续写轮又跑去调工具）。delta 实时推送，前端无感拼接。
-            # 仍不完整 → truncated 标记如实下发（前端给可见提示，用户可调大
-            # max_tokens 或手动发"继续"）。与 /api/tasks 的 TASK_MAX_CONTINUE 同策。
+            # 达到生成长度上限（max_tokens）被截断 → 只如实下发 truncated 标记，
+            # 前端给可见提示，用户显式发送「继续」走标准 chat 路径（干净的 user
+            # 消息，模型能重新调工具）。自动续写循环保留在下方但默认关闭
+            # （AGENT_MAX_CONTINUE=0）；续写时不带 tools，防止又跑去调工具。
+            # 与 /api/tasks 的 TASK_MAX_CONTINUE 同策。
             cont_rounds = 0
             still_truncated = round_finish == "length"
             while (still_truncated and cont_rounds < AGENT_MAX_CONTINUE
@@ -1183,18 +1579,33 @@ def run_agent_loop(
             if result_meta is not None:
                 result_meta["truncated"] = still_truncated
                 result_meta["continue_rounds"] = cont_rounds
+                result_meta["unfinished"] = unfinished
+                result_meta["finish_reason"] = round_finish
             sse({"type": "agent_end", "reason": "completed",
-                 "truncated": still_truncated, "continue_rounds": cont_rounds})
+                 "truncated": still_truncated, "continue_rounds": cont_rounds,
+                 "unfinished": unfinished, "finish_reason": round_finish})
             break
 
-        # 有工具调用：模型附带的文本是"思考/计划"（不是最终答案）。
-        # 流式期间它已按 delta 实时推送过——发一条 delta_retract 让前端
-        # 把这段文本从答案气泡撤回到思考块（折叠展示），与最终答案区分。
+        # 有工具调用：模型附带的正文是"计划/说明"（不是最终答案）。
+        # thinking 的 reasoning_content 已在 _stream_model_call 里实时以 reasoning
+        # 事件推进思考块；这里只处理正文：流式期间它按 delta 推过，发一条
+        # delta_retract 让前端从答案气泡撤回、追加到同一思考块。
         if content:
+            # 工具轮的正文同样可能是 thinking 残片（2026-11-21 13:01 实测
+            # 21726 字符、尾部带 </think>，与跨轮累积 reasoning 重合 100%）。
+            # 旧实现只撤回 UI 显示，却把它原样塞进 assistant(tool_calls)，
+            # 于是后续每一轮请求都背着这几万字符。这里补上半成品判定：
+            # 原文改走折叠思考块，messages / 存盘历史只留空正文。
+            step_unfinished = _is_unfinished_answer(
+                content, cur_reasoning, finish_reason=round_finish,
+                reasoning_all=reasoning_all)
             if streamed:
-                sse({"type": "delta_retract", "content": content})
+                sse({"type": "delta_retract", "content": content,
+                     "unfinished": step_unfinished})
             else:
                 _push_text(sse, content, event_type="reasoning")
+            if step_unfinished:
+                content = ""   # 半成品绝不进 messages / 存盘历史
         # 文本 tool_call 场景：入上下文前剥掉标记，防止下一轮模型继续模仿该格式
         assistant_step = _assistant_message(
             None,
@@ -1278,12 +1689,19 @@ def run_agent_loop(
         results_by_id: dict[str, dict] = {}
         rt_calls = [d for d in dispatch if d[0]["name"] == "run_tasks"]
         bash_calls = [d for d in dispatch if d[0]["name"] != "run_tasks"]
+        # 连续无进展更深时拦下与上一轮完全相同的命令：不执行、不产生副作用、
+        # 也不白烧一轮模型调用；换写法 / 换工具的命令不受影响。
+        blocked_ids = (tracker.blocked_calls(dispatch)
+                       if stall_cfg["enabled"] else set())
 
         def _exec_one(tc, arguments, command, call_id, task_index=None) -> dict:
             started = time.monotonic()
             bad = (_parse_error_result(arguments)
                    or _placeholder_arguments_result(tc["name"], arguments)
                    or _disabled_tool_result(tc["name"], bash_cfg))
+            if bad is None and call_id in blocked_ids:
+                bad = stall_mod.blocked_result(command, tracker.streak,
+                                               tracker.hint())
             if bad is not None:
                 # 参数 JSON 不合法 / 抄了历史占位符 / 工具本轮未启用：如实告知模型错在哪，
                 # 别静默丢成空命令（那只会得到「关键词为空」并连错好几轮）。
@@ -1399,6 +1817,7 @@ def run_agent_loop(
                     split_records=split_records,
                     need_summary=need_summary,
                     full_results=rt_full,
+                    sub_max_rounds=max_rounds,
                 )
                 if rt_result.get("ok") and not need_summary:
                     skip_summary = True
@@ -1431,12 +1850,47 @@ def run_agent_loop(
                      "call_ids": [d[3] for d in bash_calls],
                      "changes": changes})
 
-        # 剩余轮数回告模型：本地小模型常反复读同一个文件把预算烧光（会话
-        # 2026-11-15_14-22-52 里 8 轮有 5 轮是重复 findstr / 读 config）。
-        # 放在 tool 结果里，不改 messages 结构、不动 L0 前缀。
+        # ---- 停滞观察：算签名必须早于注入任何动态字段 ----
+        # 只看本轮真实执行结果；rounds_left / stall_* 若进了签名，模型光是
+        # 看到字段变化就会被误判成「有进展」。
+        obs = (tracker.observe(dispatch=dispatch, results_by_id=results_by_id,
+                               changes=changes, steered=steered_this_round)
+               if stall_cfg["enabled"] else
+               {"progress": False, "streak": 0, "warning": False,
+                "repeated": [], "hint": ""})
+        if obs["warning"]:
+            warn_event = {"type": "stall_warning", "round": _round + 1,
+                          "streak": obs["streak"], "repeated": obs["repeated"]}
+            if task_index is not None:
+                warn_event["task_index"] = task_index
+            sse(warn_event)
+            # 给模型的引导只写进当轮 tool 结果（新增 token，不动 L0 前缀）；
+            # 原有失败 hint 保留，别把对症改法覆盖掉。
+            for r in results_by_id.values():
+                if isinstance(r, dict):
+                    r["stall_hint"] = obs["hint"]
+                    if not r.get("hint"):
+                        r["hint"] = obs["hint"]
+        # 有进展且预算将尽 → 先续期再算 rounds_left：否则模型在第 N 轮
+        # 看到 0 会按提示词「接近 0 直接给结论」提前收尾，续期就白做了。
+        if (stall_cfg["enabled"] and can_extend and obs["progress"]
+                and tracker.streak == 0
+                and _round + 1 >= active_budget - 1):
+            added = stall_cfg["extension_rounds"]
+            active_budget += added
+            extensions_used += 1
+            ext_event = {"type": "budget_extended", "round": _round + 1,
+                         "added": added, "budget": active_budget,
+                         "extensions_used": extensions_used}
+            if task_index is not None:
+                ext_event["task_index"] = task_index
+            sse(ext_event)
+        # 剩余轮数按动态预算回告（续期后自动变大，模型不会提前摆烂）。
         for r in results_by_id.values():
             if isinstance(r, dict):
-                r["rounds_left"] = max_rounds - (_round + 1)
+                r["rounds_left"] = max(0, active_budget - (_round + 1))
+                if stall_cfg["enabled"] and obs["streak"]:
+                    r["stall_streak"] = obs["streak"]
 
         # 按原始顺序把结果回填进 work（role=tool 必须与 tool_calls 的 id 配对）
         for tc, _arguments, _command, call_id in dispatch:
@@ -1451,6 +1905,13 @@ def run_agent_loop(
             if trace_out is not None:
                 trace_out.append(dict(tool_step))
 
+        # 整轮命令全被拦且仍不换策略：别再空转烧模型调用，直接收尾总结。
+        if (stall_cfg["enabled"] and blocked_ids
+                and len(blocked_ids) >= len(dispatch)
+                and obs["streak"] >= tracker.block_after + 2):
+            exhausted = True
+            break
+
         # need_summary=False：模型已声明“各子任务结果即交付物”→ 跳过汇总轮，
         # 完整子任务结果拼接为最终答案（分片推送，前端与流式渲染一致），
         # 不再产生任何额外模型调用。被截断的子任务在拼接块里带可见标记。
@@ -1461,13 +1922,15 @@ def run_agent_loop(
             sse({"type": "agent_end", "reason": "completed"})
             break
     else:
-        # for 正常结束（未 break）= 用满轮数仍未收敛。
+        exhausted = True
+    if exhausted:
+        # 循环走满（或预算未续上 / 判定为停滞）= 仍未收敛。
         # 不再裸停：先做一次不带 tools 的收尾调用，让模型基于已执行的步骤
         # 输出总结；agent_end 放在总结推送之后，避免前端先标记「已结束」再收文本。
         # 日志：收尾调用也是一次真实模型调用（messages 即 work，另附一条
         # 要求总结的用户消息——该消息在 _summarize_after_max_rounds 内构造）
         sum_call = _log_llm_call(
-            sse, request_id, loop_id, max_rounds + 1, model,
+            sse, request_id, loop_id, active_budget + 1, model,
             {"temperature": temperature, "max_tokens": max_tokens,
              "tools": [], "messages": work},
             extra={"summary": True,
@@ -1475,14 +1938,17 @@ def run_agent_loop(
         sum_started = time.monotonic()
         summary = _summarize_after_max_rounds(
             model, work, temperature=temperature, max_tokens=max_tokens,
+            reasoning_budget=reasoning_budget,
             sse=sse, stop_event=stop_event,
         )
-        _log_llm_response(sse, sum_call, request_id, loop_id, max_rounds + 1,
+        _log_llm_response(sse, sum_call, request_id, loop_id, active_budget + 1,
                           duration_ms=(time.monotonic() - sum_started) * 1000,
                           content=summary or "", finish_reason="stop")
         if summary:
             final_parts.append(summary)
-        sse({"type": "agent_end", "reason": "max_rounds"})
+        sse({"type": "agent_end", "reason": "max_rounds",
+             "stalled": bool(stall_cfg["enabled"] and tracker.streak),
+             "extensions_used": extensions_used})
 
     if result_meta is not None:
         # 各 break 路径（出错 / 用户停止 / max_rounds 收尾）未设置时的默认值；
@@ -1513,6 +1979,7 @@ def run_subtasks(
     split_records: list[dict] | None = None,
     need_summary: bool = True,
     full_results: list[dict] | None = None,
+    sub_max_rounds: int | None = None,
 ) -> dict:
     """
     执行 run_tasks 工具：把模型给出的子任务清单按 group 并行/分批执行。
@@ -1571,8 +2038,23 @@ def run_subtasks(
         # 这里做时间节流（≥0.4s 一写）+ 结束补写，内容不丢。
         sub_trace: list[dict] = []
         sub_diffs: list[dict] = []
-        pending_reasoning: list[str] = []
+        # 与父任务同构的按轮分组痕迹：分栏刷新回放时，每段思考紧贴该轮工具卡片。
+        sub_rounds: dict[int, dict] = {}
+        pending_reasoning: list[tuple[int, str]] = []
         last_hist_write = [0.0]
+
+        def _sub_round_of(obj: dict) -> int:
+            try:
+                return max(1, int(obj.get("round") or 1))
+            except (TypeError, ValueError):
+                return 1
+
+        def _sub_round_slot(r: int) -> dict:
+            return sub_rounds.setdefault(
+                r, {"round": r, "reasoning": "", "tools": []})
+
+        def _sub_rounds_snapshot() -> list[dict]:
+            return [sub_rounds[k] for k in sorted(sub_rounds)]
 
         def _flush_reasoning(force: bool = False) -> None:
             if not history_folder or not pending_reasoning:
@@ -1580,9 +2062,14 @@ def run_subtasks(
             now = time.monotonic()
             if force or now - last_hist_write[0] >= 0.4:
                 last_hist_write[0] = now
-                delta = "".join(pending_reasoning)
+                delta_all = "".join(t for _, t in pending_reasoning)
+                for r, t in pending_reasoning:
+                    _sub_round_slot(r)["reasoning"] += t
                 pending_reasoning.clear()
-                save_agent_history(history_folder, sub_msg_id, {"reasoning_delta": delta})
+                save_agent_history(history_folder, sub_msg_id, {
+                    "reasoning_delta": delta_all,   # 兼容旧的单字段全量文本
+                    "rounds": _sub_rounds_snapshot(),
+                })
 
         def sub_sse(obj: dict) -> None:
             o = dict(obj)
@@ -1596,17 +2083,27 @@ def run_subtasks(
                 # 但痕迹要落盘，供刷新回放
                 if ty == "agent_end" and history_folder:
                     _flush_reasoning(force=True)
-                    save_agent_history(history_folder, sub_msg_id,
-                                       {"end_reason": o.get("reason") or ""})
+                    save_agent_history(history_folder, sub_msg_id, {
+                        "end_reason": o.get("reason") or "",
+                        "rounds": _sub_rounds_snapshot(),
+                    })
                 return
-            if history_folder and ty == "reasoning":
-                pending_reasoning.append(o.get("content") or "")
+            if history_folder and ty in ("reasoning", "delta_retract"):
+                # delta_retract 是流式工具轮被撤回的正文，同样属于思考块内容；
+                # 旧写法只认 reasoning，刷新回放时这段会凭空消失。
+                pending_reasoning.append((_sub_round_of(o), o.get("content") or ""))
                 _flush_reasoning()
             elif history_folder and ty == "tool_call":
                 _flush_reasoning(force=True)
                 # 与父任务共用构造函数：完整参数旁路落盘（不进模型上下文）
-                sub_trace.append(tool_hist.tool_entry_from_event(o))
-                save_agent_history(history_folder, sub_msg_id, {"tools": list(sub_trace)})
+                entry = tool_hist.tool_entry_from_event(o)
+                entry["round"] = _sub_round_of(o)
+                _sub_round_slot(entry["round"])["tools"].append(entry)
+                sub_trace.append(entry)
+                save_agent_history(history_folder, sub_msg_id, {
+                    "tools": list(sub_trace),
+                    "rounds": _sub_rounds_snapshot(),
+                })
             elif history_folder and ty == "tool_result":
                 _flush_reasoning(force=True)
                 cid = o.get("call_id") or ""
@@ -1625,7 +2122,10 @@ def run_subtasks(
                             "duration_ms": o.get("duration_ms") or 0,
                         })
                         break
-                save_agent_history(history_folder, sub_msg_id, {"tools": list(sub_trace)})
+                save_agent_history(history_folder, sub_msg_id, {
+                    "tools": list(sub_trace),
+                    "rounds": _sub_rounds_snapshot(),
+                })
             elif history_folder and ty == "file_diff":
                 # 子任务分栏的文件改动痕迹：刷新后按子消息 id 回放，
                 # 与父消息互不串台（父级 sse_agent 对带 task_index 的事件直接转发）。
@@ -1676,6 +2176,8 @@ def run_subtasks(
                     config=config,
                     temperature=temperature,
                     max_tokens=max_tokens,
+                    reasoning_budget=reasoning_budget,
+                    max_rounds=sub_max_rounds or DEFAULT_MAX_ROUNDS,
                     stop_event=te,
                     sse=sub_sse,
                     tools=sub_tools,
@@ -1794,6 +2296,7 @@ def _summarize_after_max_rounds(
     *,
     temperature: float | None,
     max_tokens: int | None,
+    reasoning_budget: int | None = None,
     sse: Callable[[dict], None],
     stop_event=None,
 ) -> str:
@@ -1818,14 +2321,16 @@ def _summarize_after_max_rounds(
         "temperature": temperature,
         "max_tokens": max_tokens,
     }
-    sres = _stream_model_call(model, kwargs, sse=sse, stop_event=stop_event)
+    sres = _stream_model_call(model, kwargs, sse=sse, stop_event=stop_event,
+                              reasoning_budget=reasoning_budget)
     if sres["error"] is not None:
         if sres["pushed"]:
             # 已推送部分内容：已显示的部分即为总结，另报一条中断提示
             sse({"type": "error", "message": f"收尾总结中断：{sres['error']}"})
             return sres["content"]
         try:
-            resp = _create_with_fallback(model.client, kwargs | {"stream": False})
+            resp = _create_with_fallback(model.client, kwargs | {"stream": False},
+                                         reasoning_budget=reasoning_budget)
         except Exception as e:  # noqa: BLE001
             sse({"type": "error", "message": f"收尾总结失败：{e}"})
             return ""
@@ -1833,6 +2338,12 @@ def _summarize_after_max_rounds(
         choice = choices[0] if choices else None
         m = _msg_field(choice, "message") if choice is not None else None
         content = (_msg_field(m, "content") or "") if m is not None else ""
+        reasoning_text = ((_msg_field(m, "reasoning_content") or "")
+                          if m is not None else "")
+        if reasoning_text:
+            _push_text(sse, reasoning_text, event_type="reasoning")
+        if not content and reasoning_text:
+            content = reasoning_text
         if content:
             _push_text(sse, content)
         return content

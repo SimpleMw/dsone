@@ -35,6 +35,7 @@ websearch / webfetch 另有本模块内的接口兜底配置。
 """
 from __future__ import annotations
 
+import io
 import json
 import os
 import re
@@ -188,6 +189,26 @@ from .bash_process import (  # noqa: E402
 def _normalize(text: str) -> str:
     """小写化 + 压缩连续空白，用于黑名单/白名单的稳健匹配。"""
     return " ".join((text or "").lower().split())
+
+
+def _blocked_pattern_hit(pattern: str, norm: str) -> bool:
+    """黑名单匹配：``*`` 是通配符；以 ``/`` 结尾的路径模式要求命令边界。
+
+    旧的纯子串匹配会把 ``rm -rf /`` 误杀到 ``rm -rf /tmp/xxx``（正常临时
+    目录）。现在：
+    - ``rm -rf /``  → 只命中根目录本身（后面必须是空白 / 管道 / 分号 / 行尾）
+    - ``rm -rf /*`` → 只命中根的直接子项（``*`` 不含 ``/``，``/tmp/xxx`` 不误杀）
+    - 其余模式保持子串匹配，行为不变（如 ``mkfs`` 仍能命中 ``mkfs.ext4``）
+    """
+    p = _normalize(pattern)
+    if not p:
+        return False
+    regex = re.escape(p).replace(r"\*", r"[^/\s|;&><)]*")
+    # 以 / 或 * 结尾的模式必须落在命令边界上：否则 `rm -rf /` 会前缀误配
+    # /tmp/xxx，`rm -rf /*` 会前缀误配 /tmp/xxx（通配只吃一个路径段）。
+    if p.endswith(("/", "*")):
+        regex += r"(?=[\s|;&><)\]]|$)"
+    return re.search(regex, norm) is not None
 
 
 # Windows 上 bash.exe 的常见安装根目录（Git for Windows / MSYS2 / Cygwin）。
@@ -690,10 +711,17 @@ def infer_command_type(command: str) -> str:
     猜测，否则中性命令仍会落回 cmd，等于收敛失败。识别结果照旧写进工具
     返回值的 command_type，模型下一轮能对齐认知。
     """
+    # heredoc（cat > x <<EOF）是纯 bash 语法，cmd.exe 会直接报「此时不应有
+    # <<」；目标文件名带 .bat 也不算 Windows 命令证据。
+    if "<<" in (command or ""):
+        return "posix"
     tokens = _command_tokens(command)
     if not tokens:
         return "posix"
-    if any(t in _WIN_BRIDGE_COMMANDS for t in tokens):
+    # 只有每个子命令都是强 Windows 命令才桥接 cmd：bash 里能直接跑 .exe，
+    # 混入任何 POSIX 段（tasklist | grep 这类）时留在 bash 更稳。旧逻辑
+    # 「任一词命中整条进 cmd」会把 bash 段带崩。
+    if all(t in _WIN_BRIDGE_COMMANDS for t in tokens):
         return "cmd"
     return "posix"
 
@@ -743,6 +771,33 @@ def _quote_shell_exe(exe: str, prof: PlatformProfile) -> str:
     return shlex.quote(path)
 
 
+_PS_PREFIX_RE = re.compile(
+    r"^\s*(?:powershell|pwsh)\s+(?:-\w+\s+)*?-Command\s+(?:\"([^\"]*)\"|'([^']*)')",
+    re.I | re.S)
+_PY_PREFIX_RE = re.compile(
+    r"^\s*(?:python3?\.exe|python3?)\s+-c\s+(?:\"([^\"]*)\"|'([^']*)')",
+    re.I | re.S)
+
+
+def _strip_interpreter_prefix(command: str, kind: str) -> tuple[str, str]:
+    """模型写完整解释器命令行时，剥掉解释器外壳。
+
+    返回 (代码本体, 引号外的尾部 shell 片段)。``python -c "print(1)"``
+    （command_type=python）应桥接成 ``exe -c 'print(1)'``；整行再喂给 -c
+    会让解释器把 ``python`` 当代码执行，直接报「python 不是可识别的语句」。
+    尾部片段（如 `` 2>&1 | head``）留在 bash 侧，语义与模型写的一致。
+    代码必须被完整引号包住才剥离，否则原样保留（行为与旧版一致）。
+    """
+    m = (_PS_PREFIX_RE if kind == "powershell" else _PY_PREFIX_RE).match(
+        command or "")
+    if not m:
+        return command, ""
+    code = m.group(1) if m.group(1) is not None else m.group(2)
+    if code is None:
+        return command, ""
+    return code, (command or "")[m.end():]
+
+
 def _bridge_command(command: str, ct: str, prof: PlatformProfile, *,
                     powershell_path: str | None = None,
                     python_path: str | None = None) -> tuple[str, str]:
@@ -766,12 +821,14 @@ def _bridge_command(command: str, ct: str, prof: PlatformProfile, *,
         if not exe:
             return "", ("识别为 PowerShell，但 PATH 里没有 powershell.exe / pwsh.exe；"
                         "可在设置 → Agent 工具 → 命令执行里手动指定 PowerShell 路径。")
+        inner, tail = _strip_interpreter_prefix(command, "powershell")
         return (prefix + f"{_quote_shell_exe(exe, prof)} -NoProfile -NonInteractive "
-                f"-Command {shlex.quote(command)}"), ""
+                f"-Command {shlex.quote(inner)}{tail}"), ""
     if ct == "python":
         exe = resolve_python(python_path)
+        inner, tail = _strip_interpreter_prefix(command, "python")
         return (prefix + f"{_quote_shell_exe(exe, prof)} -c "
-                f"{shlex.quote(command)}"), ""
+                f"{shlex.quote(inner)}{tail}"), ""
     return "", f"未知 command_type {ct!r}"
 
 
@@ -912,6 +969,53 @@ def describe_shell_env(*, bash_path: str | None = None,
     return text
 
 
+# 外部 CLI 注册表清单：与 describe_shell_env 同模式——启动时冻结、按进程缓存，
+# 只放「有哪些 CLI + 一句话用途 + 关联 skill」；用法细节在 SKILL.md 里按需加载。
+_CLI_REGISTRY_CACHE: dict[str, str] = {}
+
+
+def describe_cli_registry(items: Any = None,
+                          config_path: str | None = None) -> str:
+    """生成【本机 CLI 注册表】：cli.items 非空且启用时注入 L0 system 末尾。
+
+    文本逐 token 稳定（条目进缓存 key），改注册表才重新生成、损失一次前缀命中。
+    无条目时返回空串（调用方跳过拼接）。
+    """
+    entries = []
+    for name, raw in (items or {}).items():
+        if not isinstance(raw, dict):
+            continue
+        cmd = str(raw.get("command") or "").strip()
+        desc = str(raw.get("description") or "").strip()
+        if not cmd or not desc:
+            continue
+        entries.append((str(name), cmd, desc,
+                        str(raw.get("skill") or "").strip(),
+                        str(raw.get("risk") or "read").strip().lower()))
+    if not entries:
+        return ""
+    key = "\n".join(f"{a}|{b}|{c}|{d}|{e}" for a, b, c, d, e in entries)
+    cached = _CLI_REGISTRY_CACHE.get(key)
+    if cached is not None:
+        return cached
+    cfg_hint = str(config_path or "").replace("\\", "/")
+    lines = ["【本机 CLI 注册表】以下命令行工具已登记（config 的 cli.items 段），"
+             "通过 run_bash 直接调用；"]
+    for name, cmd, desc, skill, risk in entries:
+        line = f"- {name}：{cmd} —— {desc}"
+        if skill:
+            line += f"；用法速查先 load_skill「{skill}」"
+        if risk == "write":
+            line += "；含写操作 / 对外发送，执行前先向用户确认"
+        lines.append(line)
+    lines.append(f"- 登记明细（含安装方式）见 {cfg_hint or '配置文件'} 的 cli.items 段；"
+                 "未登记的 CLI 若用户明确要求，也可先跑 --help 了解用法。")
+    text = "\n".join(lines)
+    _CLI_REGISTRY_CACHE[key] = text
+    return text
+
+
+
 _WIN_ABS_RE = re.compile(
     r"(?<![\w/])([A-Za-z]:[\\/][^\s;&|<>\"']*)"
 )
@@ -1014,8 +1118,7 @@ def check_command_safety(command: str, cfg: dict | None = None,
         return False, hard
 
     for pattern in cfg.get("blocked_patterns") or []:
-        p = _normalize(pattern)
-        if p and p in norm:
+        if _blocked_pattern_hit(pattern, norm):
             return False, f"命令命中黑名单（{pattern}），已拒绝执行"
 
     allowed = cfg.get("allowed_prefixes") or []
@@ -2739,3 +2842,377 @@ register_bash_tool()
 register_code_tool()
 register_websearch_tool()
 register_webfetch_tool()
+
+
+# ---------- 跨会话历史检索（search_history） ----------
+# 按关键词搜索所有工作空间的全部会话（含已归档），匹配会话名 / 归档摘要 /
+# 消息正文（大小写不敏感子串）。纯本地只读：不改任何文件、不联网。
+# 模型只能用 max_results 调小结果数（夹取 1~20），其余参数以服务端配置为准。
+SEARCH_HISTORY_TOOL_SCHEMA: dict[str, Any] = {
+    "type": "function",
+    "function": {
+        "name": "search_history",
+        "description": (
+            "Search the user's past chat sessions across all workspaces by keyword "
+            "(archived sessions included). Matches session name, archive summary and "
+            "message content (case-insensitive substring). Use it when the user asks "
+            "\u4ee5\u524d\u804a\u8fc7\u4ec0\u4e48 / \u4ec0\u4e48\u65f6\u5019\u505a\u8fc7\u67d0\u4e8b / "
+            "\u54ea\u91cc\u8ba8\u8bba\u8fc7\u67d0\u4e3b\u9898, or when you need to recall a past "
+            "conclusion to avoid redoing work. Returns hits with session name, workspace, "
+            "archived flag, summary, matched snippet and session path."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "query": {
+                    "type": "string",
+                    "description": "\u641c\u7d22\u5173\u952e\u8bcd\uff08\u5b50\u4e32\u5339\u914d\uff0c\u4e0d\u533a\u5206\u5927\u5c0f\u5199\uff09",
+                },
+                "max_results": {
+                    "type": "integer",
+                    "description": "\u53ef\u9009\uff1a\u6700\u591a\u8fd4\u56de\u7ed3\u679c\u6761\u6570\uff08\u9ed8\u8ba4 10\uff0c\u5939\u53d6\u5230 1~20\uff09",
+                },
+            },
+            "required": ["query"],
+        },
+    },
+}
+
+
+def search_history_tool_schema() -> dict[str, Any]:
+    """返回 search_history 的 schema 副本。"""
+    import copy
+    return copy.deepcopy(SEARCH_HISTORY_TOOL_SCHEMA)
+
+
+def run_search_history(query: str, cfg: dict | None = None,
+                       on_progress=None) -> dict[str, Any]:
+    """跨工作空间检索全部会话（含已归档）。
+
+    命中优先级：会话名 > 归档摘要 > 消息正文（前两者未命中才读 context.json，
+    避免每个会话都全量扫正文）。结果按 updated_at 倒序截断。
+    """
+    cfg = dict(cfg or {})
+    query = (query or "").strip()
+    if not query:
+        return {"ok": False, "error": "query 不能为空"}
+    max_results = max(1, min(int(cfg.get("max_results") or 10), 20))
+    snip_len = max(40, min(int(cfg.get("max_snippet_chars") or 200), 500))
+    q = query.lower()
+
+    from . import workspace as _ws      # 局部导入避免循环依赖
+    from .llm import content_text
+
+    results: list[dict] = []
+    for proj in _ws.list_projects():
+        root = proj["path"]
+        for sess in _ws.list_sessions(root):
+            sf = sess["folder"]
+            name = sess.get("name") or ""
+            summary = sess.get("summary") or ""
+            archived = bool(sess.get("archived"))
+            hit_in: list[str] = []
+            snippet = ""
+            if q in name.lower():
+                hit_in.append("name")
+                snippet = name
+            if summary and q in summary.lower():
+                hit_in.append("summary")
+                snippet = snippet or summary
+            if not hit_in:
+                obj = _ws._read_context_object(sf)
+                for m in (obj or {}).get("messages") or []:
+                    if not isinstance(m, dict):
+                        continue
+                    text = content_text(m.get("content"))
+                    if not text or q not in text.lower():
+                        continue
+                    i = text.lower().find(q)
+                    start = max(0, i - 60)
+                    snippet = ("\u2026" if start else "") + text[start:start + snip_len]
+                    if len(text) > start + snip_len:
+                        snippet += "\u2026"
+                    hit_in.append(f"message({m.get('role')})")
+                    break
+            if not hit_in:
+                continue
+            results.append({
+                "session": name,
+                "workspace": root,
+                "archived": archived,
+                "summary": summary,
+                "matched": hit_in,
+                "snippet": snippet,
+                "updated_at": sess.get("updated_at"),
+            })
+    results.sort(key=lambda r: r.get("updated_at") or "", reverse=True)
+    return {"ok": True, "query": query, "total": len(results),
+            "results": results[:max_results]}
+
+
+# ----------------------- 定时任务（schedule_task） -----------------------
+# 到点由 app/scheduler.py 的调度线程向目标会话注入一条 user 消息，跑一轮完整
+# agent 回合（权限 / 审批 / 痕迹全部继承）。本文件只负责"管理任务"：
+# 创建 / 修改 / 启停 / 删除 / 列表。执行链在 server（经 scheduler runner）。
+
+def schedule_task_tool_schema() -> dict:
+    return {
+        "type": "function",
+        "function": {
+            "name": "schedule_task",
+            "description": (
+                "管理定时任务：创建到点自动执行的 agent 任务（cron 表达式或固定间隔），"
+                "也可修改 / 启停 / 删除 / 列出。到点后任务在目标会话自动触发一轮完整 "
+                "agent 回合（权限审批照常），结果经前端任务面板送达。用户说"
+                "\u201c每天提醒我 / 每隔 X 做某事\u201d时使用。"),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "action": {"type": "string", "enum": ["create", "update", "remove", "list"],
+                                "description": "操作类型"},
+                    "name": {"type": "string",
+                             "description": "任务名（create 必填；update 可选）"},
+                    "prompt": {"type": "string",
+                               "description": "到点执行时注入会话的指令（create 必填；update 可选）"},
+                    "type": {"type": "string", "enum": ["cron", "interval"],
+                             "description": "触发方式：cron=5 字段表达式（分 时 日 月 周，周 0=周日）；interval=固定间隔"},
+                    "cron": {"type": "string",
+                             "description": "cron 表达式，如 \u201c30 8 * * 1-5\u201d（工作日 8:30）；type=cron 时必填"},
+                    "every_seconds": {"type": "integer",
+                                      "description": "固定间隔秒数（≥10）；type=interval 时必填"},
+                    "job_id": {"type": "string",
+                               "description": "update/remove 时必填：目标任务 id"},
+                    "enabled": {"type": "boolean",
+                                "description": "update 时可选：启用/禁用"},
+                    "session": {"type": "string",
+                                "description": "create 时可选：目标会话 id；缺省=当前会话"},
+                },
+                "required": ["action"],
+            },
+        },
+    }
+
+
+def run_schedule_task(args: dict, ctx: dict) -> dict:
+    """管理定时任务。ctx 由 server 注入：ws_root / session / session_name / max_jobs。"""
+    from . import scheduler as sched
+    action = str(args.get("action") or "list").strip()
+    ws_root = str(ctx.get("ws_root") or "").strip()
+    if not ws_root:
+        return {"ok": False, "error": "缺少工作空间上下文"}
+    jobs = sched.load_jobs(ws_root)
+    by_id = {j.get("id"): j for j in jobs}
+
+    if action == "list":
+        rows = []
+        for j in jobs:
+            rows.append({
+                "job_id": j.get("id"),
+                "name": j.get("name"),
+                "type": j.get("type"),
+                "cron": j.get("cron") or "",
+                "every_seconds": j.get("every_seconds") or 0,
+                "enabled": bool(j.get("enabled")),
+                "session": j.get("session_name") or j.get("session") or "",
+                "last_run": j.get("last_run") or "",
+                "last_error": j.get("last_error") or "",
+            })
+        return {"ok": True, "count": len(rows), "jobs": rows}
+
+    if action == "create":
+        name = str(args.get("name") or "").strip()
+        prompt = str(args.get("prompt") or "").strip()
+        jtype = str(args.get("type") or "cron").strip()
+        if not name or not prompt:
+            return {"ok": False, "error": "create 需要 name 与 prompt"}
+        if jtype not in ("cron", "interval"):
+            return {"ok": False, "error": "type 必须是 cron 或 interval"}
+        if len(jobs) >= int(ctx.get("max_jobs") or 20):
+            return {"ok": False, "error": "任务数已达上限，先 remove 旧任务"}
+        if jtype == "cron":
+            cron = str(args.get("cron") or "").strip()
+            if sched.parse_cron(cron) is None:
+                return {"ok": False, "error": "cron 表达式无效（5 字段：分 时 日 月 周）: " + cron}
+            every = 0
+        else:
+            cron = ""
+            try:
+                every = int(args.get("every_seconds") or 0)
+            except (TypeError, ValueError):
+                every = 0
+            if every < 10:
+                return {"ok": False, "error": "every_seconds 必须是 ≥10 的整数"}
+        import uuid as _uuid
+        job = {
+            "id": "job-" + _uuid.uuid4().hex[:12],
+            "name": name[:80],
+            "prompt": prompt[:4000],
+            "type": jtype,
+            "cron": cron,
+            "every_seconds": every,
+            "enabled": True,
+            "session": str(ctx.get("session") or ""),
+            "session_name": str(ctx.get("session_name") or ""),
+            "created_at": sched._now().isoformat(timespec="seconds"),
+            "last_run": "", "last_result": "", "last_error": "",
+        }
+        jobs.append(job)
+        sched.save_jobs(ws_root, jobs)
+        sched.scheduler.register_workspace(ws_root)
+        nxt = sched.next_fire(sched.parse_cron(cron), sched._now()) if jtype == "cron" else None
+        return {"ok": True, "job_id": job["id"],
+                "next_run": nxt.isoformat(timespec="seconds") if nxt else ""}
+
+    if action in ("update", "remove"):
+        job_id = str(args.get("job_id") or "").strip()
+        job = by_id.get(job_id)
+        if job is None:
+            return {"ok": False, "error": "找不到任务: " + job_id}
+        if action == "remove":
+            kept = [j for j in jobs if j.get("id") != job_id]
+            sched.save_jobs(ws_root, kept)
+            sched.scheduler.forget_job(ws_root, job_id)
+            return {"ok": True, "removed": job_id}
+        changed = False
+        if args.get("name") is not None:
+            job["name"] = str(args["name"]).strip()[:80] or job["name"]
+            changed = True
+        if args.get("prompt") is not None:
+            job["prompt"] = str(args["prompt"]).strip()[:4000] or job["prompt"]
+            changed = True
+        if args.get("enabled") is not None:
+            job["enabled"] = bool(args["enabled"])
+            changed = True
+        if args.get("cron") is not None:
+            cron = str(args["cron"]).strip()
+            if sched.parse_cron(cron) is None:
+                return {"ok": False, "error": "cron 表达式无效: " + cron}
+            job["cron"] = cron
+            job["type"] = "cron"
+            changed = True
+        if args.get("every_seconds") is not None:
+            try:
+                every = int(args["every_seconds"])
+            except (TypeError, ValueError):
+                return {"ok": False, "error": "every_seconds 必须是整数"}
+            if every < 10:
+                return {"ok": False, "error": "every_seconds 必须是 ≥10 的整数"}
+            job["every_seconds"] = every
+            job["type"] = "interval"
+            changed = True
+        if not changed:
+            return {"ok": False, "error": "没有要修改的字段"}
+        sched.save_jobs(ws_root, jobs)
+        sched.scheduler.refresh_job(ws_root, job_id)
+        return {"ok": True, "job_id": job_id}
+
+    return {"ok": False, "error": "未知 action: " + action}
+
+
+# ----------------------- 长期记忆（memory） -----------------------
+# 落盘 ~/.dsone/memory/<topic>.md；跨会话共享，供模型主动读写。
+# 检索为关键词子串匹配（与 search_history 同思路），无第三方依赖。
+
+def _memory_dir() -> str:
+    from .config import PROJECTS_ROOT
+    d = os.path.join(PROJECTS_ROOT, "memory")
+    os.makedirs(d, exist_ok=True)
+    return d
+
+
+def _memory_topic_ok(topic: str) -> bool:
+    return bool(re.fullmatch(r"[a-z0-9][a-z0-9-]{0,63}", topic or ""))
+
+
+def memory_tool_schema() -> dict:
+    return {
+        "type": "function",
+        "function": {
+            "name": "memory",
+            "description": (
+                "跨会话长期记忆：读写 ~/.dsone/memory/ 下的主题笔记（markdown）。"
+                "用户表达稳定偏好 / 项目约定时 append；回答涉及偏好或历史约定前先 search。"),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "action": {"type": "string", "enum": ["read", "append", "search", "list"],
+                                "description": "操作类型"},
+                    "topic": {"type": "string",
+                              "description": "主题名（kebab-case，如 user-prefs / dsone-project）；read/append 必填"},
+                    "text": {"type": "string",
+                             "description": "append 时必填：要追加的内容（一行一条）"},
+                    "query": {"type": "string",
+                              "description": "search 时必填：关键词（不区分大小写子串匹配）"},
+                },
+                "required": ["action"],
+            },
+        },
+    }
+
+
+def run_memory(args: dict, cfg: dict) -> dict:
+    from datetime import datetime as _dt
+    action = str(args.get("action") or "list").strip()
+    limit = int(cfg.get("max_content_chars") or 20000)
+    d = _memory_dir()
+
+    if action == "list":
+        files = sorted(f for f in os.listdir(d)
+                       if f.endswith(".md") and _memory_topic_ok(f[:-3]))
+        return {"ok": True, "topics": files}
+
+    if action == "read":
+        topic = str(args.get("topic") or "").strip()
+        if not _memory_topic_ok(topic):
+            return {"ok": False, "error": "topic 必须是 kebab-case（小写字母/数字/连字符）"}
+        p = os.path.join(d, topic + ".md")
+        if not os.path.exists(p):
+            return {"ok": True, "topic": topic, "content": ""}
+        with io.open(p, "r", encoding="utf-8") as f:
+            content = f.read()
+        if len(content) > limit:
+            content = content[:limit] + "\n…（已截断）"
+        return {"ok": True, "topic": topic, "content": content}
+
+    if action == "append":
+        topic = str(args.get("topic") or "").strip()
+        text = str(args.get("text") or "").strip()
+        if not _memory_topic_ok(topic):
+            return {"ok": False, "error": "topic 必须是 kebab-case（小写字母/数字/连字符）"}
+        if not text:
+            return {"ok": False, "error": "append 需要 text"}
+        p = os.path.join(d, topic + ".md")
+        stamp = _dt.now().strftime("%Y-%m-%d %H:%M")
+        lines = []
+        if os.path.exists(p):
+            with io.open(p, "r", encoding="utf-8") as f:
+                lines = [l for l in f.read().splitlines() if l.strip()]
+        lines.append(f"[{stamp}] {text[:1000]}")
+        tmp = p + ".tmp"
+        with io.open(tmp, "w", encoding="utf-8") as f:
+            f.write("\n".join(lines[-200:]) + "\n")
+        os.replace(tmp, p)
+        return {"ok": True, "topic": topic, "appended": text[:200]}
+
+    if action == "search":
+        query = str(args.get("query") or "").strip().lower()
+        if not query:
+            return {"ok": False, "error": "search 需要 query"}
+        hits = []
+        for f in sorted(os.listdir(d)):
+            if not f.endswith(".md") or not _memory_topic_ok(f[:-3]):
+                continue
+            p = os.path.join(d, f)
+            try:
+                with io.open(p, "r", encoding="utf-8") as fh:
+                    content = fh.read()
+            except OSError:
+                continue
+            for line in content.splitlines():
+                if query in line.lower():
+                    hits.append({"topic": f[:-3], "line": line.strip()[:300]})
+        if len(hits) * 300 > limit:
+            hits = hits[: max(1, limit // 300)]
+        return {"ok": True, "query": query, "count": len(hits), "hits": hits}
+
+    return {"ok": False, "error": "未知 action: " + action}

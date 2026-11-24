@@ -373,8 +373,9 @@ def test_sanitize_messages():
     # 无 role 跳过
     eq("无role跳过", sanitize_messages([{"content": "x"}, None, "字符串"]), [])
 
-    # thinking 默认关闭（qwen3 系防思考耗光 max_tokens）
-    eq("thinking默认关闭", _thinking_extra_body(),
+    # 内部辅助调用（摘要 512 / 规划 1024）强制关闭 thinking，与全局配置无关；
+    # 主对话跟随 disable_thinking，当前两份配置为 false = 开启思考
+    eq("内部调用强制关思考", _thinking_extra_body(True),
        {"chat_template_kwargs": {"enable_thinking": False}})
 
 
