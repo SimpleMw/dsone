@@ -27,6 +27,16 @@ from typing import Any, Callable
 
 JOBS_FILE = "jobs.json"
 
+# 任务级通知渠道：feishu 已实现（notify.py）；wechat 预留，
+# 实现渠道后在此登记即可被前端表单/工具入参/落盘校验共用。
+NOTIFY_PROVIDERS = ("feishu", "wechat")
+
+# 渠道配置字段白名单（前端表单、工具入参、jobs.json 落盘共用同一份）
+NOTIFY_FIELDS = {
+    "feishu": ("enabled", "app_id", "app_secret", "open_id", "base_url"),
+    "wechat": ("enabled", "webhook", "secret"),
+}
+
 # 5 字段 cron：分 时 日 月 周（周 0-6，0=周日；兼容 7=周日）
 _CRON_RE = re.compile(r"^\s*(\S+)\s+(\S+)\s+(\S+)\s+(\S+)\s+(\S+)\s*$")
 
@@ -127,6 +137,33 @@ def next_fire(spec: dict, after: datetime) -> datetime | None:
 
 # ----------------------- jobs.json 持久化 -----------------------
 
+def normalize_notify_cfg(raw) -> dict:
+    """把任意来源（前端/工具/旧数据）的 notify 段归一化为落盘结构。
+
+    只保留 NOTIFY_PROVIDERS 里已知渠道的白名单字段；未知渠道/字段丢弃，
+    保证 jobs.json 结构稳定、前端渲染不炸。
+    """
+    out: dict = {}
+    if not isinstance(raw, dict):
+        return out
+    for prov in NOTIFY_PROVIDERS:
+        sub = raw.get(prov)
+        if not isinstance(sub, dict):
+            continue
+        clean = {}
+        for k in NOTIFY_FIELDS[prov]:
+            v = sub.get(k)
+            if k == "enabled":
+                clean[k] = bool(v)
+            else:
+                v = str(v or "").strip()
+                if v:
+                    clean[k] = v
+        if clean:
+            out[prov] = clean
+    return out
+
+
 def _jobs_path(ws_root: str) -> str:
     return os.path.join(ws_root, ".dsone", JOBS_FILE)
 
@@ -146,12 +183,68 @@ def load_jobs(ws_root: str) -> list[dict]:
 def save_jobs(ws_root: str, jobs: list[dict]) -> None:
     path = _jobs_path(ws_root)
     os.makedirs(os.path.dirname(path), exist_ok=True)
+    # 顶层 notify = 工作空间默认通知（面板「工作空间默认通知」卡），任务增删时保留
+    ws_notify = load_ws_notify(ws_root)
     tmp = path + ".tmp"
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump({"version": 1,
                    "updated_at": _now().isoformat(timespec="seconds"),
+                   "notify": ws_notify,
                    "jobs": jobs}, f, ensure_ascii=False, indent=2)
     os.replace(tmp, path)
+
+
+def load_ws_notify(ws_root: str) -> dict:
+    """读工作空间默认通知（jobs.json 顶层 notify）；无文件/无字段返回 {}。"""
+    try:
+        with open(_jobs_path(ws_root), "r", encoding="utf-8") as f:
+            obj = json.load(f)
+        if isinstance(obj, dict):
+            return normalize_notify_cfg(obj.get("notify"))
+    except (OSError, ValueError):
+        pass
+    return {}
+
+
+def save_ws_notify(ws_root: str, notify: dict) -> dict:
+    """写工作空间默认通知（jobs.json 顶层 notify），保留 jobs 段。"""
+    path = _jobs_path(ws_root)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    obj = {"version": 1, "jobs": []}
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            loaded = json.load(f)
+        if isinstance(loaded, dict):
+            obj = loaded
+    except (OSError, ValueError):
+        pass
+    obj["notify"] = normalize_notify_cfg(notify)
+    if not isinstance(obj.get("jobs"), list):
+        obj["jobs"] = []
+    obj["updated_at"] = _now().isoformat(timespec="seconds")
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(obj, f, ensure_ascii=False, indent=2)
+    os.replace(tmp, path)
+    return obj["notify"]
+
+
+def merge_notify_layers(*layers) -> dict:
+    """按顺序合并多层 notify（后层覆盖前层，渠道内逐字段）。
+
+    用于 全局 config.json < 工作空间默认 < 任务级 的回落链；
+    结果直接作为 notify._merge_cfg 的 override 传入。
+    """
+    out: dict = {}
+    for layer in layers:
+        if not isinstance(layer, dict):
+            continue
+        for prov in NOTIFY_PROVIDERS:
+            sub = layer.get(prov)
+            if not isinstance(sub, dict):
+                continue
+            out.setdefault(prov, {}).update(sub)
+    return out
 
 
 def _update_job(ws_root: str, job_id: str, **fields) -> dict | None:
@@ -217,6 +310,8 @@ class Scheduler:
         """登记一个工作空间并计算各启用 job 的下次触发时间；返回启用数。"""
         ws_root = os.path.abspath(ws_root)
         jobs = load_jobs(ws_root)
+        for j in jobs:
+            j["notify"] = normalize_notify_cfg(j.get("notify"))
         with self._lock:
             self._ws[ws_root] = {j["id"]: j for j in jobs}
             self._next[ws_root] = {}
@@ -233,6 +328,7 @@ class Scheduler:
             job = (self._ws.get(ws_root) or {}).get(job_id)
             if job is None:
                 return
+        job["notify"] = normalize_notify_cfg(job.get("notify"))
         if job.get("type") == "cron":
             spec = parse_cron(job.get("cron") or "")
             if spec is None:
@@ -254,11 +350,19 @@ class Scheduler:
             self._next[ws_root][job_id] = t or now
 
     def refresh_job(self, ws_root: str, job_id: str) -> None:
- 
-        """job 变更后重排（启用/禁用/改表达式/改间隔都走这里）。"""
+        """job 变更后重排（启用/禁用/改表达式/改间隔/改通知都走这里）。
+
+        从磁盘重载 job：agent 经 schedule_task 工具改的字段不会进内存缓存，
+        只读内存会导致面板改完不生效。
+        """
         ws_root = os.path.abspath(ws_root)
+        disk = next((j for j in load_jobs(ws_root) if j.get("id") == job_id), None)
+        if disk is None:
+            return
+        disk["notify"] = normalize_notify_cfg(disk.get("notify"))
         with self._lock:
-            job = (self._ws.get(ws_root) or {}).get(job_id)
+            self._ws.setdefault(ws_root, {})[job_id] = disk
+            job = self._ws[ws_root][job_id]
         if job is None:
             return
         if job.get("enabled"):

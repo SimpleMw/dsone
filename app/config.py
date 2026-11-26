@@ -499,6 +499,10 @@ PERMISSIONS_CONFIG: dict[str, Any] = _deep_merge(
 STEERING_CONFIG: dict[str, Any] = _deep_merge(
     _DEFAULT_STEERING, _APP_CONFIG.get("steering", {}))
 
+# 飞书推送（企业自建应用机器人）：app/notify.py 使用；
+# enabled=false 或缺 app_id/open_id 时 notify 模块整体静默。
+NOTIFY_CONFIG: dict[str, Any] = dict(_APP_CONFIG.get("notify", {}) or {})
+
 
 def reload_config() -> None:
     """原地热加载配置；持锁避免读侧看到 clear 与 update 之间的空窗。"""
@@ -528,6 +532,7 @@ def _reload_config_unlocked() -> None:
                                   _APP_CONFIG.get("permissions", {}))
     new_steering = _deep_merge(_DEFAULT_STEERING,
                                _APP_CONFIG.get("steering", {}))
+    new_notify = dict(_APP_CONFIG.get("notify", {}) or {})
     DEFAULT_CONFIG.clear(); DEFAULT_CONFIG.update(new_model)
     CONTEXT_CONFIG.clear(); CONTEXT_CONFIG.update(new_context)
     TOOLS_CONFIG.clear(); TOOLS_CONFIG.update(new_tools)
@@ -538,6 +543,7 @@ def _reload_config_unlocked() -> None:
     CLI_CONFIG.clear(); CLI_CONFIG.update(new_cli)
     PERMISSIONS_CONFIG.clear(); PERMISSIONS_CONFIG.update(new_permissions)
     STEERING_CONFIG.clear(); STEERING_CONFIG.update(new_steering)
+    NOTIFY_CONFIG.clear(); NOTIFY_CONFIG.update(new_notify)
     # 配置变了（尤其 api_base / 模型）必须让探测缓存失效
     from . import cache_profile, mcp
     cache_profile.invalidate()

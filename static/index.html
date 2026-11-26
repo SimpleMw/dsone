@@ -425,7 +425,7 @@
         <section class="settings-pane" id="pane-jobs" data-pane="jobs">
           <div class="pane-head">
             <div class="pane-title">定时任务</div>
-            <p class="pane-desc">到点以 user 消息形式自动触发目标会话（默认当前会话）跑一轮完整 agent 回合；权限审批照常生效。任务存于 <code>&lt;工作空间&gt;/.dsone/jobs.json</code>。cron 为 5 字段（分 时 日 月 周，周 0=周日）。</p>
+            <p class="pane-desc">到点以 user 消息形式自动触发目标会话（默认当前会话）跑一轮完整 agent 回合；权限审批照常生效。任务与通知配置存于 <code>&lt;工作空间&gt;/.dsone/jobs.json</code>。cron 为 5 字段（分 时 日 月 周，周 0=周日）。通知支持飞书（微信预留）：面板顶部「工作空间默认通知」对所有任务生效，任务卡内可单独覆盖；留空回落全局 <code>config.json</code> 的 notify 段。</p>
           </div>
           <div class="cfg-body" id="grp-jobs">
             <p class="hint" id="jobsHint">加载中…</p>

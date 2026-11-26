@@ -2706,7 +2706,7 @@ async function send() {
 
   // 每条对话任务独立 AbortController + 请求 ID，互不阻塞，可并行执行
   const controller = new AbortController();
-  const reqId = (crypto.randomUUID && crypto.randomUUID()) || String(Date.now() + Math.random());
+  let reqId = (crypto.randomUUID && crypto.randomUUID()) || String(Date.now() + Math.random());
   acc.controller = controller;
   acc.reqId = reqId;
   // 从空闲态发起新一轮：重置实时指标；lastUsage 保留，生成期间显示「上轮命中」
@@ -2716,8 +2716,11 @@ async function send() {
 
   // 气泡自带“停止”按钮（只中断这一条任务，不影响其它并行任务）
   const stopBtnTask = addTaskStopButton(bubble, controller, reqId);
-  try {
-    const resp = await fetch("/api/chat", {
+  // 服务重启自动重试：fetch 网络级失败（连接被拒/中断）且未产生任何回复、
+  // 非用户主动停止时，按 3s/6s/12s… 退避重发（最多 5 次），期间状态行提示。
+  let restartRetries = 0;
+  const RESTART_MAX = 5;
+  const doChatFetch = () => fetch("/api/chat", {
       method: "POST",
       headers: { "Content-Type": "application/json", "X-Request-Id": reqId },
       body: JSON.stringify({
@@ -2747,7 +2750,26 @@ async function send() {
       }),
       signal: controller.signal,
     });
-    // 服务端互斥兜底（多标签页 / 直接调 API）：把这一轮完整回滚，
+    try {
+      // 服务重启自动重试：fetch 网络级失败（连接被拒/中断）且非用户主动停止时，
+      // 按 3s/6s/12s… 退避重发（最多 5 次），期间状态行提示，用户无感。
+      let resp;
+      for (;;) {
+        try {
+          resp = await doChatFetch();
+          break;
+        } catch (netErr) {
+          if (netErr.name === "AbortError" || controller.signal.aborted ||
+              restartRetries >= RESTART_MAX) throw netErr;
+          restartRetries++;
+          const delay = 3000 * Math.pow(2, restartRetries - 1);
+          reqId = (crypto.randomUUID && crypto.randomUUID()) || String(Date.now() + Math.random());
+          acc.reqId = reqId;
+          typingEl.textContent = "⏳ dsone 正在重启，" + Math.round(delay / 1000) + " 秒后自动重试（" + restartRetries + "/" + RESTART_MAX + "）…";
+          await new Promise(r => setTimeout(r, delay));
+        }
+      }
+      // 服务端互斥兜底（多标签页 / 直接调 API）：把这一轮完整回滚，
     // 既不留一条没有回复的 user 消息，也不把输入内容吞掉。
     if (resp.status === 409) {
       let detail = "该会话上一条对话仍在执行";
@@ -2766,31 +2788,7 @@ async function send() {
       return;  // finally 会清理 tasks / 恢复按钮状态
     }
     if (!resp.ok) throw new Error("HTTP " + resp.status);
-    const reader = resp.body.getReader();
-    const decoder = new TextDecoder();
-    let buf = "";
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      buf += decoder.decode(value, { stream: true });
-      let idx;
-      while ((idx = buf.indexOf("\n\n")) !== -1) {
-        const block = buf.slice(0, idx);
-        buf = buf.slice(idx + 2);
-        const line = block.split("\n").find((l) => l.startsWith("data:"));
-        if (!line) continue;
-        let obj;
-        try { obj = JSON.parse(line.slice(5).trim()); } catch { continue; }
-        handleChunk(obj, bubble, acc);
-      }
-    }
-    if (buf.trim()) {
-      const line = buf.split("\n").find((l) => l.startsWith("data:"));
-      if (line) {
-        acc._live = _isLive();   // 每帧刷新归属：切回原会话后下一帧即恢复 live 渲染
-        try { handleChunk(JSON.parse(line.slice(5).trim()), bubble, acc); } catch (e) {}
-      }
-    }
+    await consumeSseStream(resp, reqId, acc, bubble, assistantMsg);
     assistantMsg.content = acc.text;
     // 流被中途掐断（reader 正常返回但后端没发 done）：部分回复必须显示并入库，
     // 否则气泡里有内容、刷新后却消失，状态栏还谎报「就绪」。
@@ -2909,6 +2907,118 @@ function showTruncNote(bubble, text) {
   const actions = col && directChild(col, "actions");
   if (actions && !actions.querySelector(".trunc-note")) {
     actions.appendChild(el("span", "trunc-note", text));
+  }
+}
+
+// ===================== SSE 消费（/api/chat 与 /api/chat/stream 共用） =====================
+// 回合与连接解耦后，/api/chat 的本连接只是第一个"观看者"；刷新后重连走
+// /api/chat/stream?request_id&from_seq，两条流事件格式一致，共用此消费循环。
+// acc._lastSeq 记录已消费到的 seq：刷新重连时据此断点续传，避免重复渲染。
+async function consumeSseStream(resp, reqId, acc, bubble, assistantMsg) {
+  const isLive = () => (acc._genToken === generationToken) ||
+    (acc._sessionId != null && currentSession && currentSession.id === acc._sessionId);
+  const reader = resp.body.getReader();
+  const decoder = new TextDecoder();
+  let buf = "";
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    buf += decoder.decode(value, { stream: true });
+    let idx;
+    while ((idx = buf.indexOf("\n\n")) !== -1) {
+      const block = buf.slice(0, idx);
+      buf = buf.slice(idx + 2);
+      const line = block.split("\n").find((l) => l.startsWith("data:"));
+      if (!line) continue;
+      let obj;
+      try { obj = JSON.parse(line.slice(5).trim()); } catch { continue; }
+      if (obj && typeof obj.seq === "number") acc._lastSeq = Math.max(acc._lastSeq || 0, obj.seq);
+      handleChunk(obj, bubble, acc);
+    }
+  }
+  if (buf.trim()) {
+    const line = buf.split("\n").find((l) => l.startsWith("data:"));
+    if (line) {
+      acc._live = isLive();   // 每帧刷新归属：切回原会话后下一帧即恢复 live 渲染
+      try { handleChunk(JSON.parse(line.slice(5).trim()), bubble, acc); } catch (e) {}
+    }
+  }
+  assistantMsg.content = acc.text;
+  // 流被中途掐断（reader 正常返回但后端没发 done）：部分回复必须显示并入库，
+  // 否则气泡里有内容、刷新后却消失，状态栏还谎报「就绪」。
+  if (!acc.completed && !acc.stopped && acc.text) {
+    acc.stopped = true;
+    if (isLive()) setBubble(bubble, acc.text + "\n\n⚠️ 连接中断，内容可能不完整");
+  }
+}
+
+// ===================== 刷新 / 切会话后重连续看在途回合 =====================
+// 页面加载或 selectSession 时调用：该会话有在途回合（worker 线程还在跑）
+// 就建助手气泡并带 from_seq 订阅 /api/chat/stream，回放缓冲事件后实时跟随。
+// 用户消息已由后端即时落盘，/api/session 返回里已含，这里只补助手侧。
+async function reconnectActiveTurn(sessId) {
+  if (!sessId || tasks.size > 0) return;   // 本页面已有在途流，无需重连
+  let st = null;
+  try {
+    const resp = await fetch("/api/chat/status?session=" + encodeURIComponent(sessId));
+    if (resp.ok) st = await resp.json();
+  } catch (e) { return; }
+  if (!st || !st.active || !st.request_id) return;
+  const rid = st.request_id;
+  // 助手占位：后端已生成 assistant_id（落盘占位），这里同步建对象并渲染
+  const assistantMsg = { id: st.assistant_id || "", role: "assistant", content: "", include_in_context: true };
+  const acc = { text: "", started: false, msg: assistantMsg, reasoning: "", endReason: "",
+                completed: false, stopped: false, controller: null, reqId: rid,
+                _lastSeq: 0, _genToken: generationToken, _sessionId: sessId };
+  const bubble = addAssistantMessage("", () => assistantMsg.content, assistantMsg);
+  if (!acc.msg.id && st.assistant_id) acc.msg.id = st.assistant_id;
+  const controller = new AbortController();
+  acc.controller = controller;
+  tasks.set(rid, { controller, acc, bubble });
+  const stopBtnTask = addTaskStopButton(bubble, controller, rid);
+  updateGlobalStatus();
+  typingEl.textContent = "⏳ 正在重连续看后台回合…";
+  // 从磁盘轨迹回放已发生的思考 / 工具卡片（事件缓冲只保证 seq 续传，
+  // 轨迹细节以 agent-history 为准，与切回会话的重建逻辑同源）
+  try {
+    const h = await (await fetch(
+      "/api/agent_history?workspace=" + encodeURIComponent(currentProject ? currentProject.path : "") +
+      "&id=" + encodeURIComponent(sessId))).json();
+    const col = bubble && bubble.parentElement;
+    if (h && h.history && h.history.by_message && col) {
+      const aid = st.assistant_id;
+      if (aid && h.history.by_message[aid]) renderAgentTrace(col, h.history.by_message[aid]);
+    }
+  } catch (e) { /* 轨迹回放失败不阻塞重连 */ }
+  try {
+    const resp = await fetch("/api/chat/stream?request_id=" + encodeURIComponent(rid) +
+      "&from_seq=" + (st.last_seq || 0), { signal: controller.signal });
+    if (!resp.ok) throw new Error("HTTP " + resp.status);
+    await consumeSseStream(resp, rid, acc, bubble, assistantMsg);
+  } catch (e) {
+    if (e.name === "AbortError") {
+      acc.stopped = true;
+      if (acc.text) setBubble(bubble, acc.text);
+      else { setBubble(bubble, "（已停止）"); bubble.style.color = "var(--muted)"; }
+      typingEl.textContent = "⏸ 已停止";
+    } else if (!acc.completed) {
+      acc.errored = true;
+      setBubble(bubble, (acc.text ? acc.text + "\n\n" : "") + "⚠️ 重连失败：" + e.message);
+      bubble.style.color = "var(--err)";
+      typingEl.textContent = "⚠️ 重连失败";
+    }
+  } finally {
+    tasks.delete(rid);
+    updateGlobalStatus();
+    if (!acc.completed) finalizePendingToolCards(bubble);
+    if (!(acc.completed || acc.stopped) && !acc.errored) typingEl.textContent = "";
+    if ((acc.completed || acc.stopped || acc.errored) && (acc.text || acc.msg.id)) {
+      if (!acc.text) acc.msg.content = "（本轮未产生最终回复，详见思考与工具执行记录）";
+      if (!messages.some((m) => m.id === acc.msg.id)) messages.push(acc.msg);
+      await persistContext();
+    }
+    if (stopBtnTask) stopBtnTask.remove();
+    scrollToBottom();
   }
 }
 
@@ -4757,8 +4867,22 @@ async function loadTree() {
     const data = await (await fetch("/api/tree")).json();
     treeData = data.tree || [];
     renderTree();
-    const savedWs = localStorage.getItem("chat_project_path");
-    const savedSess = localStorage.getItem("chat_session_id");
+    // 飞书「打开会话」按钮直达：?ws=<工作空间>&sid=<会话id> 优先于本地记忆，
+    // 消费后从地址栏移除，刷新不会重复跳转
+    let savedWs = localStorage.getItem("chat_project_path");
+    let savedSess = localStorage.getItem("chat_session_id");
+    try {
+      const q = new URLSearchParams(location.search);
+      const qWs = q.get("ws"), qSid = q.get("sid");
+      if (qWs || qSid) {
+        if (qWs) savedWs = qWs;
+        if (qSid) savedSess = qSid;
+        const rest = new URLSearchParams(q);
+        rest.delete("ws"); rest.delete("sid");
+        const qs = rest.toString();
+        history.replaceState(null, "", location.pathname + (qs ? "?" + qs : ""));
+      }
+    } catch (e) {}
     if (savedWs) {
       const ws = treeData.find((p) => p.path === savedWs);
       if (ws) {
@@ -4835,6 +4959,56 @@ async function openWorkspaceRoot() {
 }
 
 // 选中某个工作空间下的某个会话（树形排版的统一入口）
+// ---------- 会话级 SSE：实时接收 job_done / chat_done，不用手动刷新 ----------
+// 只订阅当前会话（后端 event_bus 按会话广播；多浏览器同开会话都能收到）。
+// 事件只覆盖「连接之后」发生的；历史消息由 GET /api/session 拉全量对齐。
+let _eventsSource = null;
+function detachEvents() {
+  if (_eventsSource) { try { _eventsSource.close(); } catch (e) {} _eventsSource = null; }
+}
+function attachEvents(sid) {
+  detachEvents();
+  if (!sid) return;
+  let url = "/api/events?session=" + encodeURIComponent(sid);
+  const t = localStorage.getItem("dsone_token");
+  if (t) url += "&token=" + encodeURIComponent(t);
+  const es = new EventSource(url);
+  es.onmessage = (e) => {
+    try {
+      const ev = JSON.parse(e.data);
+      if (!ev || ev.session !== sid) return;
+      if (ev.type === "job_done") {
+        toast("⏰ 定时任务「" + (ev.job_name || "") + "」完成");
+        refreshCurrentSessionMessages();
+      } else if (ev.type === "chat_done") {
+        // 回合完成：无在途流时静默对齐一次（正在看的流已实时渲染，不重复）
+        if (tasks.size === 0) refreshCurrentSessionMessages();
+      }
+    } catch (err) { console.warn("events parse failed", err); }
+  };
+  // EventSource 断线自动重连，无需手动处理
+  _eventsSource = es;
+}
+// 重新拉取当前会话的消息与痕迹并渲染（后端已落盘）
+async function refreshCurrentSessionMessages() {
+  if (!currentProject || !currentSession) return;
+  const data = await (await fetch("/api/session?project=" +
+    encodeURIComponent(currentProject.path) +
+    "&id=" + encodeURIComponent(currentSession.id))).json();
+  if (data.error) return;
+  const sess = data.session;
+  messages = sess.messages && sess.messages.length ? sess.messages
+    : [{ id: SYSTEM_MSG_ID, role: "system", content: SYSTEM_PROMPT, include_in_context: true }];
+  currentSessionId = sess.session_id || null;
+  let traceByMsg = null;
+  try {
+    const h = await (await fetch("/api/agent_history?workspace=" +
+      encodeURIComponent(currentProject.path) +
+      "&id=" + encodeURIComponent(currentSession.id))).json();
+    if (h && h.history && h.history.by_message) traceByMsg = h.history.by_message;
+  } catch (e) {}
+  renderMessages(messages, traceByMsg);
+}
 async function selectSession(wsPath, sid) {
   // 切会话只"挂起"在途流（token 隔离 UI），不断连接：后端继续生成并落盘
   // 到原会话，切回来时回答是完整的。若用 abort，后端会把流当成停止，
@@ -4848,6 +5022,7 @@ async function selectSession(wsPath, sid) {
   const sess = data.session;
   currentProject = ws;
   currentSession = { id: sess.id, name: sess.name };
+  attachEvents(sess.id);
   loadWorkspaceSettings();
   localStorage.setItem("chat_project_path", wsPath);
   localStorage.setItem("chat_session_id", sess.id);
@@ -4887,6 +5062,9 @@ async function selectSession(wsPath, sid) {
     }
     if (acc.text) setBubble(newBubble, acc.text);
   }
+  // 刷新 / 切会话后重连续看：该会话若有在途回合（worker 还在跑），
+  // 建气泡并带 from_seq 订阅 /api/chat/stream 回放 + 实时跟随（fire-and-forget）
+  reconnectActiveTurn(sess.id);
   wsCollapsed.delete(wsPath);   // 选中会话时自动展开其工作空间
   if (isMobile.matches) closeSidebar();   // 手机上选中会话后收起侧栏
   localStorage.setItem(WS_COLLAPSE_KEY, JSON.stringify([...wsCollapsed]));
@@ -4991,6 +5169,7 @@ async function deleteProject() {
     currentProject = null; currentSession = null;
     localStorage.removeItem("chat_project_path");
     localStorage.removeItem("chat_session_id");
+    detachEvents();
   }
   configTarget = null;
   await loadTree();
@@ -6803,7 +6982,38 @@ if (_toolsRefreshBtn) {
 }
 
 // ===================== 启动 =====================
+// 服务健康检查：未就绪（正在重启/未启动）时显示顶部横幅，每 3s 重试，
+// 就绪后自动消失并重新初始化。
+async function checkServerHealth() {
+  let banner = null;
+  const showBanner = () => {
+    if (banner) return;
+    banner = document.createElement("div");
+    banner.style.cssText = "position:fixed;top:0;left:0;right:0;z-index:9999;" +
+      "background:#b45309;color:#fff;text-align:center;padding:6px 0;font-size:13px;";
+    banner.textContent = "⏳ dsone 服务未就绪（可能正在重启），正在自动重连…";
+    document.body.appendChild(banner);
+  };
+  const hideBanner = () => { if (banner) { banner.remove(); banner = null; } };
+  try {
+    const r = await fetch("/api/health");
+    if (r.ok) { hideBanner(); return true; }
+  } catch (e) {}
+  showBanner();
+  return false;
+}
+
 async function initApp() {
+  if (!(await checkServerHealth())) {
+    // 服务未就绪：每 3s 重试，就绪后重新初始化
+    const timer = setInterval(async () => {
+      if (await checkServerHealth()) {
+        clearInterval(timer);
+        initApp();
+      }
+    }, 3000);
+    return;
+  }
   try {
     const data = await (await fetch("/api/prompt")).json();
     if (data.system_prompt) SYSTEM_PROMPT = data.system_prompt;
@@ -6889,6 +7099,132 @@ async function _jobsFetch(body) {
   return r.json();
 }
 
+// ---- 任务通知配置（飞书已实现；微信预留，扩展渠道时加一行即可） ----
+const JOB_NOTIFY_PROVIDERS = {
+  feishu: [
+    ["enabled", "checkbox", "启用飞书推送"],
+    ["app_id", "text", "App ID"],
+    ["app_secret", "text", "App Secret"],
+    ["open_id", "text", "Open ID"],
+    ["base_url", "text", "跳转地址（可空）"],
+  ],
+  // wechat 预留：实现后在前端表单与后端 notify.py 同步登记
+  wechat: [
+    ["enabled", "checkbox", "启用微信推送（预留）"],
+    ["webhook", "text", "Webhook"],
+  ],
+};
+
+function _jobNotifyValue(notify, k) {
+  const sub = (notify && notify.feishu) || {};
+  return sub[k] || "";
+}
+
+function _jobNotifyBits(notify) {
+  const sub = (notify && notify.feishu) || {};
+  if (!sub.enabled) return [];
+  return ["通知: 飞书" + (sub.open_id ? "（" + sub.open_id.slice(0, 12) + "…）" : "")];
+}
+
+function _notifyFieldsHtml(notify, placeholder) {
+  const sub = (notify && notify.feishu) || {};
+  return JOB_NOTIFY_PROVIDERS.feishu.map(([k, type, label]) => {
+    const val = sub[k] || "";
+    if (type === "checkbox") {
+      return '<label class="job-notify-row"><input type="checkbox" data-k="' + k + '"' +
+        (val ? " checked" : "") + ' disabled> ' + label + "</label>";
+    }
+    return '<label class="job-notify-row">' + label +
+      '<input type="text" data-k="' + k + '" value="' + escapeHtml(val) +
+      '" placeholder="' + placeholder + '" disabled></label>';
+  }).join("");
+}
+
+function _notifyButtonsHtml() {
+  return '<div class="skill-actions" style="margin-top:6px">' +
+    '<button class="btn mini" data-act="notify-edit">编辑</button>' +
+    '<button class="btn mini" data-act="notify-save" style="display:none">保存</button>' +
+    '<button class="btn mini" data-act="notify-cancel" style="display:none">取消</button>' +
+    "</div>";
+}
+
+function _jobNotifyHtml(notify) {
+  const sub = (notify && notify.feishu) || {};
+  const hasCfg = Object.keys(sub).length > 0;
+  return '<div class="job-notify" style="margin-top:8px">' +
+    '<p class="hint">通知（任务完成时推送；留空回落工作空间默认 / 全局 config.json）：' +
+    (hasCfg ? "已配置" : "未配置") + "</p>" +
+    _notifyFieldsHtml(notify, "留空 = 用工作空间默认 / 全局") +
+    _notifyButtonsHtml() +
+    "</div>";
+}
+
+// 通知区编辑/保存/取消 接线（任务卡、工作空间默认卡共用）
+function _wireNotifyBox(box, getSaved, onSave) {
+  const btnEdit = box.querySelector('[data-act="notify-edit"]');
+  const btnSave = box.querySelector('[data-act="notify-save"]');
+  const btnCancel = box.querySelector('[data-act="notify-cancel"]');
+  btnEdit.onclick = () => {
+    box.classList.add("editing");
+    box.querySelectorAll("input").forEach(i => { i.disabled = false; });
+    btnEdit.style.display = "none";
+    btnSave.style.display = "";
+    btnCancel.style.display = "";
+  };
+  btnCancel.onclick = () => {
+    const saved = getSaved();
+    box.querySelectorAll("input").forEach(i => {
+      const v = saved[i.dataset.k] || "";
+      if (i.type === "checkbox") i.checked = v === "true" || v === true;
+      else i.value = v;
+    });
+    box.classList.remove("editing");
+    box.querySelectorAll("input").forEach(i => { i.disabled = true; });
+    btnEdit.style.display = "";
+    btnSave.style.display = "none";
+    btnCancel.style.display = "none";
+  };
+  btnSave.onclick = async () => {
+    const prov = {};
+    box.querySelectorAll("input").forEach(i => {
+      const k = i.dataset.k;
+      if (i.type === "checkbox") { if (i.checked) prov[k] = true; }
+      else if (i.value.trim()) prov[k] = i.value.trim();
+    });
+    const notify = Object.keys(prov).length ? { feishu: prov } : {};
+    const r = await onSave(notify);
+    if (!r.ok) { toast("保存通知配置失败：" + (r.error || "")); return; }
+    toast("通知配置已保存到工作空间");
+    loadJobs();
+  };
+}
+
+// 工作空间默认通知卡：定时任务面板顶部常驻（无任务也可见），存 .dsone/jobs.json 顶层 notify
+function renderWsNotifyCard(notify) {
+  const div = document.createElement("div");
+  div.className = "tool-cfg-card cfg-card ws-notify-card";
+  const sub = (notify && notify.feishu) || {};
+  const on = sub.enabled && (sub.app_id || sub.app_secret || sub.open_id);
+  const head = document.createElement("div");
+  head.className = "tool-cfg-head";
+  head.innerHTML =
+    '<span class="tool-cfg-name">工作空间默认通知</span>' +
+    (on ? '<span class="cfg-card-chip">飞书已启用</span>' : '<span class="cfg-card-chip off">未配置</span>') +
+    '<span class="hint" style="margin-left:auto">回落顺序：任务级 &gt; 工作空间默认 &gt; 全局 config.json</span>';
+  const body = document.createElement("div");
+  body.className = "cfg-card-body";
+  body.innerHTML =
+    '<p class="hint">任务完成时推送飞书（微信预留）。保存在本工作空间 <code>.dsone/jobs.json</code>；留空回落全局 <code>config.json</code> 的 notify 段。</p>' +
+    _notifyFieldsHtml(notify, "留空 = 用全局 config.json") +
+    _notifyButtonsHtml();
+  div.appendChild(head);
+  div.appendChild(body);
+  _wireNotifyBox(body,
+    () => sub,
+    (notifyCfg) => _jobsFetch({ action: "ws_notify", notify: notifyCfg }));
+  return div;
+}
+
 async function loadJobs() {
   const box = document.getElementById("grp-jobs");
   const hint = document.getElementById("jobsHint");
@@ -6899,9 +7235,10 @@ async function loadJobs() {
     const r = await fetch("/api/jobs?workspace=" + encodeURIComponent(ws), { cache: "no-store" });
     const d = await r.json();
     if (!d.ok) { hint.textContent = "加载失败：" + (d.error || "未知错误"); return; }
-    hint.textContent = d.count ? (d.count + " 个任务（工作空间 " + ws + "）") : "暂无任务。";
-    // 重渲染卡片（保留 hint）
-    box.querySelectorAll(".job-card").forEach(el => el.remove());
+    hint.textContent = d.count ? (d.count + " 个任务（工作空间 " + ws + "，通知配置存于 .dsone/jobs.json）") : "暂无任务。";
+    // 重渲染卡片（保留 hint）：工作空间默认通知卡常驻顶部，无任务也可见
+    box.querySelectorAll(".job-card, .ws-notify-card").forEach(el => el.remove());
+    box.appendChild(renderWsNotifyCard(d.ws_notify || {}));
     (d.jobs || []).forEach(j => box.appendChild(renderJobCard(j)));
   } catch (e) {
     hint.textContent = "加载失败：" + e;
@@ -6922,6 +7259,7 @@ function renderJobCard(j) {
       : '<span class="cfg-card-chip off">已停用</span>';
   const subBits = [sched];
   if (j.session_name) subBits.push("会话: " + escapeHtml(j.session_name));
+  subBits.push(..._jobNotifyBits(j.notify));
   if (j.next_run) subBits.push("下次: " + escapeHtml(j.next_run));
   const last = (j.last_result || j.last_error)
     ? '<p class="hint job-last">' + (j.last_error ? "✗ 上次出错" : "✓ 上次结果") + "：" +
@@ -6939,6 +7277,7 @@ function renderJobCard(j) {
   body.innerHTML =
     '<p class="hint">' + escapeHtml(j.prompt || "") + "</p>" +
     last +
+    _jobNotifyHtml(j.notify) +
     '<div class="skill-actions">' +
       '<button class="btn mini" data-act="toggle">' + (j.enabled ? "停用" : "启用") + "</button>" +
       '<button class="btn mini danger" data-act="del">删除</button>' +
@@ -6949,6 +7288,13 @@ function renderJobCard(j) {
     await _jobsFetch({ action: "update", job_id: j.job_id, enabled: !j.enabled });
     loadJobs();
   };
+  // ---- 通知配置（飞书；微信预留）：编辑后随任务一起存进 .dsone/jobs.json ----
+  const notifyBox = body.querySelector(".job-notify");
+  if (notifyBox) {
+    _wireNotifyBox(notifyBox,
+      () => (j.notify && j.notify.feishu) || {},
+      (notifyCfg) => _jobsFetch({ action: "update", job_id: j.job_id, notify: notifyCfg }));
+  }
   body.querySelector('[data-act="del"]').onclick = async () => {
     if (!confirm("删除任务「" + j.name + "」？")) return;
     await _jobsFetch({ action: "remove", job_id: j.job_id });

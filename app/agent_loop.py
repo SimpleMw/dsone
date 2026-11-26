@@ -321,16 +321,20 @@ def _strip_text_tool_calls(content: str) -> str:
     两万多字符的 `<function=...>` 残片、以及 `<function_calls>` 纯调用文本
     都会整段留在答案里。
     """
-    if not _has_text_tool_markers(content):
+    raw = content or ""
+    if not raw:
+        return ""
+    if not _has_text_tool_markers(raw):
         # 单独出现的 <invoke ...>...</invoke>（没有外层容器）仍要剥，但要求
         # 闭标记配对：孤立的 "<invoke" 可能只是普通文本，不能整段丢弃。
-        if not (_IV_OPEN in content and _IV_CLOSE in content):
-            return content or ""
+        if not (_IV_OPEN in raw and _IV_CLOSE in raw):
+            return raw
+    stripped = raw
     for opener, closer in _TEXT_TOOL_BLOCKS:
-        if opener == _IV_OPEN and closer not in content:
+        if opener == _IV_OPEN and closer not in stripped:
             continue
         parts: list[str] = []
-        rest = content
+        rest = stripped
         while True:
             s = rest.find(opener)
             if s < 0:
@@ -339,10 +343,26 @@ def _strip_text_tool_calls(content: str) -> str:
             parts.append(rest[:s])
             e = rest.find(closer, s)
             if e < 0:
-                break  # 未闭合：rest[:s] 已收好，后面整段丢弃
+                # 未闭合：开标记可能是被截断的工具调用，也可能是正文里引用的
+                # 标记。真实调用容器内必带 <parameter>/<invoke> 结构；没有则
+                # 视为引用，保留原文（2026-11-26 09:33 事故：正文中未闭合的
+                # <tool_call> 引用导致完整答案被截掉后半段）。
+                tail = rest[s:]
+                if opener == _IV_OPEN or _PM_OPEN in tail or _IV_OPEN in tail:
+                    break  # 截断的调用：rest[:s] 已收好，后面整段丢弃
+                parts.append(tail)
+                break  # 视为引用：标记及之后原文保留
             rest = rest[e + len(closer):]
-        content = "".join(parts).strip()
-    return content
+        stripped = "".join(parts).strip()
+    if stripped:
+        return stripped
+    # 剥成空串：只有原文本身以工具调用块开头（纯调用文本 / 被截断的半截
+    # 调用）时才允许为空。否则说明标记只是正文里的引用（如讨论 agent 协议
+    # 时提到 <tool_call> 字样），回退原文——完整答案绝不该被剥没
+    # （2026-11-26 09:33 会话：806 字纯文本答案被剥成空串 → 落盘占位符）。
+    first = min((raw.find(o) for o in (_FC_OPEN, _TC_OPEN, _IV_OPEN)
+                 if raw.find(o) >= 0), default=-1)
+    return "" if first == 0 else raw
 
 
 def _common_prefix_len(a: str, b: str) -> int:

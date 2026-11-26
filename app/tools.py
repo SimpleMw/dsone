@@ -2968,8 +2968,9 @@ def schedule_task_tool_schema() -> dict:
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "action": {"type": "string", "enum": ["create", "update", "remove", "list"],
-                                "description": "操作类型"},
+                    "action": {"type": "string",
+                                "enum": ["create", "update", "remove", "list", "ws_notify"],
+                                "description": "操作类型；ws_notify=保存工作空间默认通知配置（配 notify 参数，无任务时也可用）"},
                     "name": {"type": "string",
                              "description": "任务名（create 必填；update 可选）"},
                     "prompt": {"type": "string",
@@ -3019,6 +3020,11 @@ def run_schedule_task(args: dict, ctx: dict) -> dict:
             })
         return {"ok": True, "count": len(rows), "jobs": rows}
 
+    if action == "ws_notify":
+        # 工作空间默认通知（面板顶部卡片）：存 jobs.json 顶层 notify，无任务也可保存
+        saved = sched.save_ws_notify(ws_root, args.get("notify"))
+        return {"ok": True, "notify": saved}
+
     if action == "create":
         name = str(args.get("name") or "").strip()
         prompt = str(args.get("prompt") or "").strip()
@@ -3055,6 +3061,7 @@ def run_schedule_task(args: dict, ctx: dict) -> dict:
             "session_name": str(ctx.get("session_name") or ""),
             "created_at": sched._now().isoformat(timespec="seconds"),
             "last_run": "", "last_result": "", "last_error": "",
+            "notify": sched.normalize_notify_cfg(args.get("notify")),  # 任务级通知（feishu/wechat 预留）
         }
         jobs.append(job)
         sched.save_jobs(ws_root, jobs)
@@ -3099,6 +3106,9 @@ def run_schedule_task(args: dict, ctx: dict) -> dict:
                 return {"ok": False, "error": "every_seconds 必须是 ≥10 的整数"}
             job["every_seconds"] = every
             job["type"] = "interval"
+            changed = True
+        if args.get("notify") is not None:
+            job["notify"] = sched.normalize_notify_cfg(args.get("notify"))
             changed = True
         if not changed:
             return {"ok": False, "error": "没有要修改的字段"}

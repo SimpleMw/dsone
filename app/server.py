@@ -48,8 +48,11 @@ from __future__ import annotations
 import hmac
 import json
 import os
+import queue
 import secrets
 import socket
+import subprocess
+import sys
 import threading
 import time
 import uuid
@@ -62,7 +65,7 @@ for _k in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy",
            "ALL_PROXY", "all_proxy"):
     os.environ.pop(_k, None)
 
-from .config import CHAT_TOKEN, HOST, PORT, INDEX_HTML, STATIC_DIR, PROJECTS_ROOT, DEFAULT_CONFIG, CONTEXT_CONFIG, TOOLS_CONFIG, reload_config, save_tools_config, save_prompts_config, save_mcp_config, save_skills_config, save_permissions_config, get_tools_config, get_prompts_config, get_prompts_overridden, get_cache_profile_config, get_mcp_config, get_skills_config, get_permissions_config, get_steering_config, active_config_path, config_status, get_cli_config, save_cli_config
+from .config import CHAT_TOKEN, HOST, PORT, INDEX_HTML, STATIC_DIR, PROJECTS_ROOT, DEFAULT_CONFIG, CONTEXT_CONFIG, TOOLS_CONFIG, reload_config, save_tools_config, save_prompts_config, save_mcp_config, save_skills_config, save_permissions_config, get_tools_config, get_prompts_config, get_prompts_overridden, get_cache_profile_config, get_mcp_config, get_skills_config, get_permissions_config, get_steering_config, active_config_path, config_status, get_cli_config, save_cli_config, NOTIFY_CONFIG
 from . import llm_log, cache_profile, file_diff
 from . import steering as steer_mod
 from . import tool_history as tool_hist
@@ -86,6 +89,8 @@ from .tools import (bash_tool_schema, code_tool_schema, run_tasks_tool_schema,
                     kill_bash, kill_bash_by_request, kill_bash_by_task,
                     schedule_task_tool_schema, memory_tool_schema)
 from . import scheduler as sched_mod
+from . import event_bus
+from . import notify
 from .prompt import build_project_system_prompt
 from .workspace import (
     is_valid_workspace_root,
@@ -128,10 +133,26 @@ _task_stop_registry: dict[str, dict[int, threading.Event]] = {}
 # 与工具轨迹交错、前缀缓存分叉。不同会话、run_tasks 单请求内的并行子任务不受影响。
 _session_chat_active: dict[str, dict] = {}
 _active_lock = threading.Lock()
+
+# 优雅重启：/api/restart 置位 _restart_pending（记录请求）；
+# 在途回合结束（或超时）后 _wait_and_exit 置位 _restart_exit，
+# main() 的 serve 循环检测到即退出，finally 照常清理（不留孤儿进程）。
+_restart_pending = threading.Event()
+_restart_exit = threading.Event()
+_restart_started_at = time.time()
 # 回合内引导邮箱：req_id -> SteeringMailbox，与 _active_requests 同生命周期。
 # 独立于 tools / prompts，纯服务端内部控制，不进 L0 / L3 / tools schema，
 # 因此开关变化不影响 compute_identity 与任何历史会话的 KV 前缀。
 _steer_registry = steer_mod.SteeringRegistry()
+
+# ---- 在途回合注册表（2026-11-25）：回合与 SSE 连接解耦 ----
+# _active_turns: session_key -> 回合 dict。生成循环在独立 worker 线程
+# （_run_turn）里跑；SSE 连接只是"观看者"（_stream_turn 回放+跟随）。
+# 页面刷新 / 关闭浏览器不再中断回合，唯一停止入口是 /api/cancel。
+_turn_lock = threading.Lock()
+_active_turns: dict[str, dict] = {}
+_TURN_MAX_SECONDS = 1800     # 在途回合看门狗：超过 30 分钟强制停止
+_TURN_MAX_EVENTS = 4096      # 事件缓冲上限（超出丢最旧；只影响回放完整性）
 
 # 任务执行时“达到 max_tokens 上限自动续写”的最大轮数。
 # 默认 0 = 关闭自动续写：只标记 truncated，由前端提示用户显式发送「继续」。
@@ -465,7 +486,9 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         p = urlparse(self.path)
         # 访问 token 只拦 /api/*；静态页放行（token 门本身要能渲染出来）
-        if p.path.startswith("/api/") and not self._check_token():
+        # /api/health 豁免 token：前端启动探活 / 重启看门狗轮询都不带令牌
+        if (p.path.startswith("/api/") and p.path != "/api/health"
+                and not self._check_token()):
             return
         if p.path in ("/", "/index.html"):
             self._serve_index()
@@ -529,6 +552,10 @@ class Handler(BaseHTTPRequestHandler):
                              "persist_path": sandbox.get_persist_path() or ""})
         elif p.path == "/api/skills":
             self._handle_skills_get(p)
+        if p.path == "/api/health":
+            # 健康检查（无需 token）：前端重启自动重试 / watchdog 探活用
+            self._json(200, {"ok": True, "pid": os.getpid(),
+                             "uptime": round(time.time() - _restart_started_at, 1)})
         elif p.path == "/api/prompt":
             # 返回当前生效的系统提示词（config.json 覆写或代码默认），
             # 前端启动时拉取后作为 system 消息
@@ -555,6 +582,12 @@ class Handler(BaseHTTPRequestHandler):
                              "entries": llm_log.snapshot(limit)})
         elif p.path == "/api/jobs":
             self._handle_jobs_get()
+        elif p.path == "/api/chat/status":
+            self._handle_chat_status(p)
+        elif p.path == "/api/chat/stream":
+            self._handle_chat_stream(p)
+        elif p.path == "/api/events":
+            self._handle_events(p)
         elif p.path.startswith("/api/"):
             self.send_error(404, "Not Found")
         else:
@@ -619,6 +652,8 @@ class Handler(BaseHTTPRequestHandler):
             self._handle_approval()
         elif path == "/api/steer":
             self._handle_steer()
+        elif path == "/api/restart":
+            self._handle_restart()
         elif path == "/api/mcp":
             self._handle_mcp_save()
         elif path == "/api/cli":
@@ -690,6 +725,44 @@ class Handler(BaseHTTPRequestHandler):
                             .get("max_jobs_per_workspace") or 20),
         }
 
+    def _handle_events(self, parsed_path) -> None:
+        """会话级 SSE 总线：?session=<id> 订阅该会话的 job_done / chat_done。
+
+        多浏览器 / 多设备可同时订阅同一会话（event_bus 广播）。
+        事件只推「连接之后」发生的；历史消息靠 GET /api/session 拉全量对齐。
+        token 走查询参数（EventSource 不能自定义请求头）。
+        """
+        q = parse_qs(parsed_path.query)
+        session_id = (q.get("session") or [""])[0].strip()
+        if not session_id:
+            self._json(400, {"error": "缺少 session 参数"})
+            return
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+        self.send_header("Cache-Control", "no-cache")
+        self.send_header("X-Accel-Buffering", "no")
+        self.send_header("Connection", "close")
+        self.end_headers()
+        sub = event_bus.subscribe(session_id)
+        try:
+            self.wfile.write(b": connected\n\n")
+            self.wfile.flush()
+            while True:
+                try:
+                    ev = sub.get(timeout=15)
+                    self.wfile.write(
+                        ("data: " + json.dumps(ev, ensure_ascii=False)
+                         + "\n\n").encode("utf-8"))
+                    self.wfile.flush()
+                except queue.Empty:
+                    self.wfile.write(b": ping\n\n")  # 心跳：防代理掐空闲连接
+                    self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError,
+                ConnectionAbortedError, OSError):
+            pass
+        finally:
+            event_bus.unsubscribe(session_id, sub)
+
     def _handle_jobs_get(self):
         qs = parse_qs(urlparse(self.path).query or "")
         ws_root = str((qs.get("workspace") or [""])[0]).strip()
@@ -717,8 +790,10 @@ class Handler(BaseHTTPRequestHandler):
                 "last_error": j.get("last_error") or "",
                 "next_run": st.get("next") or "",
                 "running": st.get("running") or "",
+                "notify": sched_mod.normalize_notify_cfg(j.get("notify")),
             })
-        self._json(200, {"ok": True, "count": len(rows), "jobs": rows})
+        self._json(200, {"ok": True, "count": len(rows), "jobs": rows,
+                         "ws_notify": sched_mod.load_ws_notify(ws_root)})
 
     def _handle_jobs_post(self):
         payload = self._read_json()
@@ -737,6 +812,7 @@ class Handler(BaseHTTPRequestHandler):
             "every_seconds": payload.get("every_seconds"),
             "enabled": payload.get("enabled"),
             "job_id": payload.get("job_id"),
+            "notify": payload.get("notify"),
         }
         from .tools import run_schedule_task
         out = run_schedule_task(args, ctx)
@@ -1815,24 +1891,191 @@ class Handler(BaseHTTPRequestHandler):
 
         # 请求登记与会话独占已在上面完成（必须早于任何落盘）。
 
-        # 开启 SSE
+        # ---- 回合与连接解耦（2026-11-25）：生成循环移入 worker 线程 ----
+        # 页面刷新 / 关闭浏览器不再中断回合：本连接只是第一个"观看者"，
+        # 断开后回合继续跑并落盘；重开页面经 /api/chat/status +
+        # /api/chat/stream 重连续看。唯一停止入口仍是 /api/cancel。
+        turn: dict = {
+            "req_id": req_id,
+            "stop_event": stop_event,
+            "assistant_id": assistant_id,
+            "steer_box": steer_box,
+            "task_stops": task_stops,
+            "session_key": session_key,
+            "cur_session": cur_session,
+            "pmeta": pmeta,
+            "meta": meta,
+            "folder": folder,
+            "smeta": smeta,
+            "payload": payload,
+            "messages": messages,
+            "model_label": model_label,
+            "config": config,
+            "request_prompt": request_prompt,
+            "project_prompt_extra": project_prompt_extra,
+            "events": [],
+            "ev_lock": threading.Lock(),
+            "seq": [0],
+            "done": False,
+            "started_at": time.time(),
+        }
+        turn["ev_cond"] = threading.Condition(turn["ev_lock"])
+        # 看门狗：在途回合最长 30 分钟，超时置位 stop_event（worker 在
+        # 轮边界检查并收尾落盘），防止异常挂起永久占住会话锁。
+        watchdog = threading.Timer(_TURN_MAX_SECONDS, stop_event.set)
+        watchdog.daemon = True
+        turn["watchdog"] = watchdog
+        with _turn_lock:
+            _active_turns[session_key] = turn
+        watchdog.start()
+        threading.Thread(target=self._run_turn, args=(turn,), daemon=True,
+                         name=f"turn-{req_id[:8]}").start()
+        # 本请求线程转为观看通道：实时跟随（刷新后由前端走 stream 端点）
+        self._stream_turn(turn, 0)
+
+    # ---------- 回合状态查询 / 重连续看 ----------
+    def _handle_chat_status(self, parsed_path) -> None:
+        """GET /api/chat/status?session=<sid>：该会话是否有在途回合。
+
+        前端页面加载 / 切会话时调用：有在途回合就建气泡并带 from_seq
+        重连 /api/chat/stream 回放已缓冲事件，实现"刷新后任务还在跑"。
+        """
+        qs = parse_qs(parsed_path.query or "")
+        sid = (qs.get("session") or [""])[0]
+        with _turn_lock:
+            turns = list(_active_turns.values())
+        for turn in turns:
+            cs = turn.get("cur_session") or {}
+            if cs.get("id") == sid and not turn.get("done"):
+                with turn["ev_lock"]:
+                    last_seq = turn["seq"][0]
+                self._json(200, {"ok": True, "active": True,
+                                 "request_id": turn["req_id"],
+                                 "assistant_id": turn["assistant_id"],
+                                 "last_seq": last_seq,
+                                 "started_at": turn["started_at"]})
+                return
+        self._json(200, {"ok": True, "active": False})
+
+    def _handle_chat_stream(self, parsed_path) -> None:
+        """GET /api/chat/stream?request_id=<rid>&from_seq=<n>：重连续看。
+
+        先回放 from_seq 之后的缓冲事件，再实时跟随到回合结束。连接断开
+        只影响本观看者，不影响回合本身。
+        """
+        qs = parse_qs(parsed_path.query or "")
+        rid = (qs.get("request_id") or [""])[0]
+        try:
+            from_seq = int((qs.get("from_seq") or ["0"])[0])
+        except (TypeError, ValueError):
+            from_seq = 0
+        with _turn_lock:
+            turn = next((t for t in _active_turns.values()
+                         if t["req_id"] == rid), None)
+        if turn is None or turn.get("done"):
+            self._json_error(404, "回合不存在或已结束")
+            return
+        self._stream_turn(turn, from_seq)
+
+    def _write_sse(self, obj: dict) -> None:
+        self.wfile.write(
+            f"data: {json.dumps(obj, ensure_ascii=False)}\n\n".encode("utf-8")
+        )
+        self.wfile.flush()
+
+    def _stream_turn(self, turn: dict, from_seq: int) -> None:
+        """SSE 订阅在途回合：回放 from_seq 之后的缓冲事件 + 实时跟随。
+
+        原 /api/chat 请求连接（from_seq=0）与刷新后的重连（from_seq=
+        已消费到的 seq）都走这里。回合结束（done 且缓冲消费完）后关闭
+        连接；观看者断开只退出本方法，回合不受影响。
+        """
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream; charset=utf-8")
         self.send_header("Cache-Control", "no-cache")
         self.send_header("X-Accel-Buffering", "no")
-        # 显式关闭连接，保证浏览器可靠判定流结束（避免 keep-alive 下一直等待）
         self.send_header("Connection", "close")
         self.end_headers()
+        events = turn["events"]
+        ev_lock = turn["ev_lock"]
+        ev_cond = turn["ev_cond"]
+        last = from_seq
+        while True:
+            sent_any = False
+            with ev_cond:
+                # 等待新事件 / 回合结束（15s 上限：无事件时发心跳保活）
+                if not turn.get("done"):
+                    ev_cond.wait(timeout=15)
+                fresh = [e for e in events if e.get("seq", 0) > last]
+                drained = turn.get("done") and not fresh
+            for e in fresh:
+                self._write_sse(e)
+                last = e.get("seq", last)
+                sent_any = True
+            if not sent_any:
+                try:
+                    self._write_sse({"type": "ping"})
+                except (BrokenPipeError, ConnectionResetError,
+                        ConnectionAbortedError, OSError):
+                    return  # 观看者断开：只退订，回合继续
+            if drained:
+                return
+    def _run_turn(self, turn: dict) -> None:
+        """在途回合 worker：生成循环与 SSE 连接解耦（2026-11-25）。
+
+        由 _handle_chat 在独立线程里调用。所有 SSE 事件写进
+        turn["events"] 缓冲；请求连接（或重连的 stream 连接）只是观看者，
+        断开不影响本循环。stop_event 只由 /api/cancel 与看门狗置位。
+        """
+        payload = turn["payload"]
+        pmeta, folder, smeta = turn["pmeta"], turn["folder"], turn["smeta"]
+        meta = turn["meta"]
+        cur_session = turn["cur_session"]
+        messages = turn["messages"]
+        config = turn["config"]
+        model_label = turn["model_label"]
+        request_prompt = turn["request_prompt"]
+        project_prompt_extra = turn["project_prompt_extra"]
+        req_id = turn["req_id"]
+        stop_event = turn["stop_event"]
+        assistant_id = turn["assistant_id"]
+        steer_box = turn["steer_box"]
+        task_stops = turn["task_stops"]
+        session_key = turn["session_key"]
+        watchdog = turn["watchdog"]
+        assistant_parts: list[str] = []
+        agent_meta: dict = {}
+
+        # ---- 回合事件缓冲：生成循环与 SSE 连接解耦（2026-11-25）----
+        # 所有事件先写 turn["events"]（seq 单调递增）；连接只是"观看者"：
+        # 原请求连接经 _stream_turn 实时跟随，刷新后前端走
+        # /api/chat/stream?request_id=&from_seq= 重连续看。页面刷新 /
+        # 关闭浏览器不再中断回合（唯一停止入口 /api/cancel）。
+        events = turn["events"]
+        ev_lock = turn["ev_lock"]
+        seq_counter = turn["seq"]
+        # 事件写锁：Agent 并行执行工具时多个工具线程同时写事件，必须串行
+        # 化 append（streamer 回放/跟随读取也共用这把锁）。
+        chat_sse_lock = ev_lock
+
+        def _sse_put(obj: dict) -> None:
+            """事件写入核心：调用方必须已持有 ev_lock。
+
+            threading.Lock 不可重入——持锁期间再调用会取锁的包装（sse /
+            sse_guarded 的旧写法 with chat_sse_lock: sse(obj)）会永久死锁，
+            整个回合 + 该会话的 status/stream 端点全部挂起（2026-11-26 修复）。
+            """
+            ev = dict(obj)
+            ev["seq"] = seq_counter[0]
+            events.append(ev)
+            if len(events) > _TURN_MAX_EVENTS:
+                del events[: len(events) - _TURN_MAX_EVENTS]
+            turn["ev_cond"].notify_all()
 
         def sse(obj: dict) -> None:
-            self.wfile.write(
-                f"data: {json.dumps(obj, ensure_ascii=False)}\n\n".encode("utf-8")
-            )
-            self.wfile.flush()
-
-        # SSE 写锁：Agent 并行执行工具时，多个工具线程会同时往同一条连接写
-        # tool_result / tool_progress，必须串行化 wfile 写入，避免字节交错损坏流。
-        chat_sse_lock = threading.Lock()
+            with ev_lock:
+                seq_counter[0] += 1
+                _sse_put(obj)
 
         # 先告知前端当前（可能刚新建的）工作空间 / 项目 / 会话信息
         sse({
@@ -1852,11 +2095,9 @@ class Handler(BaseHTTPRequestHandler):
         # （id 已在请求登记处提前生成，引导消息要用它做 id 前缀。）
         sse({"type": "assistant_id", "id": assistant_id})
 
-        # 包装 sse：客户端一旦断开（写失败）立即置位 stop_event，
-        # 让 agent loop / stream_llm 在下一轮检查时退出，
-        # 杜绝"页面关了后端还在烧 token"（实测过：刷新后 llama-server
-        # 上的连接仍在持续生成）。
-        disconnected: list[bool] = [False]
+        # 包装 sse：done 事件先落盘 + event_bus 广播（锁外，避免持锁做
+        # 磁盘 IO）。事件本身只写缓冲、不再因连接断开抛异常——回合的
+        # 生死与任何观看者的离开无关。
 
         def sse_guarded(obj: dict) -> None:
             if obj.get("type") == "done":
@@ -1875,13 +2116,24 @@ class Handler(BaseHTTPRequestHandler):
                         "continue_rounds": int(obj.get("continue_rounds") or 0),
                     },
                 })
-            with chat_sse_lock:
+                # 会话级总线：多浏览器 / 多设备实时收到「回合完成」
                 try:
-                    sse(obj)
-                except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
-                    stop_event.set()  # 连接已断：通知所有生成循环尽快退出
-                    # 异常被吞掉，调用方靠这个标志决定何时 gen.close()
-                    disconnected[0] = True
+                    event_bus.publish(
+                        str(cur_session.get("id") or ""),
+                        {"type": "chat_done",
+                         "session": cur_session.get("id"),
+                         "session_name": cur_session.get("name") or "",
+                         "assistant_id": assistant_id})
+                    notify.notify_chat_done(
+                        str(cur_session.get("name") or "未命名会话"),
+                        "".join(assistant_parts),
+                        session_url=_session_url(str(pmeta.get("path") if pmeta else folder),
+                                                str(cur_session.get("id") or "")))
+                except Exception:  # noqa: BLE001  推送旁路不影响主流程
+                    pass
+            with chat_sse_lock:
+                seq_counter[0] += 1
+                _sse_put(obj)
 
         # Agent 痕迹收集：思考文本 + 工具轨迹实时写入 agent-history.json
         reasoning_buf: list[str] = []
@@ -2521,16 +2773,16 @@ class Handler(BaseHTTPRequestHandler):
                             # 收集本轮 KV 前缀缓存命中统计，随日志面板展示
                             chat_cache = (chunk.get("usage") or {}).get("cache") or chat_cache
                         sse_guarded(chunk)
-                        if disconnected[0]:
-                            # sse_guarded 吞掉了写异常，外层 except(BrokenPipe) 永远进不去。
-                            # 这里显式关流，触发 stream_llm 的 finally 关闭底层 OpenAI 流。
+                        if stop_event.is_set():
+                            # 用户停止 / 看门狗超时：显式关流，触发
+                            # stream_llm 的 finally 关闭底层 OpenAI 流。
                             try:
                                 gen.close()
                             except Exception:
                                 pass
                             break
                     # 截断时在 done 事件带标记，前端据此提示用户“回复不完整，可发送继续续写”
-                    if disconnected[0]:
+                    if stop_event.is_set():
                         llm_log.log_event(sse_guarded, "llm_response", request_id=req_id,
                                           round=1, round_id=chat_call.get("id") or "",
                                           duration_ms=(time.monotonic() - chat_started) * 1000,
@@ -2678,6 +2930,16 @@ class Handler(BaseHTTPRequestHandler):
                 # 只释放自己持有的那把锁：被后来者接管时不要误删新请求的登记
                 if _session_chat_active.get(session_key, {}).get("req_id") == req_id:
                     _session_chat_active.pop(session_key, None)
+            # 回合收尾：注销注册表并唤醒所有 streamer（缓冲已写完，它们
+            # 消费完剩余事件后自行退出）。放在落盘之后，保证前端收到
+            # done 时磁盘上已是完整内容。
+            watchdog.cancel()
+            with _turn_lock:
+                if _active_turns.get(session_key) is turn:
+                    _active_turns.pop(session_key, None)
+            turn["done"] = True
+            with turn["ev_cond"]:
+                turn["ev_cond"].notify_all()
 
     # ---------- 终止某条正在执行的 bash ----------
     def _handle_bash_stop(self):
@@ -2688,6 +2950,61 @@ class Handler(BaseHTTPRequestHandler):
             return
         ok = kill_bash(call_id)
         self._json(200, {"ok": ok, "call_id": call_id})
+
+    # ---------- 优雅重启 ----------
+    def _handle_restart(self):
+        """POST /api/restart {force?: bool, wait_seconds?: int}
+
+        拉起隐藏窗口的 restart_watchdog.py（继承 CHAT_HOST/PORT/TOKEN），
+        默认等在途回合结束后再退出（最多 wait_seconds，默认 30s）；
+        force=true 立即中断在途回合。返回 202 {ok, restarting, active_requests}。
+        """
+        payload = self._read_json()
+        force = bool(payload.get("force"))
+        try:
+            wait_seconds = int(payload.get("wait_seconds", 30))
+        except (TypeError, ValueError):
+            wait_seconds = 30
+        base_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        env = dict(os.environ)
+        env.setdefault("CHAT_HOST", HOST)
+        env["CHAT_PORT"] = str(PORT)
+        if CHAT_TOKEN:
+            env["CHAT_TOKEN"] = CHAT_TOKEN
+        flags = 0x08000000 if os.name == "nt" else 0  # CREATE_NO_WINDOW
+        try:
+            subprocess.Popen(
+                [sys.executable or "python",
+                 os.path.join(base_dir, "restart_watchdog.py")],
+                cwd=base_dir, env=env,
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                creationflags=flags)
+        except OSError as e:
+            self._json_error(500, f"拉起 watchdog 失败：{e}")
+            return
+        _restart_pending.set()
+        active = 0
+        with _active_lock:
+            active = len(_active_requests)
+            if force:
+                for ev in _active_requests.values():
+                    ev.set()
+
+        def _wait_and_exit():
+            # 等在途回合清空（或超时兜底）后置位退出标志
+            deadline = time.time() + max(1, min(wait_seconds, 300))
+            while time.time() < deadline:
+                with _active_lock:
+                    if not _active_requests:
+                        break
+                time.sleep(0.2)
+            _restart_exit.set()
+
+        threading.Thread(target=_wait_and_exit, daemon=True,
+                         name="restart-waiter").start()
+        self._json(202, {"ok": True, "restarting": True,
+                         "active_requests": active,
+                         "wait_seconds": wait_seconds})
 
     # ---------- 中断当前生成 ----------
     def _handle_cancel(self):
@@ -2912,6 +3229,17 @@ class Handler(BaseHTTPRequestHandler):
     # 静默日志
     def log_message(self, *args):  # noqa: D401, ANN001, ARG002
         pass
+
+
+def _session_url(ws: str, session_id: str) -> str:
+    """飞书「打开会话」按钮的直达链接：base_url/?ws=<工作空间>&sid=<会话id>。
+    前端 initApp 解析这两个 query 参数自动选中对应会话。"""
+    base = str(NOTIFY_CONFIG.get("base_url") or "").rstrip("/")
+    if not base or not session_id:
+        return ""
+    from urllib.parse import quote
+    return (f"{base}/?ws={quote(ws, safe='/:')}"
+            f"&sid={quote(session_id, safe='')}")
 
 
 def run_job(ws_root: str, job: dict) -> dict:
@@ -3160,6 +3488,26 @@ def run_job(ws_root: str, job: dict) -> dict:
         save_context(folder, full)
     except Exception:
         pass
+    # 会话级总线 + 飞书推送（无人值守场景：浏览器可能根本没开着）
+    try:
+        _job_name = str(job.get("name") or job_id)
+        event_bus.publish(
+            str(smeta.get("id") or ""),
+            {"type": "job_done", "session": smeta.get("id"),
+             "session_name": smeta.get("name") or "",
+             "job_id": job_id, "job_name": _job_name,
+             "result": str(at or "")[:2000]})
+        notify.notify_job_done(
+            str(smeta.get("name") or "未命名会话"), _job_name, str(at or ""),
+            session_url=_session_url(str(ws_root), str(smeta.get("id") or "")),
+            # 通知配置回落链：全局 config.json < 工作空间默认（jobs.json 顶层）< 任务级
+            override=sched_mod.merge_notify_layers(
+                sched_mod.load_ws_notify(str(ws_root)),
+                sched_mod.normalize_notify_cfg(job.get("notify"))))
+    except Exception as e:  # noqa: BLE001
+        import traceback
+        print(f"[notify] job_done 推送失败: {type(e).__name__}: {e}", flush=True)
+        traceback.print_exc()
     return {"result": at}
 
 
@@ -3229,11 +3577,46 @@ def run_server() -> None:
     # 定时任务：注入 runner 并启动扫描线程（进程级单例）
     sched_mod.scheduler.set_runner(run_job)
     sched_mod.scheduler.start()
+    # 启动恢复：调度器只把"已登记"工作空间的 job 放在内存里，重启后登记清空，
+    # 磁盘任务会一直休眠，直到有人操作任务面板（/api/jobs 的建/改）才重新排程。
+    # 这里启动即恢复默认工作空间及其子项目下的磁盘任务。
+    _boot_ws = [PROJECTS_ROOT]
     try:
-        server.serve_forever()
+        for _name in os.listdir(PROJECTS_ROOT):
+            _sub = os.path.join(PROJECTS_ROOT, _name)
+            if os.path.isdir(_sub) and os.path.isfile(
+                    os.path.join(_sub, ".dsone", "jobs.json")):
+                _boot_ws.append(_sub)
+    except OSError:
+        pass
+    _boot_n = 0
+    for _ws in _boot_ws:
+        _boot_n += sched_mod.scheduler.register_workspace(_ws)
+    print(f"[scheduler] 启动恢复：{len(_boot_ws)} 个工作空间，"
+          f"{_boot_n} 个启用任务重新排程")
+    def _shutdown_on_restart() -> None:
+        # serve_forever 会一直阻塞直到 shutdown()；由本线程等在
+        # _restart_exit 置位（在途回合已清空 / 超时）后调用，
+        # 让 serve_forever 返回 → 退出循环 → finally 照常清理。
+        _restart_exit.wait()
+        try:
+            server.shutdown()
+        except Exception:
+            pass
+
+    threading.Thread(target=_shutdown_on_restart, daemon=True,
+                     name="restart-shutdown").start()
+    try:
+        # 优雅重启：/api/restart 置位 _restart_exit 后退出，
+        # 不再盲等/强杀；finally 照常清理调度器 / MCP / stdio 子进程
+        while not _restart_exit.is_set():
+            server.serve_forever(poll_interval=0.5)
     except KeyboardInterrupt:
         pass
     finally:
+        if _restart_exit.is_set():
+            print("[restart] 在途回合已清空，退出进程（watchdog 将拉起新进程）",
+                  flush=True)
         # 必须收掉 stdio 子进程 / SSE 长连接，否则 Ctrl+C 后会留下孤儿 node 进程
         sched_mod.scheduler.stop()
         mcp_client.close_all()
