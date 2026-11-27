@@ -1,0 +1,7 @@
+# 模型文件随项目目录走但不进 git（体积大，首次启动自动下载）
+*.onnx
+*.onnx.part
+vocab.txt
+tokenizer*
+*.bin
+*.safetensors
