@@ -73,7 +73,7 @@ DEFAULT_PERMISSIONS: dict[str, Any] = {
     "opaqueCommands": {
         "mode": "log", "extra": [], "exempt": [], "audit": True,
     },
-    "approval_timeout_seconds": 60,
+    "approval_timeout_seconds": 300,
 }
 
 # 写类命令 -> 哪些操作数算写目标。
@@ -522,7 +522,7 @@ def normalize_permissions(raw: dict | None, bash_cfg: dict | None = None) -> dic
         "filesystem": {k: [] for k in ("allowWrite", "denyWrite",
                                        "denyRead", "allowRead", "readRoots")},
         "opaqueCommands": {"mode": "log", "extra": [], "exempt": [], "audit": True},
-        "approval_timeout_seconds": 60,
+        "approval_timeout_seconds": 300,
     }
     src = raw if isinstance(raw, dict) else {}
     mode = str(src.get("defaultMode") or DEFAULT_MODE)
@@ -549,7 +549,7 @@ def normalize_permissions(raw: dict | None, bash_cfg: dict | None = None) -> dic
         out["opaqueCommands"]["audit"] = bool(opq.get("audit", True))
     try:
         out["approval_timeout_seconds"] = max(5, min(600, int(
-            src.get("approval_timeout_seconds") or 60)))
+            src.get("approval_timeout_seconds") or 300)))
     except (TypeError, ValueError):
         pass
     # 旧字段兼容：config.json 的 tools.bash.allowed_roots + 工作空间 settings
@@ -746,7 +746,18 @@ class ApprovalBroker:
 
     def request(self, payload: dict, *, sse: Callable[[dict], None],
                 timeout: int = 60,
-                on_allow_always: Callable[[dict], None] | None = None) -> dict:
+                on_allow_always: Callable[[dict], None] | None = None,
+                on_stall: Callable[[], None] | None = None,
+                stall_after: int = 0) -> dict:
+        """等待用户授权。
+
+        on_stall / stall_after：挂起宽限通知。审批挂起超过 stall_after 秒仍
+        无人处理时，回调 on_stall（发飞书把用户叫回来）一次，然后继续等到
+        总超时。用于「手机熄屏、浏览器挂起但 SSE 连接半开」的场景：连接还在
+        所以前端算有观看者、不会主动推飞书，用户却看不到也点不了——宽限后
+        无条件补推，避免审批被半开连接静默吞掉。stall_after<=0 或 on_stall
+        为 None 时不触发，保持旧行为。
+        """
         token = uuid.uuid4().hex
         ev = threading.Event()
         rec: dict[str, Any] = {
@@ -758,7 +769,24 @@ class ApprovalBroker:
         try:
             sse({"type": "approval_required", "token": token,
                  "timeout_seconds": timeout, **payload})
-            if not ev.wait(max(5, timeout)):
+            remaining = max(5, timeout)
+            notified = False
+            while True:
+                # 首段等宽限期（若配置）；之后一次性等剩余时间。
+                slice_ = min(stall_after, remaining) if (stall_after > 0
+                                                         and not notified) else remaining
+                if ev.wait(slice_):
+                    break  # 用户已决定
+                remaining -= slice_
+                if remaining <= 0:
+                    break  # 总超时
+                if not notified and on_stall is not None:
+                    notified = True
+                    try:
+                        on_stall()
+                    except Exception:  # noqa: BLE001  补推失败不影响审批等待
+                        pass
+            if not ev.is_set():
                 return {"action": "deny", "reason": "授权等待超时，已自动拒绝"}
             return rec["decision"] or {"action": "deny", "reason": "授权被取消"}
         finally:

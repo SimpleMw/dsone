@@ -152,6 +152,9 @@ _steer_registry = steer_mod.SteeringRegistry()
 _turn_lock = threading.Lock()
 _active_turns: dict[str, dict] = {}
 _TURN_MAX_SECONDS = 1800     # 在途回合看门狗：超过 30 分钟强制停止
+_APPROVAL_STALL_SECONDS = 30  # 审批宽限：有观看者但挂起超过此时长仍无人
+                              # 处理，就无条件补推飞书（防手机熄屏/浏览器
+                              # 挂起时 SSE 连接半开、viewers 假活吞掉通知）
 _TURN_MAX_EVENTS = 4096      # 事件缓冲上限（超出丢最旧；只影响回放完整性）
 
 # 任务执行时“达到 max_tokens 上限自动续写”的最大轮数。
@@ -1917,6 +1920,7 @@ class Handler(BaseHTTPRequestHandler):
             "ev_lock": threading.Lock(),
             "seq": [0],
             "done": False,
+            "viewers": 0,
             "started_at": time.time(),
         }
         turn["ev_cond"] = threading.Condition(turn["ev_lock"])
@@ -1996,6 +2000,14 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("X-Accel-Buffering", "no")
         self.send_header("Connection", "close")
         self.end_headers()
+        turn["viewers"] = turn.get("viewers", 0) + 1
+        try:
+            self._stream_turn_body(turn, from_seq)
+        finally:
+            turn["viewers"] = max(0, turn.get("viewers", 1) - 1)
+
+    def _stream_turn_body(self, turn: dict, from_seq: int) -> None:
+        """_stream_turn 的实体：回放 + 实时跟随（观看者计数见外层）。"""
         events = turn["events"]
         ev_lock = turn["ev_lock"]
         ev_cond = turn["ev_cond"]
@@ -2574,9 +2586,38 @@ class Handler(BaseHTTPRequestHandler):
 
                 return "；".join(remembered)
 
+            # 飞书提醒把用户叫回来点审批；审批动作本身仍只能回会话页面做，
+            # 超时按拒绝处理。
+            # 旧实现只在「无前端观看者」时推，但手机熄屏恰恰相反：浏览器被
+            # 系统挂起、SSE 连接半开仍算观看者，通知被屏蔽，用户看不到也点
+            # 不了，审批被静默吞掉。现在：无观看者立即推（不重复推）；有
+            # 观看者则等宽限（_APPROVAL_STALL_SECONDS），仍挂起就无条件补推
+            # ——正在看页面的人会在宽限内点掉，不会被打扰。
+            def _notify_stall() -> None:
+                try:
+                    sid = str((cur_session or {}).get("id") or "")
+                    notify.notify_approval_required(
+                        str((cur_session or {}).get("name") or "未命名会话"),
+                        str(payload.get("command") or ""),
+                        str(payload.get("reason") or ""),
+                        session_url=_session_url(
+                            str(pmeta.get("path") if pmeta else folder), sid),
+                        timeout_seconds=approval_timeout)
+                except Exception:  # noqa: BLE001  推送失败不影响审批等待
+                    pass
+
+            if not turn.get("viewers"):
+                # 无观看者（浏览器关着/未打开）：立即推，不再重复推。
+                _notify_stall()
+                stall_after = 0
+            else:
+                # 有观看者但可能半开（手机熄屏/浏览器挂起）：宽限后补推。
+                stall_after = _APPROVAL_STALL_SECONDS
             return perms.broker.request(
                 payload, sse=sse_guarded, timeout=approval_timeout,
-                on_allow_always=_persist_always)
+                on_allow_always=_persist_always,
+                on_stall=_notify_stall,
+                stall_after=stall_after)
 
         bash_cfg["_approval_cb"] = _approval_cb
 
