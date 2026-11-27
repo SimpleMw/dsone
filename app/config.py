@@ -233,6 +233,8 @@ _DEFAULT_TOOLS: dict[str, Any] = {
     "memory": {
         "enabled": True,               # 长期记忆：~/.dsone/memory/*.md
         "max_content_chars": 20000,   # read/search 单次回喂模型的最大字符数
+        "rerank_enabled": False,      # L3.5：search 结果 27B 重排（默认关，按需开）
+        "rerank_top_k": 8,            # 送重排的候选上限（候选 >=3 才触发）
     },
     "code": {
         "enabled": True,
@@ -699,6 +701,8 @@ _TOOL_FIELD_SCHEMA: dict[str, dict[str, tuple[str, tuple[int, int] | tuple[str, 
     "memory": {
         "enabled": ("bool", None),
         "max_content_chars": ("int", (1, 100000)),
+        "rerank_enabled": ("bool", None),
+        "rerank_top_k": ("int", (3, 50)),
     },
     # 定时任务：到点向会话注入指令跑一轮 agent 回合。
     "schedule_task": {

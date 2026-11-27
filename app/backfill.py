@@ -19,12 +19,12 @@ BATCH = 64
 
 def _scan_expected():
     """扫描所有合法 .md，返回 {entry_id: (topic, line)}。"""
-    from .tools import _memory_dir, _memory_topic_ok, _memory_entry_id
+    from .tools import _memory_dir, _memory_topic_ok, _memory_entry_id, _MEMORY_RESERVED
     import os
     d = _memory_dir()
     expected = {}
     for f in sorted(os.listdir(d)):
-        if not f.endswith(".md") or not _memory_topic_ok(f[:-3]):
+        if not f.endswith(".md") or not _memory_topic_ok(f[:-3]) or f[:-3] in _MEMORY_RESERVED:
             continue
         topic = f[:-3]
         try:

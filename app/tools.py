@@ -3173,6 +3173,9 @@ def _memory_dir() -> str:
 def _memory_topic_ok(topic: str) -> bool:
     return bool(re.fullmatch(r"[a-z0-9][a-z0-9-]{0,63}", topic or ""))
 
+# 自动维护的保留文件：不进 topic 扫描（list / search / backfill 均跳过）
+_MEMORY_RESERVED = ("index",)
+
 
 def memory_tool_schema() -> dict:
     return {
@@ -3181,7 +3184,8 @@ def memory_tool_schema() -> dict:
             "name": "memory",
             "description": (
                 "跨会话长期记忆：读写 ~/.dsone/memory/ 下的主题笔记（markdown）。"
-                "用户表达稳定偏好 / 项目约定时 append；回答涉及偏好或历史约定前先 search。"),
+                "list 返回主题索引（topic+tags+描述）用于路由；append 记稳定偏好/项目约定；"
+                "回答涉及偏好或历史约定前先 search。"),
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -3191,6 +3195,8 @@ def memory_tool_schema() -> dict:
                               "description": "主题名（kebab-case，如 user-prefs / dsone-project）；read/append 必填"},
                     "text": {"type": "string",
                              "description": "append 时必填：要追加的内容（一行一条）"},
+                    "tags": {"type": "array", "items": {"type": "string"},
+                             "description": "append 时可选：给该主题打的标签（用于索引路由，可重复传）"},
                     "query": {"type": "string",
                               "description": "search 时必填：关键词（不区分大小写子串匹配）"},
                 },
@@ -3233,6 +3239,97 @@ def _memory_vector_search(query: str, limit: int):
         return []
 
 
+# ---- L1 索引路由：index.md（自动维护，勿手改）----
+# 元数据存 .index.json（隐藏文件，不进 topic 扫描）：{topic: {tags: [...]}}
+# 用途：list 返回索引；search 先按 topic/tags/首行描述路由，命中主题条目全量纳入，
+# 降低"零子串重叠"时只靠向量兜底的漏检率。
+
+def _memory_index_meta_path() -> str:
+    return os.path.join(_memory_dir(), ".index.json")
+
+
+def _load_index_meta() -> dict:
+    try:
+        with io.open(_memory_index_meta_path(), "r", encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _save_index_meta(meta: dict) -> None:
+    try:
+        with io.open(_memory_index_meta_path(), "w", encoding="utf-8") as f:
+            json.dump(meta, f, ensure_ascii=False, indent=1)
+    except OSError:
+        pass
+
+
+def _scan_memory_topics() -> list:
+    """[(topic, 首行描述, 总行数)]：首行描述 = 去掉 [时间戳] 前缀后的首条记忆行。"""
+    d = _memory_dir()
+    out = []
+    for f in sorted(os.listdir(d)):
+        if not f.endswith(".md") or not _memory_topic_ok(f[:-3]) or f[:-3] in _MEMORY_RESERVED:
+            continue
+        topic = f[:-3]
+        try:
+            with io.open(os.path.join(d, f), "r", encoding="utf-8") as fh:
+                lines = [l for l in fh.read().splitlines() if l.strip()]
+        except OSError:
+            continue
+        desc = ""
+        if lines:
+            desc = re.sub(r"^\[\d{4}-\d{2}-\d{2} \d{2}:\d{2}\]\s*", "", lines[0])[:80]
+        out.append((topic, desc, len(lines)))
+    return out
+
+
+def _generate_index() -> str:
+    """重建 index.md（topic | tags | 首行描述），返回内容。"""
+    meta = _load_index_meta()
+    rows = ["| topic | tags | 描述 |", "| --- | --- | --- |"]
+    for topic, desc, n in _scan_memory_topics():
+        m = meta.get(topic) or {}
+        tags = " ".join(m.get("tags") or [])
+        rows.append(f"| {topic} | {tags} | {desc}（{n} 条） |")
+    content = "# 记忆索引（自动生成，list 时刷新，勿手改）\n\n" + "\n".join(rows) + "\n"
+    try:
+        with io.open(os.path.join(_memory_dir(), "index.md"), "w", encoding="utf-8") as f:
+            f.write(content)
+    except OSError:
+        pass
+    return content
+
+
+def _rerank_memory(query: str, candidates: list, cfg: dict) -> list:
+    """L3.5 重排：27B 按相关性重排候选（输出序号列表）。
+    候选 <3 不调用；任何异常 / 超时 / 格式错误 → 返回原序（静默降级）。"""
+    if len(candidates) < 3:
+        return candidates
+    try:
+        from .llm import call_llm
+        top_k = int(cfg.get("rerank_top_k") or 8)
+        items = candidates[:top_k]
+        lines = "\n".join(f"{i}. {h['line'][:160]}" for i, h in enumerate(items, 1))
+        prompt = (
+            "你是记忆检索重排器。给定查询和候选记忆行，按相关性从高到低重排。\n"
+            f"查询：{query}\n候选：\n{lines}\n"
+            "只输出一行重排后的序号（逗号分隔，如 3,1,2）；无关的行放最后。不要输出其他内容。")
+        text = call_llm(
+            [{"role": "user", "content": prompt}],
+            temperature=0, max_tokens=64, force_disable_thinking=True)
+        nums = [int(x) for x in re.findall(r"\d+", text or "") if 1 <= int(x) <= len(items)]
+        if not nums:
+            return candidates
+        order = {}
+        for pos, n in enumerate(nums):
+            order.setdefault(n, pos)
+        ranked = sorted(range(len(items)), key=lambda i: order.get(i + 1, 99))
+        return [items[i] for i in ranked]
+    except Exception:
+        return candidates
+
 def run_memory(args: dict, cfg: dict) -> dict:
     from datetime import datetime as _dt
     action = str(args.get("action") or "list").strip()
@@ -3241,8 +3338,10 @@ def run_memory(args: dict, cfg: dict) -> dict:
 
     if action == "list":
         files = sorted(f for f in os.listdir(d)
-                       if f.endswith(".md") and _memory_topic_ok(f[:-3]))
-        return {"ok": True, "topics": files}
+                       if f.endswith(".md") and _memory_topic_ok(f[:-3])
+                       and f[:-3] not in _MEMORY_RESERVED)
+        index = _generate_index()
+        return {"ok": True, "topics": files, "index": index}
 
     if action == "read":
         topic = str(args.get("topic") or "").strip()
@@ -3260,10 +3359,11 @@ def run_memory(args: dict, cfg: dict) -> dict:
     if action == "append":
         topic = str(args.get("topic") or "").strip()
         text = str(args.get("text") or "").strip()
-        if not _memory_topic_ok(topic):
-            return {"ok": False, "error": "topic 必须是 kebab-case（小写字母/数字/连字符）"}
+        if not _memory_topic_ok(topic) or topic in _MEMORY_RESERVED:
+            return {"ok": False, "error": "topic 必须是 kebab-case（小写字母/数字/连字符），且不能是保留名 index"}
         if not text:
             return {"ok": False, "error": "append 需要 text"}
+        tags = [str(t).strip() for t in (args.get("tags") or []) if str(t).strip()]
         p = os.path.join(d, topic + ".md")
         stamp = _dt.now().strftime("%Y-%m-%d %H:%M")
         lines = []
@@ -3286,18 +3386,39 @@ def run_memory(args: dict, cfg: dict) -> dict:
                     _memory_entry_id(topic, new_line), topic, new_line, qv)
         except Exception:
             pass
+        # L1 索引：tags 合并进元数据，刷新 index.md
+        if tags:
+            meta = _load_index_meta()
+            m = meta.get(topic) or {}
+            merged = list(m.get("tags") or [])
+            for t in tags:
+                if t not in merged:
+                    merged.append(t)
+            m["tags"] = merged[:20]
+            meta[topic] = m
+            _save_index_meta(meta)
+        _generate_index()
         return {"ok": True, "topic": topic, "appended": text[:200]}
 
     if action == "search":
         query = str(args.get("query") or "").strip()
         if not query:
             return {"ok": False, "error": "search 需要 query"}
+        # L1 索引路由：query 命中 topic / tags / 首行描述 → 该主题全部条目纳入
+        index_topics = set()
+        meta = _load_index_meta()
+        for topic, desc, _n in _scan_memory_topics():
+            m = meta.get(topic) or {}
+            hay = " ".join([topic] + list(m.get("tags") or []) + [desc]).lower()
+            if query.lower() in hay:
+                index_topics.add(topic)
         # 子串路（原逻辑，原样保留）
         hits = []
         seen = set()
         for f in sorted(os.listdir(d)):
-            if not f.endswith(".md") or not _memory_topic_ok(f[:-3]):
+            if not f.endswith(".md") or not _memory_topic_ok(f[:-3]) or f[:-3] in _MEMORY_RESERVED:
                 continue
+            topic = f[:-3]
             p = os.path.join(d, f)
             try:
                 with io.open(p, "r", encoding="utf-8") as fh:
@@ -3305,12 +3426,14 @@ def run_memory(args: dict, cfg: dict) -> dict:
             except OSError:
                 continue
             for line in content.splitlines():
-                if query.lower() in line.lower():
-                    key = (f[:-3], line.strip()[:300])
+                if not line.strip():
+                    continue
+                if query.lower() in line.lower() or topic in index_topics:
+                    key = (topic, line.strip()[:300])
                     if key in seen:
                         continue
                     seen.add(key)
-                    hits.append({"topic": f[:-3], "line": line.strip()[:300]})
+                    hits.append({"topic": topic, "line": line.strip()[:300]})
         # 向量路（未就绪自动退化为空，用户无感知）
         vec_hits = _memory_vector_search(query, limit // 300)
         for h in vec_hits:
@@ -3319,8 +3442,12 @@ def run_memory(args: dict, cfg: dict) -> dict:
                 continue
             seen.add(key)
             hits.append(h)
+        # L3.5 重排：27B 按相关性重排（默认关；失败静默回退原序）
+        if cfg.get("rerank_enabled") and hits:
+            hits = _rerank_memory(query, hits, cfg)
         if len(hits) * 300 > limit:
             hits = hits[: max(1, limit // 300)]
-        return {"ok": True, "query": query, "count": len(hits), "hits": hits}
+        return {"ok": True, "query": query, "count": len(hits),
+                "hits": hits, "reranked": bool(cfg.get("rerank_enabled"))}
 
     return {"ok": False, "error": "未知 action: " + action}

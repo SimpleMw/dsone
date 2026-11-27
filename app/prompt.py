@@ -18,9 +18,9 @@ SCHEDULE_TASK_PROMPT = """定时任务（schedule_task）：创建/管理"到点
 - 创建前先向用户复述任务内容与触发时间，确认后再创建；删除/禁用无需确认。
 """
 
-MEMORY_TOOL_PROMPT = """长期记忆（memory）：跨会话持久化的用户偏好与项目约定。
-- 用户表达稳定偏好、纠正你的做法、或项目级约定（如"这个项目用 myenv-python 跑"）时，用 action="append" 记到对应 topic（kebab-case 主题名）。
-- 回答涉及用户偏好/历史约定前，先 action="search" 查一下；action="read" 读整个主题。
+MEMORY_TOOL_PROMPT = """长期记忆（memory）：跨会话持久化的用户偏好与项目约定（~/.dsone/memory/*.md，索引 + 标签 + 向量三路检索）。
+- 用户表达稳定偏好、纠正你的做法、或项目级约定（如"这个项目用 myenv-python 跑"）时，用 action="append" 记到对应 topic（kebab-case 主题名），可附 tags 数组帮助后续索引路由。
+- 不确定记在哪个主题时先 action="list" 拿主题索引（topic+tags+描述）路由；回答涉及偏好/历史约定前，先 action="search" 查一下；action="read" 读整个主题。
 - 只记"以后一直适用"的事实，不记一次性任务细节；敏感信息（密码/密钥）一律不记。
 """
 
