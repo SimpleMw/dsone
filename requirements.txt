@@ -2,3 +2,5 @@
 # 升级可能破坏兼容逻辑、进而改变缓存计算身份（前缀逐 token 失效）。
 # 已验证版本：smolagents 1.26.0（openai 3.37.0）。升级前请跑回归自测。
 smolagents==1.26.0
+# 本地 ONNX embedding（bge-small-zh-v1.5 int8），供 app/embedding.py 使用
+onnxruntime

@@ -3200,6 +3200,39 @@ def memory_tool_schema() -> dict:
     }
 
 
+def _memory_entry_id(topic: str, line: str) -> str:
+    """记忆行稳定 ID：sha1(topic + 行内容)[:12]。行格式含时间戳前缀，
+    用完整行（含时间戳）保证唯一；内容零迁移，存量数据按行现算。"""
+    import hashlib
+    return hashlib.sha1((topic + "\n" + line).encode("utf-8")).hexdigest()[:12]
+
+
+def _memory_vector_search(query: str, limit: int):
+    """向量路检索：query embed → VectorStore.search → 反查 topic+行。
+    模型未就绪 / 库为空 / 任何异常 → 返回 []，静默降级。"""
+    try:
+        from . import embedding
+        from . import vectorstore
+        if not embedding.is_ready():
+            return []
+        qv = embedding.embed([query])[0]
+        store = vectorstore.get_store()
+        if store.count() == 0:
+            return []
+        results = store.search(qv, top_k=10)
+        out = []
+        for entry_id, score in results:
+            row = store.get(entry_id)
+            if not row:
+                continue
+            topic, line = row
+            out.append({"topic": topic, "line": line.strip()[:300],
+                        "score": round(score, 4)})
+        return out[:limit]
+    except Exception:
+        return []
+
+
 def run_memory(args: dict, cfg: dict) -> dict:
     from datetime import datetime as _dt
     action = str(args.get("action") or "list").strip()
@@ -3242,13 +3275,26 @@ def run_memory(args: dict, cfg: dict) -> dict:
         with io.open(tmp, "w", encoding="utf-8") as f:
             f.write("\n".join(lines[-200:]) + "\n")
         os.replace(tmp, p)
+        # 向量层：新行 embed 入库（未就绪则跳过，不报错）
+        try:
+            from . import embedding
+            from . import vectorstore
+            if embedding.is_ready():
+                new_line = f"[{stamp}] {text[:1000]}"
+                qv = embedding.embed([new_line])[0]
+                vectorstore.get_store().upsert(
+                    _memory_entry_id(topic, new_line), topic, new_line, qv)
+        except Exception:
+            pass
         return {"ok": True, "topic": topic, "appended": text[:200]}
 
     if action == "search":
-        query = str(args.get("query") or "").strip().lower()
+        query = str(args.get("query") or "").strip()
         if not query:
             return {"ok": False, "error": "search 需要 query"}
+        # 子串路（原逻辑，原样保留）
         hits = []
+        seen = set()
         for f in sorted(os.listdir(d)):
             if not f.endswith(".md") or not _memory_topic_ok(f[:-3]):
                 continue
@@ -3259,8 +3305,20 @@ def run_memory(args: dict, cfg: dict) -> dict:
             except OSError:
                 continue
             for line in content.splitlines():
-                if query in line.lower():
+                if query.lower() in line.lower():
+                    key = (f[:-3], line.strip()[:300])
+                    if key in seen:
+                        continue
+                    seen.add(key)
                     hits.append({"topic": f[:-3], "line": line.strip()[:300]})
+        # 向量路（未就绪自动退化为空，用户无感知）
+        vec_hits = _memory_vector_search(query, limit // 300)
+        for h in vec_hits:
+            key = (h["topic"], h["line"])
+            if key in seen:
+                continue
+            seen.add(key)
+            hits.append(h)
         if len(hits) * 300 > limit:
             hits = hits[: max(1, limit // 300)]
         return {"ok": True, "query": query, "count": len(hits), "hits": hits}

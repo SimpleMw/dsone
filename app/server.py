@@ -3654,6 +3654,12 @@ def run_server() -> None:
         _boot_n += sched_mod.scheduler.register_workspace(_ws)
     print(f"[scheduler] 启动恢复：{len(_boot_ws)} 个工作空间，"
           f"{_boot_n} 个启用任务重新排程")
+    # 向量记忆层：后台线程加载 ONNX embedding 模型（不阻塞服务启动）
+    try:
+        from . import embedding
+        embedding.warmup()
+    except Exception as _e:
+        print(f"[embedding] 启动钩子异常（忽略，降级纯子串）: {_e}", flush=True)
     def _shutdown_on_restart() -> None:
         # serve_forever 会一直阻塞直到 shutdown()；由本线程等在
         # _restart_exit 置位（在途回合已清空 / 超时）后调用，
