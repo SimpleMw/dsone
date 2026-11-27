@@ -613,6 +613,7 @@ _PLACEHOLDER_ARG_EXAMPLES = {
     "run_bash": '{"command": "pwd"}',
     "run_code": '{"runtime": "python", "code": "print(1)"}',
     "run_tasks": '{"tasks": [{"title": "子任务", "prompt": "具体要做什么"}]}',
+    "orchestrate": '{"goal": "总目标：要完成什么、产出什么"}',
     "load_skill": '{"name": "技能名"}',
     "mcp_tools": '{"action": "list"}',
 }
@@ -641,6 +642,7 @@ def _placeholder_arguments_result(name: str, arguments: dict) -> dict | None:
 # 照抄已关闭的工具名绕开 schema 过滤（服务端总开关 / 本会话开关都算）。
 _TOOL_CFG_KEY = {
     "run_bash": "bash", "run_code": "code", "run_tasks": "run_tasks",
+    "orchestrate": "orchestrate",
     "websearch": "websearch", "webfetch": "webfetch", "load_skill": "load_skill",
     "schedule_task": "schedule_task", "memory": "memory",
 }
@@ -1325,6 +1327,7 @@ def run_agent_loop(
     # 小模型常见“汇总轮不满意再拆一次”，没有这道约束就会把整组子任务
     # 原样重跑（token 双倍、用户等待双倍）。
     rt_executed = False
+    orch_executed = False
 
     # 文件改动 diff 旁路：只在工作空间目录上做轻量快照，产出独立的
     # file_diff SSE 事件给前端渲染。绝不把 diff 塞进 tool_result.result
@@ -1650,8 +1653,9 @@ def run_agent_loop(
         round_bash = [tc for tc in tool_calls
                       if tc.get("name") in ("run_bash", "run_code")]
         round_has_rt = any(tc.get("name") == "run_tasks" for tc in tool_calls)
+        round_has_orch = any(tc.get("name") == "orchestrate" for tc in tool_calls)
         diff_before = None
-        if diff_roots and round_bash and not round_has_rt:
+        if diff_roots and round_bash and not round_has_rt and not round_has_orch:
             # 先解析本轮命令的目标路径再做基线快照：模型常把文件写到工作
             # 空间根之外（~/Desktop、临时目录），只扫根会完全漏掉改动。
             round_commands = []
@@ -1708,7 +1712,9 @@ def run_agent_loop(
 
         results_by_id: dict[str, dict] = {}
         rt_calls = [d for d in dispatch if d[0]["name"] == "run_tasks"]
-        bash_calls = [d for d in dispatch if d[0]["name"] != "run_tasks"]
+        orch_calls = [d for d in dispatch if d[0]["name"] == "orchestrate"]
+        bash_calls = [d for d in dispatch
+                      if d[0]["name"] not in ("run_tasks", "orchestrate")]
         # 连续无进展更深时拦下与上一轮完全相同的命令：不执行、不产生副作用、
         # 也不白烧一轮模型调用；换写法 / 换工具的命令不受影响。
         blocked_ids = (tracker.blocked_calls(dispatch)
@@ -1854,6 +1860,56 @@ def run_agent_loop(
             _log_tool_done(sse, tool_log.get(call_id), request_id, loop_id, _round + 1,
                            call_id=call_id, name="run_tasks", arguments=arguments,
                            command="", result=rt_result,
+                           duration_ms=int((time.monotonic() - started) * 1000))
+
+        # orchestrate：多 agent 编排（supervisor-worker + 黑板），与 run_tasks 一样
+        # 主线程按序跑；一次请求只允许编排一次（orch_executed），防止整组 worker 重跑。
+        for tc, arguments, _command, call_id in orch_calls:
+            started = time.monotonic()
+            bad = (_parse_error_result(arguments)
+                   or _placeholder_arguments_result(tc["name"], arguments)
+                   or _disabled_tool_result(tc["name"], bash_cfg))
+            if bad is not None:
+                orch_result = bad
+            elif orch_executed:
+                orch_result = {
+                    "ok": False,
+                    "error": "本次请求已执行过多 agent 编排，不能再次调用 orchestrate。",
+                    "hint": ("编排结果已在上面给出。请直接基于这些结果回答用户，"
+                             "不要再次调用 orchestrate。"),
+                }
+            else:
+                orch_executed = True
+                from .orchestrator import run_orchestration
+                orch_result = run_orchestration(
+                    str(arguments.get("goal") or ""),
+                    base_messages=base_messages,
+                    model=model,
+                    config=config,
+                    temperature=temperature,
+                    max_tokens=max_tokens,
+                    stop_event=stop_event,
+                    task_stops=task_stops,
+                    sse=sse,
+                    bash_cfg=bash_cfg,
+                    skills_ctx=skills_ctx,
+                    cwd=cwd,
+                    history_folder=history_folder,
+                    sub_tools=_build_sub_tools(bash_cfg, skills_ctx, mcp_discovery),
+                    request_id=request_id,
+                    split_records=split_records,
+                    max_waves=int(arguments.get("max_waves") or 5),
+                    max_workers=int(arguments.get("max_workers") or 4),
+                )
+            results_by_id[call_id] = orch_result
+            sse({"type": "tool_result", "name": "orchestrate",
+                 "result": json.dumps(orch_result, ensure_ascii=False),
+                 "ok": bool(orch_result.get("ok")),
+                 "duration_ms": int((time.monotonic() - started) * 1000),
+                 "call_id": call_id})
+            _log_tool_done(sse, tool_log.get(call_id), request_id, loop_id, _round + 1,
+                           call_id=call_id, name="orchestrate", arguments=arguments,
+                           command="", result=orch_result,
                            duration_ms=int((time.monotonic() - started) * 1000))
 
         # 整轮执行完毕（含并发 bash）后再对比一次快照，发独立的 file_diff

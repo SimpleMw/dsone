@@ -175,10 +175,16 @@ def find_opaque_commands(command: str, extra: Iterable[str] = (),
             write_tokens.append(operands[-1])
         elif mode == "all":
             write_tokens.extend(operands)
+        if cmd in exempt_set:
+            # 首词已永久允许（如 python / curl）：其写目标本就按不透明处理，
+            # 附带 $VAR / glob 不再重复触发 dynamic_path 弹窗。
+            continue
         if any(_DYNAMIC_PATH_RE.search(t) for t in write_tokens):
-            if "dynamic_path" not in hits:
+            # dynamic_path 是派生类别，同样尊重 exempt 白名单：
+            # 用户「永久允许」dynamic_path 后不再为 $VAR / glob 写目标反复弹窗。
+            if "dynamic_path" not in exempt_set and "dynamic_path" not in hits:
                 hits.append("dynamic_path")
-        if cmd not in universe or cmd in exempt_set:
+        if cmd not in universe:
             continue
         sub = ""
         for tok in toks[1:]:

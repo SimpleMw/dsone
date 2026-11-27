@@ -8,7 +8,7 @@
 // 纯前端：注入 40 条模拟消息制造溢出，读取 #log 计算样式并截图留证。
 // 不发起真实请求、不写会话文件。
 //
-//   DSONE_UI_URL=http://127.0.0.1:8080 EXPECT=custom node scripts/test_ui_scrollbar.js
+//   DSONE_UI_URL=http://127.0.0.1:4466 EXPECT=custom node scripts/test_ui_scrollbar.js
 //   EXPECT=native 用于修复前复现；EXPECT=custom 用于修复后验证。
 const { execFile } = require("child_process");
 const os = require("os");
@@ -17,7 +17,7 @@ const fs = require("fs");
 
 const EDGE = "C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe";
 const PROFILE = path.join(os.tmpdir(), "dsone_cdp_scrollbar_" + Date.now());
-const URL = process.env.DSONE_UI_URL || "http://127.0.0.1:8080";
+const URL = process.env.DSONE_UI_URL || "http://127.0.0.1:4466";
 const EXPECT = process.env.EXPECT || "custom";   // native | custom
 const PORT = 9229;
 const SHOT = path.join(__dirname, "_scrollbar_" + EXPECT + ".png");

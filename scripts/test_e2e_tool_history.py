@@ -1,6 +1,6 @@
 """端到端冒烟：真实模型跑两轮，验证工具轨迹落盘并进入下一轮请求。
 
-前置：CHAT_PORT=8099 python main.py（临时实例，避免动 8080 常驻）
+前置：CHAT_PORT=8099 python main.py（临时实例，避免动 4466 常驻）
 运行：D:/soft/miniconda/envs/myenv/python.exe scripts/test_e2e_tool_history.py
 
 只写系统临时目录下的独立工作空间，不碰真实默认工作空间。

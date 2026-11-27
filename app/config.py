@@ -19,7 +19,7 @@ from copy import deepcopy
 from typing import Any
 
 from .prompt import (BASH_TOOL_PROMPT, CODE_TOOL_PROMPT, MEMORY_TOOL_PROMPT,
-                     SCHEDULE_TASK_PROMPT, SYSTEM_PROMPT,
+                     ORCHESTRATE_TOOL_PROMPT, SCHEDULE_TASK_PROMPT, SYSTEM_PROMPT,
                      TASK_TOOL_PROMPT, WEBFETCH_TOOL_PROMPT,
                      WEBSEARCH_TOOL_PROMPT)
 from .mcp_config import (NAME_RE as _MCP_NAME_RE, infer_transport,
@@ -37,7 +37,7 @@ _CONFIG_LOCK = threading.RLock()
 # 手机 / 其它设备访问：CHAT_HOST=0.0.0.0 监听局域网（务必同时设 CHAT_TOKEN，
 # 否则同网段任何人都能操作这台机器）；更安全的做法是走 Tailscale 等 VPN，保持 127.0.0.1。
 HOST = os.environ.get("CHAT_HOST", "127.0.0.1")
-PORT = int(os.environ.get("CHAT_PORT", "8080"))
+PORT = int(os.environ.get("CHAT_PORT", "4466"))
 
 # 访问 token：设置后所有 /api/* 请求必须携带正确的 X-DSone-Token 头（或 ?token= 查询参数）。
 # 留空 = 不启用（仅建议 127.0.0.1 本地监听时使用）；非本地监听时 server 启动会给出警告。
@@ -252,6 +252,14 @@ _DEFAULT_TOOLS: dict[str, Any] = {
         "enabled": True,               # 是否允许 Agent 调用 run_tasks 自动拆分执行
         "max_tasks": 6,                # 单次拆分的子任务数量上限（防止过度发散）
     },
+    # 多 Agent 编排（orchestrate）：supervisor-worker + 持久黑板，长任务动态编排。
+    # worker 复用 run_agent_loop 真实工具集；黑板落盘会话目录 orchestration/ 下，
+    # 支持多波次、依赖编排、动态改派、断点续跑。
+    "orchestrate": {
+        "enabled": True,               # 是否允许 Agent 调用 orchestrate
+        "max_waves": 5,                # 波次上限（supervisor 最多规划几轮）
+        "max_workers": 4,              # 单波次并行 worker 上限
+    },
     # 网页搜索（websearch）：让 Agent 查询互联网资料，回喂搜索结果给模型。
     # 默认关闭：涉及联网请求，请在知晓后会手动打开（前端「Agent 工具」面板）。
     # provider 主源 + fallback 备用源：主源失败 / 0 结果时自动切换，
@@ -348,6 +356,7 @@ _DEFAULT_PROMPTS: dict[str, str] = {
     "bash_tool_prompt": BASH_TOOL_PROMPT,  # 命令执行指南（启用 bash 时追加）
     "code_tool_prompt": CODE_TOOL_PROMPT,  # run_code 指南（启用 code 时追加）
     "run_tasks_prompt": TASK_TOOL_PROMPT,  # run_tasks 拆分指南（启用拆分时追加）
+    "orchestrate_prompt": ORCHESTRATE_TOOL_PROMPT,  # 多 agent 编排指南（启用编排时追加）
     "websearch_tool_prompt": WEBSEARCH_TOOL_PROMPT,  # websearch 搜索指南（启用搜索时追加）
     "webfetch_tool_prompt": WEBFETCH_TOOL_PROMPT,   # webfetch 抓取指南（启用抓取时追加）
     "schedule_task_prompt": SCHEDULE_TASK_PROMPT,   # schedule_task 定时任务指南（启用时追加）
@@ -656,6 +665,11 @@ _TOOL_FIELD_SCHEMA: dict[str, dict[str, tuple[str, tuple[int, int] | tuple[str, 
         "enabled": ("bool", None),
         "max_tasks": ("int", (1, 50)),
     },
+    "orchestrate": {
+        "enabled": ("bool", None),
+        "max_waves": ("int", (1, 8)),
+        "max_workers": ("int", (1, 6)),
+    },
     "websearch": {
         "enabled": ("bool", None),
         "provider": ("enum", ("searxng", "bing", "duckduckgo")),
@@ -951,7 +965,8 @@ def _save_permissions_config_unlocked(partial: dict) -> tuple[bool, str]:
 # 空字符串 = 恢复代码默认值（prompt.py 的常量），保证改坏了能一键兜底。
 _PROMPT_FIELDS: tuple[str, ...] = (
     "system_prompt", "bash_tool_prompt", "code_tool_prompt",
-    "run_tasks_prompt", "websearch_tool_prompt", "webfetch_tool_prompt",
+    "run_tasks_prompt", "orchestrate_prompt",
+    "websearch_tool_prompt", "webfetch_tool_prompt",
 )
 
 

@@ -1,6 +1,6 @@
 """MCP 功能自测：假 MCP 服务器（stdio / http / sse）+ 配置校验 + Agent 分发。
 
-不依赖真实模型、不依赖 8080 服务；会临时把 config.json 指向临时目录做写入测试，
+不依赖真实模型、不依赖 4466 服务；会临时把 config.json 指向临时目录做写入测试，
 结束后**恢复真实配置路径并 reload_config()**，不改动项目真实 config.json。
 
 运行：

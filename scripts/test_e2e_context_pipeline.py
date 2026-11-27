@@ -1,7 +1,7 @@
 """
 端到端验证上下文分层管线（需要 dsone 服务运行 + 本地模型可用）。
 
-    # 另开一个端口，避免影响用户自己的 8080
+    # 另开一个端口，避免影响用户自己的 4466
     CHAT_PORT=8099 python main.py
     DSONE_UI_URL=http://127.0.0.1:8099 python scripts/test_e2e_context_pipeline.py
 

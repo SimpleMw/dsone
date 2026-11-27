@@ -41,7 +41,7 @@
 
 启动（见根目录 main.py）：
     python main.py
-默认监听 http://127.0.0.1:8080
+默认监听 http://127.0.0.1:4466
 """
 from __future__ import annotations
 
@@ -81,8 +81,8 @@ from .context_manager import (
 )
 from .tasks import plan_tasks
 from .agent_loop import run_agent_loop
-from .tools import (bash_tool_schema, code_tool_schema, run_tasks_tool_schema,
-                    webfetch_tool_schema, websearch_tool_schema,
+from .tools import (bash_tool_schema, code_tool_schema, orchestrate_tool_schema,
+                    run_tasks_tool_schema, webfetch_tool_schema, websearch_tool_schema,
                     search_history_tool_schema, describe_shell_env, describe_cli_registry,
                     resolved_shell_paths, discover_env_paths,
                     platform_profile_for_api,
@@ -175,7 +175,7 @@ TASK_MAX_CONTINUE = 0
 # 「身份指纹的工具名顺序」会和「实际 tools= schema 顺序」错位。
 # 子任务 _build_sub_tools 的顺序与之保持一致；MCP 仍排在所有内置工具之后。
 _TOOL_ORDER: tuple[str, ...] = (
-    "bash", "code", "run_tasks", "websearch", "webfetch",
+    "bash", "code", "run_tasks", "orchestrate", "websearch", "webfetch",
     "search_history", "schedule_task", "memory", "load_skill")
 
 
@@ -471,7 +471,7 @@ class Handler(BaseHTTPRequestHandler):
             self._json_error(403, "跨站请求被拒绝")
             return False
         host = (self.headers.get("Host") or "").strip()
-        if host.startswith("["):        # IPv6，如 [::1]:8080
+        if host.startswith("["):        # IPv6，如 [::1]:4466
             h_host = host.split("]", 1)[0].lstrip("[").lower()
         else:
             h_host = host.rsplit(":", 1)[0].lower() if ":" in host else host.lower()
@@ -2639,6 +2639,7 @@ class Handler(BaseHTTPRequestHandler):
             "bash": bash_tool_schema,
             "code": code_tool_schema,
             "run_tasks": run_tasks_tool_schema,
+            "orchestrate": orchestrate_tool_schema,
             "websearch": websearch_tool_schema,
             "webfetch": webfetch_tool_schema,
             "load_skill": skills_mod.load_skill_tool_schema,
@@ -2647,8 +2648,9 @@ class Handler(BaseHTTPRequestHandler):
             "memory": memory_tool_schema,
         }
         code_cfg = TOOLS_CONFIG.get("code") or {}
+        orch_cfg = TOOLS_CONFIG.get("orchestrate") or {}
         cfg_by_name = {"bash": bash_cfg, "code": code_cfg,
-                       "run_tasks": rt_cfg, "websearch": ws_cfg,
+                       "run_tasks": rt_cfg, "orchestrate": orch_cfg, "websearch": ws_cfg,
                        "webfetch": wf_cfg,
                        "load_skill": {"enabled": bool(skills_ctx)},
                        "search_history": TOOLS_CONFIG.get("search_history") or {},
@@ -2716,6 +2718,7 @@ class Handler(BaseHTTPRequestHandler):
             guide_keys = {"bash": "bash_tool_prompt",
                           "code": "code_tool_prompt",
                           "run_tasks": "run_tasks_prompt",
+                          "orchestrate": "orchestrate_prompt",
                           "websearch": "websearch_tool_prompt",
                           "webfetch": "webfetch_tool_prompt",
                           "schedule_task": "schedule_task_prompt",
@@ -3422,8 +3425,9 @@ def run_job(ws_root: str, job: dict) -> dict:
         "schedule_task": schedule_task_tool_schema,
         "memory": memory_tool_schema,
     }
+    orch_cfg = TOOLS_CONFIG.get("orchestrate") or {}
     cfg_by_name = {"bash": bash_cfg, "code": code_cfg,
-                   "run_tasks": rt_cfg, "websearch": ws_cfg,
+                   "run_tasks": rt_cfg, "orchestrate": orch_cfg, "websearch": ws_cfg,
                    "webfetch": wf_cfg,
                    "load_skill": {"enabled": bool(skills_ctx)},
                    "search_history": TOOLS_CONFIG.get("search_history") or {},
@@ -3575,6 +3579,19 @@ def run_server() -> None:
         except OSError:
             _ip = "<本机局域网IP>"
         _url = f"http://{_ip}:{PORT}/"
+    # 启动横幅分级：watchdog / 快速重启脚本拉起时 stdout 重定向进日志文件，
+    # 若照旧打印【命令环境】等长文本，每次重启都会往日志里灌一大段。
+    # 规则：CHAT_QUIET=1 强制精简；=0 强制完整；未设置时按 stdout 是否终端判定。
+    _q = os.environ.get("CHAT_QUIET", "").strip().lower()
+    if _q in ("0", "false", "no"):
+        _verbose = True
+    elif _q in ("1", "true", "yes"):
+        _verbose = False
+    else:
+        try:
+            _verbose = bool(sys.stdout.isatty())
+        except Exception:
+            _verbose = True
     print(f"聊天服务已启动： {_url}   （监听 {HOST}:{PORT}）")
     if CHAT_TOKEN:
         print("访问 token： 已启用（前端首次打开会提示输入；浏览器直接访问可加 ?token=***")
@@ -3582,25 +3599,26 @@ def run_server() -> None:
         print("⚠️  警告： 正在非本地地址监听且未设置 CHAT_TOKEN——同网段任何人都可操作本机！")
         print("        建议：设置环境变量 CHAT_TOKEN 后再启动，或改回 127.0.0.1 / 走 Tailscale。")
     print(f"默认工作空间： {PROJECTS_ROOT}  （Ctrl+C 退出）")
-    # 启动即判定平台剖面并打印【命令环境】——这段文本同时也是注入到 system
-    # 里给模型看的清单，启动时核对一次即可发现 Git Bash 缺失 / 降级情况。
-    _boot_bash = TOOLS_CONFIG.get("bash") or {}
-    _boot_prof = platform_profile_for_api(_boot_bash.get("bash_path"))
-    print(f"执行平台： {_boot_prof['os']} / {_boot_prof['shell_label']}"
-          f"（{_boot_prof['shell_exe']}）"
-          + ("  [已降级] " + _boot_prof["reason"] if _boot_prof["degraded"] else ""))
-    print(describe_shell_env(
-        bash_path=_boot_bash.get("bash_path"),
-        powershell_path=_boot_bash.get("powershell_path"),
-        python_path=_boot_bash.get("python_path"),
-        runtimes=(TOOLS_CONFIG.get("code") or {}).get("runtimes"),
-        config_path=active_config_path()))
-    _boot_cli = get_cli_config()
-    if _boot_cli.get("enabled"):
-        _cli_text = describe_cli_registry(
-            _boot_cli.get("items"), config_path=active_config_path())
-        if _cli_text:
-            print(_cli_text)
+    if _verbose:
+        # 启动即判定平台剖面并打印【命令环境】——这段文本同时也是注入到 system
+        # 里给模型看的清单，启动时核对一次即可发现 Git Bash 缺失 / 降级情况。
+        _boot_bash = TOOLS_CONFIG.get("bash") or {}
+        _boot_prof = platform_profile_for_api(_boot_bash.get("bash_path"))
+        print(f"执行平台： {_boot_prof['os']} / {_boot_prof['shell_label']}"
+              f"（{_boot_prof['shell_exe']}）"
+              + ("  [已降级] " + _boot_prof["reason"] if _boot_prof["degraded"] else ""))
+        print(describe_shell_env(
+            bash_path=_boot_bash.get("bash_path"),
+            powershell_path=_boot_bash.get("powershell_path"),
+            python_path=_boot_bash.get("python_path"),
+            runtimes=(TOOLS_CONFIG.get("code") or {}).get("runtimes"),
+            config_path=active_config_path()))
+        _boot_cli = get_cli_config()
+        if _boot_cli.get("enabled"):
+            _cli_text = describe_cli_registry(
+                _boot_cli.get("items"), config_path=active_config_path())
+            if _cli_text:
+                print(_cli_text)
     # call_id→pid 持久化：重启后把上次遗留的后台命令列出来（只提示、不自动杀，
     # 避免 PID 复用误杀）。前端/接口可用 GET /api/bash/orphans 复查。
     sandbox.set_persist_path(os.path.join(
@@ -3609,9 +3627,10 @@ def run_server() -> None:
     if _orphans:
         print(f"[bash] 上次运行遗留 {len(_orphans)} 条进程登记"
               "（只列不杀，PID 可能已被复用）：")
-        for _rec in _orphans[:5]:
-            print(f"  - call_id={_rec.get('call_id')} pid={_rec.get('pid')} "
-                  f"alive={_rec.get('alive')} cmd={str(_rec.get('command'))[:80]!r}")
+        if _verbose:
+            for _rec in _orphans[:5]:
+                print(f"  - call_id={_rec.get('call_id')} pid={_rec.get('pid')} "
+                      f"alive={_rec.get('alive')} cmd={str(_rec.get('command'))[:80]!r}")
     _mcp_servers = (get_mcp_config().get("servers") or [])
     _mcp_on = bool(get_mcp_config().get("enabled") and _mcp_servers)
     print(f"MCP 服务器：       {'已配置 ' + str(len(_mcp_servers)) + ' 台（首次调用工具时懒连接）' if _mcp_on else '未启用'}")

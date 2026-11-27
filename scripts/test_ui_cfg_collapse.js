@@ -20,7 +20,7 @@ const BACKUP = path.join(os.tmpdir(), "dsone_config_backup_" + Date.now() + ".js
 
 const EDGE = "C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe";
 const PROFILE = path.join(os.tmpdir(), "dsone_cdp_" + Date.now());
-const URL = process.env.DSONE_UI_URL || "http://127.0.0.1:8080";
+const URL = process.env.DSONE_UI_URL || "http://127.0.0.1:4466";
 const PORT = 9226;
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));

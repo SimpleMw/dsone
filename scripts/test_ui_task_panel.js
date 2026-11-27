@@ -16,7 +16,7 @@ const say = (s) => { console.log(s); fs.appendFileSync(LOG, s + "\n"); };
 const EDGE = "C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe";
 // 每次用系统临时目录下的全新 profile（不去 Extra 清理，避免大批量删除）
 const PROFILE = path.join(os.tmpdir(), "dsone_cdp_" + Date.now());
-const URL = "http://127.0.0.1:8080";
+const URL = "http://127.0.0.1:4466";
 const PORT = 9224;
 // 提示词可覆盖：node scripts/test_ui_task_panel.js "你的提问"
 const PROMPT = process.argv[2] || "介绍下你自己，同时介绍下什么是小孔成像，拆任务执行";

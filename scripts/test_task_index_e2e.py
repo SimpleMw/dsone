@@ -3,7 +3,7 @@
 import json
 import urllib.request
 
-BASE = "http://127.0.0.1:8080"
+BASE = "http://127.0.0.1:4466"
 opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 PROMPT = "介绍下你自己，同时介绍下什么是小孔成像 创建两个任务给结果"

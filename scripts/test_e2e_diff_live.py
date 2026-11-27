@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""红绿 diff 真实链路冒烟：8080 服务 + 5757 真实模型。
+"""红绿 diff 真实链路冒烟：4466 服务 + 5757 真实模型。
 
 与 test_e2e_file_diff.py（假模型跑真实 loop）互补，本脚本不 patch 任何东西，
 走完整的 HTTP → agent_loop → 真实 run_bash → SSE → 落盘链路。
@@ -21,7 +21,7 @@ import sys
 import time
 import urllib.request
 
-BASE = os.environ.get("DSONE_URL", "http://127.0.0.1:8080")
+BASE = os.environ.get("DSONE_URL", "http://127.0.0.1:4466")
 OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 TS = time.strftime("%H%M%S")
 PROJ_ROOT = os.path.abspath(

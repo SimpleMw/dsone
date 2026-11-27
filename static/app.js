@@ -254,6 +254,15 @@ const TOOL_META = {
       max_output_chars: "单段输出截断长度（字符）",
     },
   },
+  orchestrate: {
+    label: "多 Agent 编排",
+    desc: "长任务动态编排：supervisor 循环读黑板→再规划→派 worker，支持多波次依赖、动态改派/纠偏、断点续跑（黑板落盘会话目录）。worker 用真实工具集（bash/code/websearch 等），子任务分栏展示。适合跨阶段、一次拆不完、需共享中间产物的任务；一次性可拆完的并行任务用「任务拆分执行」更省。需服务端 config.json 的 tools.orchestrate.enabled 同时为 true 才生效。",
+    drivesAgent: true,
+    fieldLabels: {
+      max_waves: "波次上限（1~8）",
+      max_workers: "单波次并行上限（1~6）",
+    },
+  },
   run_tasks: {
     label: "任务拆分执行",
     desc: "让 Agent 根据需求自行判断能否拆成多个子任务：能拆则自动并行/分批执行，各子任务分栏展示，完成后综合回答；单一诉求会直接回答、不拆分。需服务端 config.json 的 tools.run_tasks.enabled 同时为 true 才生效。",
@@ -318,7 +327,7 @@ function loadAgentToolStates() {
     agentToolStates.bash = localStorage.getItem("tool_bash_enabled") === "1";
   }
   // 所有 Agent 工具默认开启（首次使用）：未手动切换过的 key 一律置 true
-  const DEFAULT_ON = ["bash", "code", "run_tasks", "websearch", "webfetch",
+  const DEFAULT_ON = ["bash", "code", "run_tasks", "orchestrate", "websearch", "webfetch",
     "search_history"];
   let changed = false;
   DEFAULT_ON.forEach(k => {
@@ -1998,6 +2007,10 @@ const PROMPT_META = {
   code_tool_prompt: {
     label: "代码执行使用指南",
     desc: "启用 run_code 时追加：何时用代码执行而不是拼 python -c、runtime / code / file 怎么填、结果怎么读。可用运行时 id 由【命令环境】清单提供。留空保存 = 恢复代码默认指南。",
+  },
+  orchestrate_prompt: {
+    label: "多 Agent 编排使用指南",
+    desc: "启用多 Agent 编排时追加，教模型什么时候该用 orchestrate 而不是 run_tasks、goal 怎么写。留空保存 = 恢复默认。",
   },
   run_tasks_prompt: {
     label: "任务拆分使用指南",

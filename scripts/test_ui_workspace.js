@@ -20,7 +20,7 @@ const say = (s) => { console.log(s); fs.appendFileSync(LOG, s + "\n"); };
 
 const EDGE = "C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe";
 const PROFILE = path.join(os.tmpdir(), "dsone_ws_cdp_" + Date.now());
-const URL = "http://127.0.0.1:8080";
+const URL = "http://127.0.0.1:4466";
 const PORT = 9225;
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));

@@ -1,6 +1,6 @@
 """
 端到端冒烟测试：需要真实的 llama-server（默认 127.0.0.1:5757）与本项目服务
-（默认 127.0.0.1:8080）均在运行状态。
+（默认 127.0.0.1:4466）均在运行状态。
 
 用法：
     # 1. 启动模型服务（llama-server，挂在某个模型上，例如 iq3s-128k）
@@ -25,7 +25,7 @@ import sys
 import urllib.request
 import urllib.parse
 
-BASE = "http://127.0.0.1:8080"
+BASE = "http://127.0.0.1:4466"
 CTX_CFG = {
     "strategy": "truncate",
     "truncate": {"max_history_turns": 40, "max_history_tokens": 16000, "reserve_response_tokens": 2048},

@@ -1,5 +1,5 @@
 """
-上下文分层管线自测（无需启动 8080；本地 5757 可用时会顺带做一次真实探测）。
+上下文分层管线自测（无需启动 4466；本地 5757 可用时会顺带做一次真实探测）。
 
 运行：
     PYTHONPATH=F:/project/dsone D:/soft/miniconda/envs/myenv/python.exe scripts/test_context_pipeline.py

@@ -963,7 +963,9 @@ def describe_shell_env(*, bash_path: str | None = None,
                  "PATH / 系统环境变量里能直接调用的解释器不在这份登记里，"
                  "不作为本机环境清单。")
     lines.append("- 工具结果的 env 回告本次实际 shell，command_type 回告是否做过桥接；"
-                 "跑 Python / Java 代码优先用 run_code，不要拼长串 python -c。")
+                 "跑 Python / Java 代码优先用 run_code，不要拼长串 python -c。"
+                 "run_bash 的 PATH 不含已登记解释器（conda / JDK 均未入 PATH）；"
+                 "shell 内确需调解释器时，直接用登记里的 exe 绝对路径，不要写裸 python / java。")
     text = "\n".join(lines)
     _SHELL_ENV_CACHE[key] = text
     return text
@@ -1978,6 +1980,44 @@ _RE_RESULT_SNIPPET = re.compile(
     r"<a[^>]*class=\"[^\"]*result-snippet[^\"]*\"[^>]*>(.*?)</a>",
     re.IGNORECASE | re.DOTALL,
 )
+
+
+ORCHESTRATE_TOOL_SCHEMA = {
+    "type": "function",
+    "function": {
+        "name": "orchestrate",
+        "description": (
+            "启动多 agent 编排（supervisor-worker + 持久黑板）：适合包含多个相互依赖、"
+            "需要多轮规划与改派的复杂长任务（如：调研多个主题后写综合报告、"
+            "多模块代码改造、需要分阶段验证的流程）。supervisor 会循环读黑板、"
+            "动态派 worker、可纠偏改派，worker 用真实工具集执行，结果写回黑板。"
+            "与 run_tasks 的区别：run_tasks 一次性拆完并行跑、无中间状态；"
+            "orchestrate 多波次、有共享黑板、可断点续跑。简单任务不要用它。"
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "goal": {
+                    "type": "string",
+                    "description": "总目标：要完成什么、产出什么（supervisor 据此拆解与验收）",
+                },
+                "max_waves": {
+                    "type": "integer",
+                    "description": "可选：supervisor 最多规划几波（默认 5，上限 8）",
+                },
+                "max_workers": {
+                    "type": "integer",
+                    "description": "可选：每波最多并行几个 worker（默认 4，上限 6）",
+                },
+            },
+            "required": ["goal"],
+        },
+    },
+}
+
+
+def orchestrate_tool_schema() -> dict:
+    return ORCHESTRATE_TOOL_SCHEMA
 
 
 def _strip_html(text: str) -> str:
