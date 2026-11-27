@@ -47,3 +47,14 @@ scripts/_*
 /scripts/bench_256k_session_report.json
 /scripts/bench_256k_smoke.json
 /.tmp_*
+
+# 运行期日志 / 一次性调试脚本（2026-11-27 清理）
+/server.log
+/.bat-*.log
+/.bat-*.txt
+/.t2.bat
+/.patch_appjs.py
+/.relaunch.ps1
+/dsone-cleanup.ps1
+/logs/
+/restart-scripts-archived/
