@@ -23,8 +23,10 @@ dsone/
 │   ├── cache_profile.py  # 后端缓存能力档案（只读探测 + 档案解析）
 │   ├── tasks.py          # 任务分解（把复杂需求拆成子任务并依次执行）
 │   ├── agent_loop.py     # Agent 工具调用循环（ReAct 式 function calling）
+│   ├── event_bus.py      # 会话级 SSE 事件总线（job_done / chat_done 多设备广播，第二条推送通道）
 │   ├── llm_log.py        # LLM 对话日志（内存环形缓冲，供前端日志面板，不持久化）
-│   ├── tools.py          # 工具注册表 + 启动期平台剖面 + 内置工具（run_bash / run_code / run_tasks / websearch / webfetch / search_history / schedule_task / memory）
+│   ├── notify.py         # 飞书推送（企业自建应用机器人，daemon 线程，未配置时整体静默）
+│   ├── tools.py          # 工具注册表 + 启动期平台剖面 + 内置工具（run_bash / run_code / run_tasks / orchestrate / websearch / webfetch / search_history / schedule_task / memory）
 │   ├── bash_process.py   # 进程生命周期（登记表 / Job Object / 进程树终止 / 后台守护），从 tools.py 抽出
 │   ├── bash_sandbox.py   # bash 纵深防御（网络 / 环境变量 / 硬拒绝 / 审计 / 孤儿登记），纯函数无状态
 │   ├── permissions.py    # Claude Code 风格文件权限（工作空间边界 / 读写分离 / 规则 / 审批）
@@ -32,6 +34,7 @@ dsone/
 │   ├── stall.py          # 停滞检测（进展签名判定「卡住换方式」，与 max_rounds 保险丝分离）
 │   ├── steering.py       # 回合内引导（agent 回合进行中向邮箱投递补充指令）
 │   ├── scheduler.py      # 定时任务调度（cron / interval，到点向会话注入指令跑一轮 agent 回合）
+│   ├── orchestrator.py   # 多 agent 编排（supervisor-worker + 持久黑板，多波次 / 改派 / 断点续跑）
 │   ├── mcp.py            # MCP 客户端（stdio / http / sse，工具发现、调用、连接生命周期）
 │   ├── mcp_config.py     # 市面通用 mcpServers JSON ↔ 内部 servers 列表互转（纯函数）
 │   └── skills.py         # Agent Skills（SKILL.md 解析 / 发现 / 安装 / 启停 / load_skill 工具）
@@ -48,6 +51,7 @@ dsone/
 │   ├── smoke_e2e.py      # 可选：端到端冒烟（需 llama-server + 本服务在跑）
 │   ├── test_projects_api.py   # 单元：项目 / 会话 CRUD + 上下文兼容 + 提示词注入
 │   └── test_ui_workspace.js   # 浏览器端到端：项目 + 会话侧栏（Edge + CDP，需本服务在跑）
+├── restart_watchdog.py   # 优雅重启守护（/api/restart 拉起：等端口释放 → 重跑 main.py → 轮询 health）
 └── requirements.txt
 ```
 
@@ -72,7 +76,7 @@ pip install -r requirements.txt
 python main.py
 ```
 
-打开 `http://127.0.0.1:8080` 即可对话。端口可用环境变量 `CHAT_PORT` 覆盖。
+打开 `http://127.0.0.1:4466` 即可对话。端口可用环境变量 `CHAT_PORT` 覆盖。
 
 ## 命令行示例（可选）
 
@@ -112,12 +116,12 @@ python scripts/demo_chat.py
     旧版本保存在浏览器里的 1024 默认值会在首次加载时自动升级一次，用户之后手动改回的值不再被覆盖）、
     **上下文策略**（单一管线：完整历史 → 压缩阈值（默认 22000 token）冻结摘要分叉 → 窗口硬上限强制裁剪，`compression_threshold` 等参数可实时调整并随对话生效）。
   - **Agent → Agent 工具**（动态：随服务端 `config.json` 的 `tools.*` 自动列出每个工具 —— 当前含
-    `bash` / `code` / `run_tasks` / `websearch` / `webfetch` / `search_history` / `schedule_task` / `memory`，新语言运行时在 `code.runtimes` 加记录即可；每张卡显示
+    `bash` / `code` / `run_tasks` / `orchestrate` / `websearch` / `webfetch` / `search_history` / `schedule_task` / `memory`，新语言运行时在 `code.runtimes` 加记录即可；每张卡显示
     「服务端：开/关」+「本会话：开 · 生效中 / 未生效（服务端关）/ 关」两个徽标、本会话启用开关、可编辑的服务端参数与「保存」按钮）、
     **MCP 服务器**（增删 / 编辑 / 测试外部 MCP 服务器，展示连接状态与已发现的工具名）、
     **Skills**（技能清单 / 安装 zip 或粘贴 SKILL.md / 启停 / 查看编辑，文件落 `.dsone/skills/`；
     每次切进该页按当前工作空间重新拉取）、
-    **提示词**（角色设定 + 六个工具使用指南，留空保存 = 恢复代码默认）。
+    **提示词**（角色设定 + 七个工具使用指南，留空保存 = 恢复代码默认）。
   - **工作空间 → 目录权限**：工作空间根及子树自动可写；额外目录、权限模式、
     `deny/ask/allow` 规则与 `denyWrite/denyRead` 都在这张卡片里配置
     （对齐 Claude Code，见「文件权限」节）。
@@ -137,7 +141,7 @@ python scripts/demo_chat.py
   悬停 tooltip 显示后端档案、估算历史 token 与计算身份指纹；由后端 `context` SSE 事件驱动。
 - 窄屏（≤760px）下侧边栏自动变为可滑出的抽屉（点「☰ 会话」展开）。
 - **「Agent 工具」面板**（⚙ 设置 → Agent → Agent 工具，默认关闭）：逐一列出生效配置
-  的 `tools.*` 中各工具（当前 `bash` / `code` / `run_tasks` / `websearch` / `webfetch` / `search_history` / `schedule_task` / `memory`），每张卡可勾选
+  的 `tools.*` 中各工具（当前 `bash` / `code` / `run_tasks` / `orchestrate` / `websearch` / `webfetch` / `search_history` / `schedule_task` / `memory`），每张卡可勾选
   「本会话启用」（状态存浏览器 localStorage），随 `/api/chat` 以 `tool_states` 发给服务端；
   **只有服务端总开关与本会话开关同时打开**，本轮才会把该工具的 schema 挂给模型
   （如 `run_bash` 执行统一 shell 命令、`run_code` 执行代码、`websearch` 联网查资料、
@@ -306,7 +310,7 @@ D:/code/myapp/
   - **改此值会让 `compute_identity` 指纹变化**，所有历史会话下一轮 KV 前缀缓存必然
     全 miss 一次，属预期行为。
 - `context`：上下文管理策略（见下节）。
-- `tools`：Agent 工具配置（`bash` / `code` / `run_tasks` / `websearch` / `webfetch` /
+- `tools`：Agent 工具配置（`bash` / `code` / `run_tasks` / `orchestrate` / `websearch` / `webfetch` /
   `search_history` / `schedule_task` / `memory`，见「Agent 工具」节）。
   `bash` / `websearch` / `webfetch` 默认关闭（前者高危、后两者联网），其余默认开启
   （本地只读 / 受控）；`code.runtimes` 是运行时注册表（id / exe / ext / template）。
@@ -327,13 +331,16 @@ D:/code/myapp/
   默认开启，关闭后不挂 `load_skill` 工具；**技能文件本体不在这里**，
   一律放在 `.dsone/skills/<名称>/SKILL.md`。
 - `prompts`：提示词覆写（`system_prompt` / `bash_tool_prompt` / `code_tool_prompt` /
-  `run_tasks_prompt` / `websearch_tool_prompt` / `webfetch_tool_prompt`，共 6 个在用的字段）。
+  `run_tasks_prompt` / `orchestrate_prompt` / `websearch_tool_prompt` / `webfetch_tool_prompt`，共 7 个在用的字段）。
   **空串 / 不写 = 回落 `app/prompt.py` 的代码默认值**，
   非空才生效；「提示词」面板里留空保存即可一键恢复默认。
   已删除 `mcp_tool_prompt` / `skill_tool_prompt`：两者早就不注入上下文，用法分别由
   `mcp_tools` 元工具与各工具 schema、`load_skill` 的 description 承载；旧文件里残留的
   这两个键会被忽略，不再出现在面板，也不接受写入。
-
+- `notify`：飞书推送（企业自建应用机器人，`app/notify.py` 使用）：`enabled` / `app_id` / `app_secret` /
+  `open_id` / `base_url`。`enabled=false` 或缺 `app_id` / `open_id` 时模块整体静默，不影响主流程；
+  推送在 daemon 线程里发，失败只打日志。触发点：对话回合完成（`chat_done`）、权限审批等待
+  （`approval_required`）、定时任务完成（`job_done`，支持 jobs.json 任务级 `notify.feishu` 字段覆盖全局）。
 `app/config.py` 在启动时读取**生效配置**（用户级优先，缺失回落项目根）；文件缺失或字段不全时
 回退到内置默认值，不会让服务起不来。
 直接手改任何一份 `config.json` 都**不会自动热生效**：可点「Agent 工具」面板右上「刷新配置」
@@ -345,7 +352,7 @@ D:/code/myapp/
 MCP 服务器字段白名单在 `_MCP_SERVER_FIELDS`，Skills 配置白名单在 `_SKILLS_FIELDS`，
 提示词字段白名单在 `_PROMPT_FIELDS`。
 
-> HOST / PORT 仍由环境变量控制（`CHAT_PORT` 覆盖默认 8080），不放在 JSON 里。
+> HOST / PORT 仍由环境变量控制（`CHAT_PORT` 覆盖默认 4466），不放在 JSON 里。
 
 ## 上下文分层管线（拆给大模型）
 
@@ -372,7 +379,7 @@ tokenizer / chat template / 工具 schema 顺序）。差异只在缓存作用�
 > 一个字没变）。KVMem 还会把末尾 user 整体当 query 不复用其 KV，长文本放
 > 那里本身就进不了可复用前缀。现改为浅拷贝冻结在 system 末尾，重复注入也
 > 基于 `_runtime_base` 重建、不会累加。工具 schema 顺序固定为
-> `bash → code → run_tasks → websearch → webfetch → search_history → schedule_task → memory → load_skill → MCP`
+> `bash → code → run_tasks → orchestrate → websearch → webfetch → search_history → schedule_task → memory → load_skill → MCP`
 > （`server.py:_TOOL_ORDER`），顺序本身属于计算身份。`load_skill` 由 `skills_ctx` 单独
 > 驱动、恒为最后一个内置工具，新增内置工具插在它之前，否则 `compute_identity` 的
 > 工具名顺序会与实际 `tools=` schema 顺序错位。
@@ -694,10 +701,31 @@ python scripts/test_run_tasks_advanced.py
 python scripts/test_run_tasks_e2e.py   # 默认连 8090，见脚本头部 BASE
 ```
 
-## Agent 工具（bash / code / run_tasks / websearch / webfetch / search_history / schedule_task / memory / load_skill / MCP）
+## 多 Agent 编排（orchestrate）
+
+`run_tasks` 是「一次拆完、并行分批执行」；`orchestrate` 面向**多阶段有依赖的长任务**：
+supervisor 循环「读黑板 → 再规划 → 派 worker → 循环」，worker 用真实工具集执行、结果写回黑板。
+适合：先调研后写作、多模块改造、需要分阶段验证的流程、一次拆不完要看中间结果再决定下一步的任务；
+一次性可拆完的并行任务仍用 `run_tasks`（更快更省）。
+
+- **工具**：`orchestrate`（`app/tools.py` 的 `ORCHESTRATE_TOOL_SCHEMA`），参数 `goal`（总目标 + 产出物
+  与验收标准）、`max_waves`（默认 5，上限 8）、`max_workers`（默认 4，上限 6）。
+- **执行**：`app/orchestrator.py:run_orchestration`——supervisor 与 worker 各跑独立 agent loop
+  （worker 复用真实工具集：bash / code / websearch 等，但**不能再调 `run_tasks` / `orchestrate`**）；
+  黑板落盘 `<会话目录>/orchestration/`（跨波次共享状态与中间产物），支持多波次依赖编排、
+  动态改派 / 纠偏、**断点续跑**（失败后基于黑板现状重新规划）。
+- **限制**：一次请求只允许真正执行一次编排（`orch_executed`）；父循环对 `run_tasks` / `orchestrate`
+  共享同一份 diff 快照，编排落盘的改动不会触发二次执行。
+- **前端**：worker 子任务与 `run_tasks` 同一套分栏 UI 渲染，编排进度经 `orchestrate` 工具卡片推送。
+
+开启方式同 `run_tasks`（双保险）：服务端 `tools.orchestrate.enabled`（默认 `true`）+ 前端
+「Agent 工具 → orchestrate → 本会话启用」（首次默认开）；`tools.orchestrate.max_waves` /
+`max_workers` 设波次与单波并行上限。
+
+## Agent 工具（bash / code / run_tasks / orchestrate / websearch / webfetch / search_history / schedule_task / memory / load_skill / MCP）
 
 除了纯对话，Agent 还能**动手做事**：开启工具后，大模型自己决定何时调用、把结果用于后续
-回答（ReAct 式 function calling，`app/agent_loop.py`）。九个内置工具 + MCP 覆盖各类需求：
+回答（ReAct 式 function calling，`app/agent_loop.py`）。十个内置工具 + MCP 覆盖各类需求：
 
 | 工具 | 能力 | 入口 |
 |---|---|---|
@@ -794,6 +822,7 @@ JDK 8 / 11 / 19 / 21 均实测通过（含中文输出、package、args、file �
 | `bash` | `tools.bash.enabled`，默认 `false`（高危，手动开） | 卡片内「本会话启用」 | 统一 POSIX shell 执行命令操作本机 |
 | `code` | `tools.code.enabled`，默认 `true` | 卡片内「本会话启用」 | 按运行时注册表执行代码 / 脚本 |
 | `run_tasks` | `tools.run_tasks.enabled`，默认 `true` | 卡片内「本会话启用」，**首次默认开** | Agent 自主判断能否拆分任务并执行（见上一节） |
+| `orchestrate` | `tools.orchestrate.enabled`，默认 `true` | 卡片内「本会话启用」，**首次默认开** | 长任务多 agent 编排：supervisor-worker + 持久黑板（见上一节） |
 | `websearch` | `tools.websearch.enabled`，默认 `false`（联网，手动开） | 卡片内「本会话启用」 | 联网搜索并回喂标题 / 链接 / 摘要 |
 | `webfetch` | `tools.webfetch.enabled`，默认 `false`（联网，手动开） | 卡片内「本会话启用」 | 抓取具体网址并回喂页面正文（默认拒绝内网地址） |
 | `search_history` | `tools.search_history.enabled`，默认 `true` | 卡片内「本会话启用」 | 跨工作空间检索历史会话（纯本地只读） |
@@ -803,20 +832,20 @@ JDK 8 / 11 / 19 / 21 均实测通过（含中文输出、package、args、file �
 | Skills | `skills.enabled`，默认 `true`（只读本地技能文件） | 「Skills」面板的「本会话启用」 | 有已启用技能时只挂 `load_skill`（清单按需返回） |
 
 > 前端「Agent 工具」面板**动态**读取服务端 `/api/config` 的 `tools.*`：当前有
-> `bash` / `code` / `run_tasks` / `websearch` / `webfetch` / `search_history` / `schedule_task` / `memory`，未知工具走通用标签兜底。需要新的
+> `bash` / `code` / `run_tasks` / `orchestrate` / `websearch` / `webfetch` / `search_history` / `schedule_task` / `memory`，未知工具走通用标签兜底。需要新的
 > 语言运行时时在 `code.runtimes` 加记录即可，不必新增工具、也不必改前端。
 
 任一标记 `drivesAgent` 的内置工具的本会话开关打开，`/api/chat` 就会带
 `use_tools: true` 走工具调用循环（MCP / Skills 的独立开关不参与这个判定）；服务端按
 **`tools.*.enabled` AND `tool_states[name]`** 计算 `effective_tools`，再组装本轮真正挂载的
 schema、计算身份指纹，并只给**本轮生效**的内置工具追加使用指南
-（`BASH_TOOL_PROMPT` / `CODE_TOOL_PROMPT` / `TASK_TOOL_PROMPT` /
+（`BASH_TOOL_PROMPT` / `CODE_TOOL_PROMPT` / `TASK_TOOL_PROMPT` / `ORCHESTRATE_TOOL_PROMPT` /
 `WEBSEARCH_TOOL_PROMPT` / `WEBFETCH_TOOL_PROMPT`，可在「提示词」面板覆写）。
 `context` SSE 的 `tools_active` 会列出本轮真正生效的工具名，排查开关问题时可直接看它。
 **MCP 与 Skills 的使用指南不再注入 system**，改由工具 description 承载，避免上下文膨胀
 和前缀漂移。全部关闭则回到普通流式对话。
 `run_tasks` 拆出的子任务也继承已开启的 `bash`、`websearch`、`webfetch` 与 MCP 工具（`_build_sub_tools`），
-但**不能再调 `run_tasks`**，防递归；MCP 处于按需发现模式时子任务同样只挂 1 个 `mcp_tools`。
+但**不能再调 `run_tasks` / `orchestrate`**，防递归；MCP 处于按需发现模式时子任务同样只挂 1 个 `mcp_tools`。
 MCP 工具永远按稳定顺序**追加在内置工具之后**
 （顺序属于计算身份，重排会让 KV 前缀缓存全失效）。
 
@@ -1329,7 +1358,7 @@ system 前缀既不随技能数量膨胀，也不随安装 / 启停漂移（技�
   普通对话（`use_tools=false`）连技能目录都不扫描。安装成功会自动打开本会话开关。
 - **范围**：只对 `/api/chat` 的 Agent 模式生效；`/api/tasks` 仍是纯生成。
   `run_tasks` 拆出的子任务继承 `load_skill`（和 bash / websearch / webfetch / MCP 一样），但不能再拆。
-- **工具顺序**：`bash → code → run_tasks → websearch → webfetch → load_skill → MCP 工具（或 mcp_tools）`，
+- **工具顺序**：`bash → code → run_tasks → orchestrate → websearch → webfetch → load_skill → MCP 工具（或 mcp_tools）`，
   `load_skill` 只追加不重排，避免打乱计算身份让前缀缓存全失效。前端工具卡片用 📚 标识。
 - **安全**：所有读写路径经 `_safe_rel` + `realpath` 双重校验，拒绝 `..` / 绝对路径 /
   盘符 / 隐藏文件；安装限制 200 个文件、8 MiB、可疑压缩比与 zip 内符号链接；
@@ -1427,10 +1456,12 @@ python scripts/test_llm_log_e2e.py
 | POST | `/api/session/archive` | 归档会话：标记 `archived` + 生成本地抽取式摘要（不调模型），文件原样保留 |
 | POST | `/api/session/unarchive` | 取消归档：清除标记、恢复显示，保留摘要供检索 |
 | POST | `/api/save_product` | 保存文件产物 |
-| POST | `/api/chat` | SSE 流式对话（带 `use_tools:true` 且服务端有工具开启时走 Agent 工具调用循环：bash / code / run_tasks / websearch / webfetch / search_history / schedule_task / memory / load_skill / MCP；`tool_states` 逐工具本会话状态与服务端总开关做 AND 后决定本轮挂载，`use_mcp` / `use_skills` 分别控制 MCP / Skills） |
+| POST | `/api/chat` | SSE 流式对话（带 `use_tools:true` 且服务端有工具开启时走 Agent 工具调用循环：bash / code / run_tasks / orchestrate / websearch / webfetch / search_history / schedule_task / memory / load_skill / MCP；`tool_states` 逐工具本会话状态与服务端总开关做 AND 后决定本轮挂载，`use_mcp` / `use_skills` 分别控制 MCP / Skills） |
 | POST | `/api/cancel` | 中断当前生成（对话或任务执行通用，可带 `task_index` 只停某一子任务） |
-| POST | `/api/steer` | 回合内引导：向进行中的 agent 回合邮箱投递补充指令（下一个工具轮边界注入） |
 | POST | `/api/steer` | 回合内引导：`{request_id, text}` 把追加指令投进在途 Agent 回合，轮边界生效；只作用于 `/api/chat` 的 Agent 模式（见下节） |
+| GET | `/api/events?session=<id>` | 会话级 SSE 事件流（`job_done` / `chat_done` 等，多设备广播；浏览器开着不用手动刷新） |
+| POST | `/api/restart` | 优雅重启：拉起 restart_watchdog（默认等在途回合结束，`force=true` 立即中断），看门狗等端口释放后重跑 main.py |
+| GET | `/api/health` | 健康检查（豁免 token，供前端启动探活 / 重启看门狗轮询） |
 | POST | `/api/bash/stop` | 按 `call_id` 终止某条 bash 命令（含 `nohup &` 后台化的常驻服务） |
 | GET  | `/api/bash/orphans` | 列出服务重启后遗留的 bash 进程登记（只列不杀，附 `alive` 判定） |
 | GET  | `/api/jobs` | 当前工作空间的定时任务列表（`<工作空间>/.dsone/jobs.json`）+ 运行状态 |
