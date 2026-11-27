@@ -695,6 +695,16 @@ _TOOL_FIELD_SCHEMA: dict[str, dict[str, tuple[str, tuple[int, int] | tuple[str, 
         "max_results": ("int", (1, 20)),
         "max_snippet_chars": ("int", (40, 500)),
     },
+    # 长期记忆：~/.dsone/memory/*.md，参数钳制与 tools.py 的 memory 实现保持一致。
+    "memory": {
+        "enabled": ("bool", None),
+        "max_content_chars": ("int", (1, 100000)),
+    },
+    # 定时任务：到点向会话注入指令跑一轮 agent 回合。
+    "schedule_task": {
+        "enabled": ("bool", None),
+        "max_jobs_per_workspace": ("int", (1, 100)),
+    },
 }
 
 

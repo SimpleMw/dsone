@@ -307,6 +307,24 @@ const TOOL_META = {
       verify_ssl: "校验 HTTPS 证书（仅代理 / 自签环境临时关）",
     },
   },
+  memory: {
+    label: "长期记忆",
+    desc: "跨会话长期记忆：读写 ~/.dsone/memory/ 下的主题笔记（markdown）。用户表达稳定偏好 / 项目约定时写入，回答涉及偏好或历史约定前先查。纯本地文件，不联网。需服务端 tools.memory.enabled 与本会话开关同时为 true 才生效。",
+    drivesAgent: false,
+    fieldLabels: {
+      enabled: "服务端总开关",
+      max_content_chars: "read/search 单次回喂模型的最大字符数",
+    },
+  },
+  schedule_task: {
+    label: "定时任务",
+    desc: "管理定时任务：创建到点自动执行的 agent 任务（cron 表达式或固定间隔），也可修改 / 启停 / 删除 / 列出。到点在目标会话自动触发一轮完整 agent 回合，结果经前端任务面板送达。用户说\"每天提醒我 / 每隔 X 做某事\"时用。需服务端 tools.schedule_task.enabled 与本会话开关同时为 true 才生效。",
+    drivesAgent: false,
+    fieldLabels: {
+      enabled: "服务端总开关",
+      max_jobs_per_workspace: "单工作空间任务数上限",
+    },
+  },
   search_history: {
     label: "历史会话检索",
     desc: "让 Agent 按关键词翻找所有工作空间的历史会话（含已归档）：匹配会话名、归档摘要与消息正文，返回会话名、所在工作空间、是否已归档、摘要与命中片段。纯本地只读，不联网、不改文件。归档后的会话文件仍留在磁盘上，用户问「以前聊过什么 / 之前那个结论」时用它找回，不必重做。需服务端 tools.search_history.enabled 与本会话开关同时为 true 才生效。",
@@ -328,7 +346,7 @@ function loadAgentToolStates() {
   }
   // 所有 Agent 工具默认开启（首次使用）：未手动切换过的 key 一律置 true
   const DEFAULT_ON = ["bash", "code", "run_tasks", "orchestrate", "websearch", "webfetch",
-    "search_history"];
+    "search_history", "memory", "schedule_task"];
   let changed = false;
   DEFAULT_ON.forEach(k => {
     if (agentToolStates[k] === undefined) {

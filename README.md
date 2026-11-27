@@ -18,6 +18,9 @@ dsone/
 │   ├── server.py         # HTTP 服务 + SSE 对话 + 各 API 路由
 │   ├── prompt.py         # 系统提示词（全项目唯一事实来源）
 │   ├── memory.py         # 对话记忆（上下文读写 / 裁剪）
+│   ├── embedding.py      # 本地 ONNX embedding（bge-small-zh-v1.5 int8，纯 Python WordPiece，缺失自动下载 / 失败降级）
+│   ├── vectorstore.py    # SQLite 向量库（记忆条目向量 + 余弦检索）
+│   ├── backfill.py       # 记忆向量库对账（回填缺失 / 清孤儿，--dry-run）
 │   ├── context_manager.py# 上下文管线（完整历史 → 压缩阈值冻结摘要分叉 → 窗口硬上限强制裁剪）
 │   ├── tool_history.py   # 工具轨迹跨轮治理（落盘紧凑化 + 旧结果占位化，microcompact）
 │   ├── cache_profile.py  # 后端缓存能力档案（只读探测 + 档案解析）
@@ -736,7 +739,7 @@ supervisor 循环「读黑板 → 再规划 → 派 worker → 循环」，worke
 | `webfetch` | 打开具体网址读正文：HTML 转纯文本，与 websearch 组成「先搜链接 → 再读原文」 | `app/tools.py:run_webfetch` |
 | `search_history` | 跨工作空间检索历史会话（含已归档）：匹配会话名 / 归档摘要 / 消息正文，纯本地只读 | `app/tools.py:run_search_history` |
 | `schedule_task` | 管理定时任务（cron / 固定间隔）：到点向目标会话注入指令自动跑一轮 agent 回合 | `app/tools.py:run_schedule_task` + `app/scheduler.py` |
-| `memory` | 跨会话长期记忆：读写 `~/.dsone/memory/<topic>.md` 主题笔记（偏好 / 项目约定） | `app/tools.py:run_memory` |
+| `memory` | 跨会话长期记忆：读写 `~/.dsone/memory/<topic>.md` 主题笔记（偏好 / 项目约定），子串 + 向量双路检索（见「长期记忆」节） | `app/tools.py:run_memory` |
 | `load_skill` | 按需列出 / 读取已安装技能的完整说明与附件（见「Skills」节） | `app/skills.py:call_tool` |
 | `mcp__<服务器>__<工具>` | 外部 MCP 工具（工具数少时直接挂载） | `app/mcp.py:call_tool` |
 | `mcp_tools` | 工具多时的**按需发现入口**：`list` / `describe` / `call` | `app/mcp.py:dispatch_discovery` |
@@ -1417,6 +1420,57 @@ python scripts/test_llm_log_e2e.py
 - **context.json 结构**：写入时为对象形式
   `{ "session_id": "<uuid>", "created_at": "...", "messages": [...] }`，其中 `session_id`
   标识「当前这一轮对话上下文」，归档后新建文件会换一个新的；旧版（直接是消息数组）仍兼容读取。
+
+## 长期记忆（memory：Markdown 笔记 + 向量检索）
+
+`memory` 工具给 Agent 提供跨会话长期记忆：用户偏好、项目约定等「以后一直适用」的事实
+以 Markdown 笔记落盘，回答涉及偏好 / 历史约定前 Agent 会先检索。
+
+### 存储布局
+
+```
+~/.dsone/memory/
+├── <topic>.md          # 主题笔记（kebab-case 主题名，一行一条，人可直接读改）
+└── memory.vec.db       # SQLite 向量库（sidecar 索引，可删，删了可回填重建）
+```
+
+- **Markdown 是事实源**，人可以直接读、直接改、直接删；向量库只是索引，不是数据本体。
+- 向量库单文件 SQLite，`entry` 表存 `id` / `topic` / `text` / `vector`（BLOB，512 维 float32）。
+
+### 向量模型（本地 ONNX，无 transformers / torch）
+
+- `app/embedding.py`：`bge-small-zh-v1.5` int8 量化版（约 24MB，512 维），
+  onnxruntime CPU 推理；分词为纯 Python 实现的 BERT WordPiece（`vocab.txt` 随模型下载，
+  中文按单字成词），零 transformers 依赖。
+- 模型文件存 `app/models/`（已 gitignore）；缺失时**自动从 hf-mirror.com 下载**
+  （按字节数校验完整性），下载 / 加载失败则永久 NotReady，memory 工具自动降级为
+  纯子串检索，服务不受影响。
+- `server.py` 启动时在**后台线程**预热（`embedding.warmup()`），不阻塞服务启动；
+  预热完成前向量路自动返回空结果，用户无感知。
+
+### 双路检索
+
+`memory.search` 走两路，按「主题 + 正文」去重后合并：
+
+| 路 | 原理 | 擅长 |
+|---|---|---|
+| 子串路 | 对 Markdown 各行做大小写不敏感子串匹配 | 精确关键词命中，零依赖 |
+| 向量路 | 查询 embed 后在 SQLite 向量库做余弦检索（top-k） | **零字符重叠的语义命中**（「家里养的什么动物」能命中「养了只狗」） |
+
+向量路仅在模型就绪时生效；`memory.append` 写入时自动 embed 并 upsert 进向量库
+（条目 ID = `sha1(topic + 行)[:12]`，确定性生成，重复写入幂等）。
+
+### 回填与对账（`app/backfill.py`）
+
+手改 / 手删笔记（绕过 memory 工具）会让向量库失同步；存量笔记首次入库也用它。
+在项目根目录跑一次即收敛：
+
+```bash
+python -m app.backfill            # 回填缺失条目 + 清理孤儿（向量库有、Markdown 已删）
+python -m app.backfill --dry-run  # 只报告不写库
+```
+
+ID / 主题规则与增量写入同源，重复执行幂等；脚本内置模型就绪等待（预热是后台线程）。
 
 ## 会话归档与历史检索
 
