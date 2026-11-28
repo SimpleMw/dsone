@@ -460,7 +460,8 @@ def create_skill(ws_root: str, name: str, content: str,
                          "（用户确认覆盖时请走技能面板）",
                 "available": available, "content": "", "files": []}
     res = install_skill(root_dir, mode="text", name=name, content=content,
-                        files=files or {})
+                        files=files or {},
+                        scope="global" if root_dir == global_dir() else "workspace")
     if not res.get("ok"):
         res["action"] = "create"
         return res
