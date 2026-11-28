@@ -97,6 +97,11 @@
           "needs": []
         },
         {
+          "file": "scripts/test_memory_tree.py",
+          "runner": "python",
+          "needs": []
+        },
+        {
           "file": "scripts/test_orchestrate.py",
           "runner": "python",
           "needs": []
@@ -230,6 +235,11 @@
         },
         {
           "file": "scripts/test_worker_sender.py",
+          "runner": "python",
+          "needs": []
+        },
+        {
+          "file": "tests/test_memory_consolidate.py",
           "runner": "python",
           "needs": []
         }

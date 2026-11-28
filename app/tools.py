@@ -2196,12 +2196,14 @@ def memory_tool_schema() -> dict:
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "action": {"type": "string", "enum": ["read", "append", "search", "list"],
+                    "action": {"type": "string", "enum": ["read", "append", "search", "list", "tree"],
                                 "description": "操作类型"},
                     "topic": {"type": "string",
                               "description": "主题名（kebab-case，如 user-prefs / dsone-project）；read/append 必填"},
                     "text": {"type": "string",
                              "description": "append 时必填：要追加的内容（一行一条）"},
+                    "type": {"type": "string", "enum": ["能力", "事实", "约定", "偏好"],
+                             "description": "append 时可选：条目类型前缀；不传则留 legacy（无类型）"},
                     "tags": {"type": "array", "items": {"type": "string"},
                              "description": "append 时可选：给该主题打的标签（用于索引路由，可重复传）"},
                     "query": {"type": "string",
@@ -2287,7 +2289,7 @@ def _scan_memory_topics() -> list:
             continue
         desc = ""
         if lines:
-            desc = re.sub(r"^\[\d{4}-\d{2}-\d{2} \d{2}:\d{2}\]\s*", "", lines[0])[:80]
+            desc = re.sub(r"^\[\d{4}-\d{2}-\d{2} \d{2}:\d{2}\]\s*(\[(?:能力|事实|约定|偏好)\]\s*)?", "", lines[0])[:80]
         out.append((topic, desc, len(lines)))
     return out
 
@@ -2344,6 +2346,16 @@ def _memory_search_hits(query: str, limit: int, cfg: dict) -> list:
     [{"topic", "line", "score"?}]，按 limit 截断。
     """
     d = _memory_dir()
+    # P2 树路由：query 命中节点摘要 → 候选收窄到命中分支；
+    # 低分 / 树不存在 / 异常 → tree_lines=None，原三路原样走通（保险丝）
+    tree_lines = None
+    try:
+        from . import memory_tree
+        r = memory_tree.route(query)
+        if r:
+            tree_lines = r["lines"]
+    except Exception:
+        tree_lines = None
     # L1 索引路由：query 命中 topic / tags / 首行描述 → 该主题全部条目纳入
     index_topics = set()
     meta = _load_index_meta()
@@ -2368,7 +2380,9 @@ def _memory_search_hits(query: str, limit: int, cfg: dict) -> list:
         for line in content.splitlines():
             if not line.strip():
                 continue
-            if query.lower() in line.lower() or topic in index_topics:
+            if tree_lines is not None and (topic, line.strip()) not in tree_lines:
+                continue
+            if query.lower() in line.lower() or (tree_lines is None and topic in index_topics):
                 key = (topic, line.strip()[:300])
                 if key in seen:
                     continue
@@ -2377,6 +2391,10 @@ def _memory_search_hits(query: str, limit: int, cfg: dict) -> list:
     # 向量路（未就绪自动退化为空，用户无感知）
     vec_hits = _memory_vector_search(query, max(1, limit // 300))
     for h in vec_hits:
+        if tree_lines is not None:
+            tl = [l for (tt, l) in tree_lines if tt == h["topic"]]
+            if not any(l.startswith(h["line"]) or h["line"].startswith(l) for l in tl):
+                continue
         key = (h["topic"], h["line"])
         if key in seen:
             continue
@@ -2426,11 +2444,15 @@ def run_memory(args: dict, cfg: dict) -> dict:
         tags = [str(t).strip() for t in (args.get("tags") or []) if str(t).strip()]
         p = os.path.join(d, topic + ".md")
         stamp = _dt.now().strftime("%Y-%m-%d %H:%M")
+        etype = str(args.get("type") or "").strip()
+        if etype not in ("能力", "事实", "约定", "偏好"):
+            etype = ""
+        prefix = f"[{etype}] " if etype else ""
         lines = []
         if os.path.exists(p):
             with io.open(p, "r", encoding="utf-8") as f:
                 lines = [l for l in f.read().splitlines() if l.strip()]
-        lines.append(f"[{stamp}] {text[:1000]}")
+        lines.append(f"[{stamp}] {prefix}{text[:1000]}")
         tmp = p + ".tmp"
         with io.open(tmp, "w", encoding="utf-8") as f:
             f.write("\n".join(lines[-200:]) + "\n")
@@ -2440,7 +2462,7 @@ def run_memory(args: dict, cfg: dict) -> dict:
             from . import embedding
             from . import vectorstore
             if embedding.is_ready():
-                new_line = f"[{stamp}] {text[:1000]}"
+                new_line = f"[{stamp}] {prefix}{text[:1000]}"
                 qv = embedding.embed([new_line])[0]
                 vectorstore.get_store().upsert(
                     _memory_entry_id(topic, new_line), topic, new_line, qv)
@@ -2459,6 +2481,14 @@ def run_memory(args: dict, cfg: dict) -> dict:
             _save_index_meta(meta)
         _generate_index()
         return {"ok": True, "topic": topic, "appended": text[:200]}
+
+    if action == "tree":
+        try:
+            from . import memory_tree
+            tree = memory_tree.load_tree()
+            return {"ok": True, "tree": memory_tree.tree_text(tree)}
+        except Exception as e:
+            return {"ok": False, "error": "tree 渲染失败: %s" % e}
 
     if action == "search":
         query = str(args.get("query") or "").strip()

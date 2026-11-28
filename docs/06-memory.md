@@ -5,6 +5,7 @@
 ## 本页章节
 
 - 长期记忆（memory：Markdown 笔记 + 向量检索）
+- 记忆固化与软聚类树
 - 会话归档与历史检索
 
 ---
@@ -85,6 +86,38 @@ python -m app.backfill --dry-run  # 只报告不写库
 
 ID / 主题规则与增量写入同源，重复执行幂等；脚本内置模型就绪等待（预热是后台线程）。
 
+
+### 记忆固化与软聚类树（`app/memory_consolidate.py` / `app/memory_tree.py`）
+
+记忆条目是「平铺分型条目（真相源）+ 派生视图」：固化把零散条目归纳成更紧凑的
+Markdown，聚类树把条目按语义组织成可路由的层级，两者都**不改变条目级检索的
+正确性**——固化前后条目数不膨胀、保留行逐字一致，树损坏时检索自动回退原三路。
+
+**条目类型**：`[YYYY-MM-DD HH:MM] [类型] 正文`，类型枚举 `[能力]`（事/技能）、
+`[事实]`（物）、`[约定]`、`[偏好]`；旧行无类型按 `legacy` 解析。`memory.append`
+新增可选 `type` 参数，`list` 输出自动剥掉类型前缀。
+
+**固化（P1）**：后台 daemon 每 6 小时巡检（首查延迟 5 分钟），满足「新增 ≥ 5 条」
+或「总量 ≥ 40 条」时触发；也可手动 `python -m app.memory_consolidate [--topic X]
+[--dry-run] [--force]`。LLM 重写后过校验器：行数不膨胀、保留行正文逐字一致
+（允许补类型）、合并行相似度 ≥ 0.6 判为合法合并、< 0.6 判为新行非法改写；
+时间戳被篡改的「逐字拷贝行」一律拒绝。落盘走原子替换（`os.replace`），写前快照
+到 `memory/.archive/`（保留 7 天），随后同步向量库（删旧 ID、重嵌新行）。
+
+**软聚类树（P2）**：`memory/.tree.json`（派生层，损坏 / 条目集变化自动重建）。
+numpy 凝聚层次聚类（average linkage + 余弦距离，平手按序号保证确定性），2~3 层：
+topic root → 语义簇 → super 归并（簇质心间 ≥ 0.55 合并，层内簇上限 6）。条目与
+次级簇质心 ≥ 0.85 时挂 `secondary_entry_ids`（多归属 DAG）。节点摘要由 LLM 归纳
+（temperature=0，失败退化前 3 条拼接）并预计算向量。
+
+**树路由**：`memory.search` 先拿 query 向量与各非 root 节点摘要向量点积，最高分
+≥ 0.45 时子串路 / 向量路收窄到该分支行集合（`tree_lines`），未命中或模型未就绪
+则原三路逐字原样走通（保险丝）。实测「重启服务的方法」→ 0.668 命中重启簇，
+无关 query 最高分 < 0.45 全部回退。`memory` 工具新增 `action="tree"` 纯浏览树
+结构（不检索）。
+
+回归：`tests/test_memory_consolidate.py`（18 项）与 `scripts/test_memory_tree.py`
+（6 项），均纯桩断言，已登记 `tests/groups.json` unit 组。
 
 ## 会话归档与历史检索
 

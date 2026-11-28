@@ -979,6 +979,17 @@ def run_server() -> None:
 
     threading.Thread(target=_shutdown_on_restart, daemon=True,
                      name="restart-shutdown").start()
+
+    # P1 记忆固化巡检：每 6h 检查一次（首次延迟 5 分钟），异常只打日志
+    def _memory_consolidate_loop() -> None:
+        try:
+            from .memory_consolidate import _daemon_loop
+            _daemon_loop()
+        except Exception as e:
+            print("[memory-consolidate] 线程异常退出: %s" % e, flush=True)
+
+    threading.Thread(target=_memory_consolidate_loop, daemon=True,
+                     name="memory-consolidate").start()
     try:
         # 优雅重启：/api/restart 置位 _restart_exit 后退出，
         # 不再盲等/强杀；finally 照常清理调度器 / MCP / stdio 子进程
