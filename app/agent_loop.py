@@ -107,6 +107,7 @@ from . import skills as skills_mod
 from . import tool_history as tool_hist
 from . import file_diff
 from . import steering as steer_mod
+from . import worker_msgs
 from . import stall as stall_mod
 from .llm import (_get_model, _create_with_fallback, cache_stats,
                   cache_stats_from_response, perf_stats, response_field,
@@ -839,7 +840,9 @@ def _execute_tool(name: str, arguments: dict, bash_cfg: dict | None,
                   call_id: str | None = None,
                   req_id: str | None = None,
                   task_index: int | None = None,
-                  skills_ctx: dict | None = None) -> dict:
+                  skills_ctx: dict | None = None,
+                  worker_sender: str | None = None,
+                  worker_bb=None) -> dict:
     """按名称分发执行工具（run_bash / websearch / webfetch / load_skill / MCP）。"""
     if mcp_client.is_discovery_tool(name):
         # 按需发现：list 列工具 / describe 查参数 / call 调真实 MCP 工具。
@@ -850,6 +853,18 @@ def _execute_tool(name: str, arguments: dict, bash_cfg: dict | None,
             str(arguments.get("query") or ""),
             str(arguments.get("name") or ""),
             args if isinstance(args, dict) else {})
+    if name == "send_message":
+        # worker 间通信（orchestrate 专用）：直连目标 worker 的引导邮箱，
+        # 不经 supervisor 中转；审计留痕写黑板 events。
+        return worker_msgs.handle_send(
+            str(arguments.get("target") or ""),
+            str(arguments.get("content") or ""),
+            sender_tid=worker_sender, bb=worker_bb)
+    if name == "bb_write":
+        # worker 写黑板键值对（orchestrate 专用；worker_bb 为空时工具报错）
+        return worker_msgs.handle_bb_write(
+            str(arguments.get("key") or ""),
+            str(arguments.get("value") or ""), bb=worker_bb)
     if name == "load_skill":
         # 技能按需加载：读 SKILL.md 正文或附件，路径被 skills.py 锁死在技能目录内。
         return skills_mod.call_tool(skills_ctx,
@@ -1244,6 +1259,8 @@ def run_agent_loop(
     task_index: int | None = None,
     trace_out: list[dict] | None = None,
     steering=None,
+    worker_sender: str | None = None,
+    worker_bb=None,
 ) -> str:
     """
     执行一轮带工具调用的对话，返回最终答案文本（可能为空，如被中断）。
@@ -1278,6 +1295,13 @@ def run_agent_loop(
         steering:       SteeringMailbox——在每个轮边界 drain 一次并 append 到
                          work 末尾（绝不插入中部 / 绝不改写已有消息）。只有主
                          循环传，子任务不继承，避免子任务前缀分叉。
+        worker_sender:  仅 orchestrate 的 worker（orchestrator._run_worker 递归
+                          调用本函数）传入：本 worker 的任务 id。send_message 工具
+                          执行体用它作为发件人 tid（工具执行在并行线程里，
+                          threading.local 不跨线程，必须显式传入）。顶层循环为
+                          None，此时 send_message 不可用（schema 也不会挂）。
+        worker_bb:      worker 对应的黑板（Blackboard）引用，供 send_message 写
+                          events 审计留痕；顶层循环为 None。
     """
     # 展示事件统一带轮号：前端据此把「本轮思考」和「本轮工具卡片」装进同一组，
     # 避免多轮时思考全堆在顶部、bash 全堆在下面无法对应。纯展示字段，
@@ -1720,7 +1744,8 @@ def run_agent_loop(
         blocked_ids = (tracker.blocked_calls(dispatch)
                        if stall_cfg["enabled"] else set())
 
-        def _exec_one(tc, arguments, command, call_id, task_index=None) -> dict:
+        def _exec_one(tc, arguments, command, call_id, task_index=None,
+              _wsender=None, _wbb=None) -> dict:
             started = time.monotonic()
             bad = (_parse_error_result(arguments)
                    or _placeholder_arguments_result(tc["name"], arguments)
@@ -1755,7 +1780,9 @@ def run_agent_loop(
                                        on_progress=_progress, on_live=_live,
                                        call_id=call_id, req_id=request_id,
                                        task_index=task_index,
-                                       skills_ctx=skills_ctx)
+                                       skills_ctx=skills_ctx,
+                                       worker_sender=_wsender,
+                                       worker_bb=_wbb)
             except Exception as exc:  # noqa: BLE001
                 # 并行 _worker 里线程内异常原本只打到 stderr，结果缺失、
                 # SSE 与日志都不配对，模型还会看到虚假的「未执行」。
@@ -1776,7 +1803,9 @@ def run_agent_loop(
                 # 单工具调用：与原逻辑一致，顺序执行
                 tc, arguments, command, call_id = bash_calls[0]
                 results_by_id[call_id] = _exec_one(tc, arguments, command, call_id,
-                                                  task_index=task_index)
+                                                  task_index=task_index,
+                                                  _wsender=worker_sender,
+                                                  _wbb=worker_bb)
             else:
                 # 并行工具调用：模型一次性返回多个独立命令 → 并发执行，各自独立收发结果。
                 # 任意一条被前端单独取消（/api/cancel 带 task_index / call_id）时，
@@ -1786,7 +1815,8 @@ def run_agent_loop(
 
                 def _worker(tc, arguments, command, call_id) -> None:  # noqa: E301
                     r = _exec_one(tc, arguments, command, call_id,
-                                  task_index=task_index)
+                                  task_index=task_index,
+                                  _wsender=worker_sender, _wbb=worker_bb)
                     with rlock:
                         results_by_id[call_id] = r
 
@@ -1881,6 +1911,13 @@ def run_agent_loop(
             else:
                 orch_executed = True
                 from .orchestrator import run_orchestration
+                orch_sub_tools = _build_sub_tools(bash_cfg, skills_ctx, mcp_discovery)
+                # orchestrate 的 worker 间允许互发关键信息（run_tasks 不允许）：
+                # 无条件把 send_message 挂进 worker 工具列表，工具执行体用本循环的
+                # worker_sender 作发件人（worker 循环由 _run_worker 传入）。
+                orch_sub_tools = (list(orch_sub_tools) if orch_sub_tools else [])
+                orch_sub_tools.append(worker_msgs.TOOL_SCHEMA)
+                orch_sub_tools.append(worker_msgs.BB_WRITE_TOOL_SCHEMA)
                 orch_result = run_orchestration(
                     str(arguments.get("goal") or ""),
                     base_messages=base_messages,
@@ -1895,7 +1932,7 @@ def run_agent_loop(
                     skills_ctx=skills_ctx,
                     cwd=cwd,
                     history_folder=history_folder,
-                    sub_tools=_build_sub_tools(bash_cfg, skills_ctx, mcp_discovery),
+                    sub_tools=orch_sub_tools,
                     request_id=request_id,
                     split_records=split_records,
                     max_waves=int(arguments.get("max_waves") or 5),

@@ -58,3 +58,13 @@ scripts/_*
 /dsone-cleanup.ps1
 /logs/
 /restart-scripts-archived/
+
+# 语音模型二进制（手动放置，不入库）
+/models/
+# 语音测试产物 / 一次性重启调试
+/tts_samples/
+/static/test_tts.wav
+/restart_test.py
+/restart_test_result.txt
+/restart_test_stdout.txt
+/detached_launcher.py

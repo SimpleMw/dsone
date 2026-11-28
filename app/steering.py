@@ -106,6 +106,23 @@ class SteeringMailbox:
             self.applied.append(dict(merged))
             return dict(merged)
 
+    def take_unconsumed(self) -> list[dict]:
+        """取空尚未 drain 的排队消息，**不**记入 applied。
+
+        worker 收尾时用它把「模型根本没看见」的消息标记为未送达并回写
+        黑板审计；与 drain() 的区别是不产出注入消息、不写 applied，
+        避免磁盘里出现模型没见过的内容造成前缀分叉。
+        """
+        items: list[dict] = []
+        while True:
+            try:
+                items.append(self._q.get_nowait())
+            except queue.Empty:
+                break
+        with self._lock:
+            self._pending = max(0, self._pending - len(items))
+        return items
+
     def close(self) -> None:
         with self._lock:
             self._closed = True

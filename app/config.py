@@ -611,6 +611,71 @@ def get_steering_config() -> dict[str, Any]:
     return deepcopy(STEERING_CONFIG)
 
 
+# ===================== 语音配置（voice 段） =====================
+_VOICE_DEFAULTS: dict[str, Any] = {
+    "enabled": True,        # 总开关：关闭后 /api/asr、/api/tts 返回 503
+    "model_dir": "",        # 留空 = 项目根 models/voice/
+    "asr_threads": 4,
+    "asr_max_input_sec": 180,   # 单次识别音频上限（前端会自动停止录音）
+    "vad_model": "",        # 留空 = <model_dir>/silero_vad.onnx；缺失时回退能量法
+    "vad_threshold": 0.5,       # Silero VAD 语音概率阈值（越低越敏感）
+    "vad_min_silence": 0.30,    # 段尾静音多久封段（秒）
+    "vad_min_speech": 0.15,     # 短于此的语音段视为噪声（秒）
+    "tts_threads": 4,
+    "tts_sid": 47,          # 默认音色：47=zf_xiaoxiao 中文女声（中文女声 45~48，详见 README）
+    "tts_engine": "auto",    # TTS 后端：auto=edge 优先失败回退 Kokoro；edge=仅在线；kokoro=仅本地
+    "tts_edge_voice": "zh-CN-XiaoxiaoNeural",  # edge-tts 音色（晓晓）
+    "tts_speed": 1.0,
+    "tts_chunk_chars": 120,     # 送进引擎的单个文本块长度（影响首句延迟）
+    "tts_max_chars": 6000,      # 单次朗读文本硬上限（防滥用）
+    "tts_cache_size": 24,       # 合成结果 LRU 条数，0 = 关闭
+}
+
+
+def get_voice_config() -> dict[str, Any]:
+    """返回语音配置（副本）；每次调用都重读 _APP_CONFIG，reload 后热生效。"""
+    raw = _APP_CONFIG.get("voice") or {}
+    out = dict(_VOICE_DEFAULTS)
+    for k in _VOICE_DEFAULTS:
+        if k in raw and raw[k] is not None:
+            out[k] = raw[k]
+    return out
+
+
+# 允许前端「语音」面板编辑的 voice 字段白名单：(类型, 取值范围 / 枚举 / None)。
+# 不在表内的字段一律拒绝，避免把模型目录、线程数等敏感项从界面写坏。
+_VOICE_FIELD_SCHEMA: dict[str, tuple[str, tuple[int, int] | tuple[str, ...] | None]] = {
+    "tts_engine": ("enum", ("auto", "edge", "kokoro")),
+    "tts_edge_voice": ("str", None),
+    "tts_sid": ("int", (1, 256)),
+    "tts_speed": ("float", (0.5, 2.0)),
+}
+
+
+def save_voice_config(partial: dict) -> tuple[bool, str]:
+    """保存语音配置（读-改-写-重载整段持锁），仅接受 _VOICE_FIELD_SCHEMA 白名单字段。"""
+    with _CONFIG_LOCK:
+        if not isinstance(partial, dict):
+            return False, "voice 配置必须是对象"
+        base = _read_raw_config()
+        if base is None:
+            return False, "生效配置解析失败，已保留原文件未修改（详见服务端日志）"
+        cur = dict(base.get("voice") or {})
+        for fk, fv in partial.items():
+            if fk not in _VOICE_FIELD_SCHEMA:
+                return False, f"voice 含未知字段：{fk}"
+            coerced, err = _coerce_tool_field(_VOICE_FIELD_SCHEMA[fk][0], fv, fk,
+                                              _VOICE_FIELD_SCHEMA[fk][1])
+            if err:
+                return False, err
+            cur[fk] = coerced
+        base["voice"] = cur
+        if not _write_config_json(base):
+            return False, "写入 ~/.dsone/config.json 失败（请检查目录权限）"
+        reload_config()
+        return True, ""
+
+
 def get_prompts_overridden() -> dict[str, bool]:
     """哪些提示词键在 config.json 里被「非空覆写」。
 

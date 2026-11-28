@@ -74,12 +74,21 @@
     </div>
     <div class="typing" id="typing"></div>
 
+    <!-- 语音输入状态条：录音时长 / 实时音量 / 分段识别进度 / 停止入口 -->
+    <div class="voice-hud" id="voiceHud" style="display:none" aria-live="polite">
+      <span class="voice-hud-dot" aria-hidden="true"></span>
+      <span id="voiceHudText">录音 00:00</span>
+      <span class="voice-hud-meter" aria-hidden="true"><i id="voiceLevelBar"></i></span>
+      <button class="voice-hud-stop" id="voiceHudStop" type="button">停止</button>
+    </div>
+
     <div class="composer">
       <div class="composer-main">
         <textarea id="input" rows="1" placeholder="输入消息，Enter 发送 / Shift+Enter 换行（支持 Markdown，可粘贴 / 拖拽图片）"></textarea>
         <div class="img-previews" id="imgPreviews" style="display:none"></div>
       </div>
       <button class="send attach" id="attachBtn" title="添加图片（最多 4 张，随消息一起发给模型；也可直接粘贴或拖拽图片到输入框）">📎</button>
+      <button class="send attach" id="micBtn" title="语音输入：点一下开始录音，再点一下停止并识别（结果填入输入框）" style="display:none">🎤</button>
       <input type="file" id="attachInput" accept="image/*" multiple style="display:none">
       <button class="send" id="sendBtn">发送</button>
       <button class="send task" id="planBtn" title="把当前输入拆成多个子任务并依次执行">🔧 拆分执行</button>
@@ -155,6 +164,10 @@
         <button class="settings-tab" data-pane="context">
           <span class="tab-ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2 2 7l10 5 10-5-10-5z"/><path d="m2 12 10 5 10-5"/><path d="m2 17 10 5 10-5"/></svg></span>
           上下文策略
+        </button>
+        <button class="settings-tab" data-pane="voice">
+          <span class="tab-ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M11 5 6 9H2v6h4l5 4V5z"/><path d="M15.5 8.5a5 5 0 0 1 0 7"/><path d="M18.4 5.6a9 9 0 0 1 0 12.8"/></svg></span>
+          语音
         </button>
 
         <div class="settings-group-label">Agent</div>
@@ -345,6 +358,54 @@
         </section>
 
         <!-- Agent 工具（动态：随服务端 config.json 的 tools.* 自动列出） -->
+        <!-- 语音（TTS 音色 / 速度；写 config.json 的 voice 段） -->
+        <section class="settings-pane" id="pane-voice" data-pane="voice">
+          <div class="pane-head">
+            <div class="pane-title">语音（朗读）</div>
+            <p class="pane-desc">TTS 合成引擎、音色与语速；保存在 <code>config.json</code> 的 <code>voice</code> 段，保存即热生效。ASR / VAD 参数不在此面板，直接改配置文件。</p>
+          </div>
+          <div class="cfg-body" id="grp-voice">
+            <label>合成引擎
+              <select id="voiceEngine">
+                <option value="auto">auto — 在线优先，失败自动回退本地</option>
+                <option value="edge">edge — 仅在线（微软音色，需联网）</option>
+                <option value="kokoro">kokoro — 仅本地（离线可用）</option>
+              </select>
+            </label>
+            <label>edge 音色（engine 为 auto / edge 时生效）
+              <select id="voiceEdgeVoice">
+                <option value="zh-CN-XiaoxiaoNeural">晓晓（女 · 默认）</option>
+                <option value="zh-CN-XiaoyiNeural">晓伊（女 · 活泼）</option>
+                <option value="zh-CN-YunxiNeural">云希（男 · 阳光）</option>
+                <option value="zh-CN-YunjianNeural">云健（男 · 沉稳）</option>
+                <option value="zh-CN-YunxiaNeural">云夏（男 · 磁性）</option>
+                <option value="zh-CN-XiaomoNeural">晓墨（女 · 温柔）</option>
+              </select>
+            </label>
+            <label>edge 音色（自定义，可覆盖上方选择）
+              <input id="voiceEdgeVoiceCustom" type="text" spellcheck="false" placeholder="留空 = 用上方下拉" />
+            </label>
+            <label>Kokoro 音色 sid（engine 为 auto / kokoro 回退时生效）
+              <select id="voiceSid">
+                <option value="47">47 — zf_xiaoxiao 中文女声（默认）</option>
+                <option value="45">45 — zf_xiaobei 中文女声</option>
+                <option value="46">46 — zf_xiaoni 中文女声</option>
+                <option value="48">48 — zf_xiaoxia 中文女声</option>
+                <option value="51">51 — zm_yunjian 中文男声</option>
+                <option value="55">55 — zm_yunfan 中文男声</option>
+              </select>
+            </label>
+            <label>语速（0.5 ~ 2.0，1.0 = 正常）
+              <input id="voiceSpeed" type="number" min="0.5" max="2.0" step="0.05" />
+            </label>
+            <div class="row">
+              <button class="btn" id="voicePreview">🔊 试听（按当前设置）</button>
+              <button class="btn primary" id="voiceSave">保存</button>
+            </div>
+            <div class="status" id="voiceStatus"></div>
+          </div>
+        </section>
+
         <section class="settings-pane" id="pane-tools" data-pane="tools">
           <div class="pane-head">
             <div class="pane-head-row">

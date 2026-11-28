@@ -267,6 +267,45 @@ check("Decision 带 opaque_hits / out_of_scope_reads",
       "opaque_hits" in ev(bypass_cases[0], opq_log).as_dict()
       and "out_of_scope_reads" in ev("cat C:/Windows/hosts", opq_log).as_dict())
 
+# ---- here-doc 正文是数据、不是命令（2026-11-27 编排写 report.md 实测）----
+# 旧实现把整段正文喂给 shlex + 管道切分：Markdown 表格的 `|` 变管道符，
+# 单元格里的 pip / gradle 变命令首词，写一份普通报告也弹授权，worker 卡
+# 到 300 秒超时自动拒绝，整个编排 8 分钟收不了尾。
+REPORT_CMD = ("cat > report.md << 'EOF'\n"
+              "# Python / Java / Go 简版对比报告\n"
+              "| 维度 | Python | Java | Go |\n"
+              "| 生态 | pip + PyPI | Maven/Gradle | go build |\n"
+              "EOF\n"
+              "echo ---written--- && cat report.md")
+check("heredoc 正文的表格竖线不再切出伪命令",
+      P.find_opaque_commands(REPORT_CMD) == [],
+      P.find_opaque_commands(REPORT_CMD))
+check("heredoc 引入行（含写目标重定向）保留",
+      "> report.md" in P.strip_quoted_heredoc_bodies(REPORT_CMD))
+check("heredoc 正文的 pip / gradle 不进入扫描文本",
+      "pip" not in P.strip_quoted_heredoc_bodies(REPORT_CMD))
+check("ask 模式下写 Markdown 报告不再弹授权",
+      ev(REPORT_CMD, opq_ask).action == "allow",
+      ev(REPORT_CMD, opq_ask).as_dict())
+check("heredoc 正文不再产生假的越界读路径",
+      ev(REPORT_CMD, opq_ask).out_of_scope_reads == [],
+      ev(REPORT_CMD, opq_ask).out_of_scope_reads)
+check("写目标仍被正确解析",
+      any(p.endswith("report.md") for p in ev(REPORT_CMD, opq_ask).write_targets),
+      ev(REPORT_CMD, opq_ask).write_targets)
+check("heredoc 之后的真实命令仍被扫描",
+      P.find_opaque_commands("cat > a.md << 'EOF'\n| pip |\nEOF\npip install foo")
+      == ["pip"])
+check("裸 <<EOF 正文保守保留（shell 会展开，不能削弱检测）",
+      "pip install foo" in P.strip_quoted_heredoc_bodies(
+          "cat > a.md << EOF\n$(pip install foo)\nEOF"))
+check("未闭合的 heredoc 返回原文",
+      P.strip_quoted_heredoc_bodies("cat > a.md << 'EOF'\n| pip |")
+      == "cat > a.md << 'EOF'\n| pip |")
+check("<<- 带引号定界符同样剥离",
+      "pip" not in P.strip_quoted_heredoc_bodies(
+          "cat > a.md <<- 'EOF'\n\t| pip |\n\tEOF\n"))
+
 read_deny = {"defaultMode": "acceptEdits", "filesystem": {"readMode": "deny"}}
 read_ask = {"defaultMode": "acceptEdits", "filesystem": {"readMode": "ask"}}
 read_log = {"defaultMode": "acceptEdits", "filesystem": {"readMode": "log"}}

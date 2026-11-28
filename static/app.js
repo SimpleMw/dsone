@@ -154,6 +154,10 @@ let taskGroupHolder = null;
 let taskBusy = false;        // 是否正在执行任务
 let planning = false;        // 是否正在规划任务（防止重复触发；不能用 taskBusy，否则 executeTasks 会自检退出）
 let agentSplitReqId = null;   // 本次拆分的请求 id（tasks_plan 下发）：分栏列「停止」按钮单任务取消用
+// 多 Agent 编排（orchestrate）黑板面板状态：
+// orchPanel = 面板 DOM（未创建为 null）；orchTidByIndex = task_index → 黑板任务 id
+let orchPanel = null;
+let orchTidByIndex = {};
 
 // 带 task_index 的 SSE 事件属于“并行子任务”（run_tasks 拆分执行），
 // 统一走 handleTaskChunk 的分栏渲染；无 task_index 的同名事件属于父任务本身。
@@ -161,7 +165,7 @@ const TASK_EVENT_TYPES = new Set([
   "task_start", "task_done", "task_continue", "agent_continue", "delta", "delta_retract",
   "reasoning", "tool_call", "tool_result", "tool_progress", "file_diff", "error",
   "approval_required", "approval_resolved", "stall_warning", "budget_extended",
-  "context",
+  "context", "steering_applied",
 ]);
 
 // ---- 模型配置（model_id / api_base / api_key）----
@@ -2595,6 +2599,13 @@ function appendRow(role, content, msgObj, getTextFn) {
   const actions = el("div", "actions");
   if (role === "assistant") {
     const saveBtn = el("button", "mini", "⤓ 保存");
+    // 朗读按钮恒创建：/api/voice 是异步的，若按加载状态决定是否 appendChild，
+    // 先渲染的历史消息会永远没有按钮。显隐交给 syncVoiceButtons() 统一收口。
+    const ttsBtn = el("button", "mini tts-btn", "🔊 朗读");
+    ttsBtn.title = "朗读这条回复（流式合成；再点一次停止）";
+    ttsBtn.style.display = window.__voiceEnabled ? "" : "none";
+    ttsBtn.addEventListener("click", () => speakBubble(ttsBtn, getTextFn));
+    actions.appendChild(ttsBtn);
     saveBtn.addEventListener("click", () => {
       const c = getTextFn ? getTextFn() : bubble.textContent;
       saveProduct(c, "产物_" + tsName() + ".md");
@@ -2987,6 +2998,28 @@ async function consumeSseStream(resp, reqId, acc, bubble, assistantMsg) {
 // 页面加载或 selectSession 时调用：该会话有在途回合（worker 线程还在跑）
 // 就建助手气泡并带 from_seq 订阅 /api/chat/stream，回放缓冲事件后实时跟随。
 // 用户消息已由后端即时落盘，/api/session 返回里已含，这里只补助手侧。
+// 重连补画挂起审批：approval_required 事件会被 from_seq 回放跳过（seq 已过期），
+// 而 Agent 线程正阻塞等审批、不会再有新事件——不补画用户就看不到授权按钮，
+// 只能干等到超时自动拒绝。/api/chat/status 现在会带回 pending_approvals。
+// showApprovalIn 内置 token 去重：若事件恰好同时从 stream 到达，不会画两遍。
+async function renderPendingApprovals(sessId, root) {
+  if (!sessId || !root) return;
+  let st = null;
+  try {
+    const resp = await fetch("/api/chat/status?session=" + encodeURIComponent(sessId));
+    if (resp.ok) st = await resp.json();
+  } catch (e) { return; }
+  if (!st || !st.active || !Array.isArray(st.pending_approvals)) return;
+  for (const item of st.pending_approvals) {
+    if (!item || !item.token) continue;
+    const obj = Object.assign({}, item.payload || {}, {
+      token: item.token,
+      timeout_seconds: item.remaining_seconds || 60,
+    });
+    showApprovalIn(root, obj);
+  }
+}
+
 async function reconnectActiveTurn(sessId) {
   if (!sessId || tasks.size > 0) return;   // 本页面已有在途流，无需重连
   let st = null;
@@ -3021,6 +3054,8 @@ async function reconnectActiveTurn(sessId) {
       if (aid && h.history.by_message[aid]) renderAgentTrace(col, h.history.by_message[aid]);
     }
   } catch (e) { /* 轨迹回放失败不阻塞重连 */ }
+  // 补画挂起中的审批框（轨迹回放不含审批事件，事件回放又跳过了它）
+  renderPendingApprovals(sessId, bubble && bubble.parentElement);
   try {
     const resp = await fetch("/api/chat/stream?request_id=" + encodeURIComponent(rid) +
       "&from_seq=" + (st.last_seq || 0), { signal: controller.signal });
@@ -3077,6 +3112,12 @@ function handleChunk(obj, bubble, acc) {
     }
     return;
   }
+  // 多 Agent 编排（orchestrate）：后端推 orch_start / orch_wave / orch_done（不带
+  // task_index，走父流）。在这里实时渲染黑板面板（波次进度 / 任务状态 / 事件流）。
+  if (obj.type === "orch_start") { handleOrchStart(obj, bubble); return; }
+  if (obj.type === "orch_wave")  { handleOrchWave(obj); return; }
+  if (obj.type === "orch_event") { handleOrchEvent(obj); return; }
+  if (obj.type === "orch_done")  { handleOrchDone(obj); return; }
   // 子任务事件（带 task_index）→ 并行任务分栏渲染；父任务事件走下方原逻辑
   if (obj.task_index != null && TASK_EVENT_TYPES.has(obj.type)) {
     handleTaskChunk(obj); return;
@@ -3913,6 +3954,29 @@ function approvalDetail(obj, kind) {
   if (kind === "read_outside") return obj.out_of_scope_reads || [];
   return (obj.write_targets || vs.map(v => v.path) || []).filter(Boolean);
 }
+// 子任务分栏 / 编排面板默认收起：worker 的授权框如果渲染在里面，用户根本
+// 看不到按钮，只能等 300 秒超时自动拒绝（2026-11-27 实测编排因此卡了 8 分钟）。
+// 授权框出现时主动展开所有收起的祖先容器，并把它滚到视口中间。
+function revealApproval(root, box) {
+  let n = root || null;
+  let expanded = false;
+  while (n && n !== document.body && n.parentElement) {
+    if (n.classList && n.classList.contains("tasks-holder")
+        && n.classList.contains("collapsed")) {
+      const bar = n.querySelector(".tasks-holder-bar");
+      if (bar) bar.click(); else n.classList.remove("collapsed");
+      expanded = true;
+    }
+    if (n.tagName === "DETAILS" && !n.open) {
+      n.open = true;
+      expanded = true;
+    }
+    n = n.parentElement;
+  }
+  if (box && box.scrollIntoView) box.scrollIntoView({ block: "center" });
+  if (expanded) toast("有子任务命令等待授权，已展开明细面板");
+}
+
 function showApprovalIn(root, obj) {
   if (!root) return;
   let card = null;
@@ -3998,6 +4062,7 @@ function showApprovalIn(root, obj) {
     card.open = true;   // 授权按钮必须可见，不能被默认收起
   }
   scrollToBottom();
+  revealApproval(root, box);
 }
 
 function resolveApprovalIn(root, obj) {
@@ -4350,6 +4415,25 @@ function renderAgentTrace(col, trace) {
         else host.appendChild(box);
       }
       if (g.plan && host) ensurePlanCard(host, r, g.plan);
+      // worker 互发消息（send_message 在轮边界注入）落盘回放：纯展示，
+      // 按发生顺序排在对应轮的工具卡片之前，重连重复渲染用 id 去重。
+      if (host && Array.isArray(g.worker_msgs) && g.worker_msgs.length) {
+        const wmTools = directChild(host, "tool-calls");
+        const wmBubble = directChild(host, "bubble");
+        const wmSeen = new Set(Array.from(host.querySelectorAll(".trace-worker-msg"))
+          .map(x => x.dataset.wmId || ""));
+        for (const m of g.worker_msgs) {
+          const wmId = String((m && m.id) || "");
+          if (wmId && wmSeen.has(wmId)) continue;
+          const chip = el("div", "trace-worker-msg");
+          chip.dataset.wmId = wmId;
+          chip.textContent = "📨 " + String((m && m.content) || "");
+          if (wmTools) host.insertBefore(chip, wmTools);
+          else if (wmBubble) host.insertBefore(chip, wmBubble);
+          else host.appendChild(chip);
+          wmSeen.add(wmId);
+        }
+      }
       for (const t of (g.tools || [])) {
         allTools.push(Object.assign({}, t, { round: r }));
       }
@@ -4601,9 +4685,11 @@ function renderMessages(list, traceByMsg) {
       const uBubble = addMessage("user", user.content || "", user);
       if (uBubble) uBubble.closest(".msg")?.classList.add("task-single");
       const bubble = addAssistantMessage(assistant.content || "", () => assistant.content || "", assistant);
-      if (bubble) bubble.closest(".msg")?.classList.add("task-single");
+      const singleRow = bubble && bubble.closest(".msg");
+      if (singleRow) singleRow.classList.add("task-single");
       const trace = traceByMsg && (traceByMsg[assistant.id] || traceByMsg[String(assistant.id)]);
       if (trace) renderAgentTrace(bubble.parentElement, trace);
+      if (singleRow) restoreOrchPanelsInCol(bubble.parentElement, trace);
     } else {
       // 多任务并行：分栏并排（无停止按钮、无“执行中”态，纯展示）
       const block = el("div", "msg tasks-group");
@@ -4620,7 +4706,14 @@ function renderMessages(list, traceByMsg) {
         const trace = traceByMsg && (traceByMsg[assistant.id] || traceByMsg[String(assistant.id)]);
         if (trace) renderAgentTrace(col, trace);
       }
-      ensureHolder(pendingCols.length).appendChild(block);
+      const holder = ensureHolder(pendingCols.length);
+      holder.appendChild(block);
+      // 编排 worker 列：按该列工具痕迹里的 orchestrate 调用还原黑板面板
+      for (let k = 0; k < pendingCols.length; k++) {
+        const a = pendingCols[k].assistant;
+        const tr = traceByMsg && (traceByMsg[a.id] || traceByMsg[String(a.id)]);
+        if (tr) restoreOrchPanelsInCol(split.children[k], tr);
+      }
     }
     pendingGroup = null; pendingCols = [];
   };
@@ -4661,6 +4754,8 @@ function renderMessages(list, traceByMsg) {
         // 先渲染工具痕迹（run_tasks 卡片插到 bubble 之前），再把明细区插到
         // bubble 之前 —— 于是顺序为 run_tasks 卡片 → 明细区 → 汇总答案。
         if (trace) renderAgentTrace(bubble.parentElement, trace);
+        // 编排黑板面板按父消息的 orchestrate 工具痕迹还原（插在工具卡片之后）
+        if (trace) restoreOrchPanelsInCol(bubble.parentElement, trace);
         if (holderToPlace) {
           const col = bubble.parentElement;
           col.insertBefore(holderToPlace, bubble);
@@ -5084,7 +5179,11 @@ async function selectSession(wsPath, sid) {
     const col = newBubble.parentElement;
     if (acc.msg.id && traceByMsg && traceByMsg[acc.msg.id]) {
       renderAgentTrace(col, traceByMsg[acc.msg.id]);
+      restoreOrchPanelsInCol(col, traceByMsg[acc.msg.id]);
     }
+    // 切走再切回：挂起审批框同样丢失（reconnectActiveTurn 因 tasks 非空会跳过），
+    // 这里补画一次，token 去重保证不会与流事件重复
+    renderPendingApprovals(sess.id, col);
     if (acc.roundReasoning) {
       for (const [rk, rt] of Object.entries(acc.roundReasoning)) {
         updateReasoningBoxIn(col, rt, Number(rk),
@@ -5467,6 +5566,7 @@ function switchSettingsPane(paneId) {
   if (paneId === "skills" && typeof loadSkills === "function") loadSkills();
   if (paneId === "cli" && typeof loadCli === "function") loadCli();
   if (paneId === "jobs" && typeof loadJobs === "function") loadJobs();
+  if (paneId === "voice" && typeof loadVoice === "function") loadVoice();
   // Agent 工具不在这里自动重建卡片：切 tab 只清前端缓存意义有限（服务端内存
   // 配置才是真值），还会和异步重建竞争、冲掉未保存的编辑。统一走右上角
   // 「刷新配置」按钮：它会先让服务端从磁盘重载，再清缓存重建卡片。
@@ -5487,6 +5587,126 @@ function closeSettings() {
   if (overlay) overlay.classList.remove("open");
 }
 
+// ---- 语音面板：TTS 引擎 / 音色 / 语速（config.json 的 voice 段） ----
+const _VOICE_EDGE_OPTIONS = [
+  ["zh-CN-XiaoxiaoNeural", "晓晓（女 · 默认）"],
+  ["zh-CN-XiaoyiNeural", "晓伊（女 · 活泼）"],
+  ["zh-CN-YunxiNeural", "云希（男 · 阳光）"],
+  ["zh-CN-YunjianNeural", "云健（男 · 沉稳）"],
+  ["zh-CN-YunxiaNeural", "云夏（男 · 磁性）"],
+  ["zh-CN-XiaomoNeural", "晓墨（女 · 温柔）"],
+];
+let _voiceLoaded = false;
+
+function _voiceStatus(msg, cls) {
+  const el = document.getElementById("voiceStatus");
+  if (!el) return;
+  el.textContent = msg;
+  el.className = "status" + (cls ? " " + cls : "");
+}
+
+async function loadVoice() {
+  if (_voiceLoaded) return;
+  try {
+    const d = await (await fetch("/api/config", { cache: "no-store" })).json();
+    const v = d.voice || {};
+    const eng = document.getElementById("voiceEngine");
+    if (eng) eng.value = v.tts_engine || "auto";
+    const sel = document.getElementById("voiceEdgeVoice");
+    if (sel) {
+      // 下拉没有的音色（用户手改过 config）：补一个选项
+      const cur = v.tts_edge_voice || "zh-CN-XiaoxiaoNeural";
+      if (![...sel.options].some(o => o.value === cur)) {
+        sel.appendChild(new Option(cur, cur));
+      }
+      sel.value = cur;
+    }
+    const custom = document.getElementById("voiceEdgeVoiceCustom");
+    if (custom) custom.value = "";
+    const sid = document.getElementById("voiceSid");
+    if (sid) {
+      const s = String(v.tts_sid ?? 47);
+      if (![...sid.options].some(o => o.value === s)) sid.appendChild(new Option(s, s));
+      sid.value = s;
+    }
+    const sp = document.getElementById("voiceSpeed");
+    if (sp) sp.value = v.tts_speed ?? 1.0;
+    _voiceLoaded = true;
+  } catch (e) {
+    _voiceStatus("✗ 加载失败：" + e.message, "bad");
+  }
+}
+
+function _voiceCollect() {
+  const eng = document.getElementById("voiceEngine").value;
+  const custom = (document.getElementById("voiceEdgeVoiceCustom").value || "").trim();
+  const edgeVoice = custom || document.getElementById("voiceEdgeVoice").value;
+  const sidRaw = document.getElementById("voiceSid").value;
+  const sid = parseInt(sidRaw, 10);
+  const speedRaw = document.getElementById("voiceSpeed").value;
+  const speed = parseFloat(speedRaw);
+  if (!Number.isInteger(sid) || sid < 1 || sid > 256)
+    return { error: "Kokoro 音色 sid 必须是 1~256 的整数" };
+  if (!(speed >= 0.5 && speed <= 2.0))
+    return { error: "语速必须在 0.5 ~ 2.0 之间" };
+  if (!edgeVoice) return { error: "edge 音色不能为空" };
+  return { values: { tts_engine: eng, tts_edge_voice: edgeVoice, tts_sid: sid, tts_speed: speed } };
+}
+
+function _voiceSave() {
+  const btn = document.getElementById("voiceSave");
+  const c = _voiceCollect();
+  if (c.error) { _voiceStatus("✗ " + c.error, "bad"); return; }
+  btn.disabled = true;
+  _voiceStatus("保存中…");
+  fetch("/api/config", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ voice: c.values }),
+  })
+    .then(async r => {
+      const d = await r.json().catch(() => ({}));
+      if (!r.ok || d.ok === false) _voiceStatus("✗ " + (d.error || "保存失败"), "bad");
+      else {
+        _voiceStatus("✓ 已保存，立即生效", "ok");
+        if (d.voice) _voiceLoaded = false, loadVoice();  // 刷新回显
+        loadVoiceState();                                // 刷新朗读按钮的 sid/speed/引擎
+      }
+    })
+    .catch(e => _voiceStatus("✗ 网络错误：" + e.message, "bad"))
+    .finally(() => { btn.disabled = false; });
+}
+
+function _voicePreview() {
+  const btn = document.getElementById("voicePreview");
+  const c = _voiceCollect();
+  if (c.error) { _voiceStatus("✗ " + c.error, "bad"); return; }
+  const v = c.values;
+  btn.disabled = true;
+  _voiceStatus("合成中…");
+  fetch("/api/tts", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      text: "你好，我是方块。这是按你当前设置合成的语音试听。",
+      sid: v.tts_sid, speed: v.tts_speed,
+    }),
+  })
+    .then(async r => {
+      if (!r.ok) {
+        const d = await r.json().catch(() => ({}));
+        throw new Error(d.error || "合成失败");
+      }
+      const blob = await r.blob();
+      const a = new Audio(URL.createObjectURL(blob));
+      a.onended = () => URL.revokeObjectURL(a.src);
+      await a.play();
+      _voiceStatus("✓ 试听完成", "ok");
+    })
+    .catch(e => _voiceStatus("✗ 试听失败：" + e.message, "bad"))
+    .finally(() => { btn.disabled = false; });
+}
+
 document.querySelectorAll(".settings-tab").forEach(t => {
   t.addEventListener("click", () => switchSettingsPane(t.dataset.pane));
 });
@@ -5496,6 +5716,11 @@ document.querySelectorAll(".settings-tab").forEach(t => {
   if (btn) btn.addEventListener("click", () => openSettings());
 });
 document.getElementById("settingsClose").addEventListener("click", closeSettings);
+// 语音面板按钮
+["voiceSave", "voicePreview"].forEach(id => {
+  const b = document.getElementById(id);
+  if (b) b.addEventListener("click", id === "voiceSave" ? _voiceSave : _voicePreview);
+});
 document.getElementById("settingsOverlay").addEventListener("click", (e) => {
   if (e.target.id === "settingsOverlay") closeSettings();  // 只响应遮罩空白处
 });
@@ -6102,11 +6327,48 @@ function buildTaskCol(instruction, aMsg, opts = {}) {
     sb.addEventListener("click", opts.stop);
     head.appendChild(sb);
   }
+  // 列头可点：打开任务详情弹层（指令全文 + 结果 + 操作），列表区保持紧凑
+  head.style.cursor = "pointer";
+  head.title = "点击查看任务详情";
+  head.addEventListener("click", (e) => {
+    if (e.target.closest("button")) return;  // 停止按钮不触发弹层
+    openTaskModal({
+      title: opts.title || "任务",
+      status: (col._status ? col._status.textContent : "") || (opts.status || ""),
+      instruction: instruction || "",
+      content: (col._body && col._body._msg && col._body._msg.content) || "",
+    });
+  });
   col.appendChild(head);
-  if (instruction) col.appendChild(el("div", "task-col-instr", instruction));
+  // 指令默认折叠成一行「📋 指令 · N 字」，全文进弹层；需要时点开看
+  if (instruction) {
+    const iw = el("details", "task-col-instr-wrap");
+    const isum = el("summary", "task-col-instr-sum");
+    isum.appendChild(el("span", "task-col-instr-label", "📋 指令 · " + instruction.length + " 字"));
+    iw.appendChild(isum);
+    iw.appendChild(el("div", "task-col-instr", instruction));
+    col.appendChild(iw);
+  }
+  // 执行结果默认折叠成一条「📄 执行结果 · 展开 ▾」，点开看正文（可再收起）；
+  // 执行中（opts.statusClass === "running"）保持展开，实时跟随流式输出。
+  const resultWrap = el("details", "task-col-result");
+  const rSum = el("summary", "task-col-result-sum");
+  const rLabel = el("span", "task-col-result-label", "执行结果");
+  const rBtn = el("button", "task-col-result-toggle", "展开 ▾");
+  rBtn.type = "button";
+  rBtn.addEventListener("click", (e) => {
+    e.preventDefault();  // 用 class 控制显隐，不用原生 details 折叠（避免高度跳变）
+    const collapsed = resultWrap.classList.toggle("collapsed");
+    rBtn.textContent = collapsed ? "展开 ▾" : "收起 ▴";
+  });
+  rSum.appendChild(rLabel);
+  rSum.appendChild(rBtn);
+  resultWrap.appendChild(rSum);
   const body = el("div", "bubble task-col-body", "");
   setBubble(body, aMsg.content || "");
-  col.appendChild(body);
+  resultWrap.appendChild(body);
+  if (opts.statusClass !== "running") resultWrap.classList.add("collapsed");
+  col.appendChild(resultWrap);
   const acts = el("div", "actions");
   const saveBtn = el("button", "mini", "⤓ 保存");
   saveBtn.addEventListener("click", () => saveProduct(aMsg.content, "产物_" + tsName() + ".md"));
@@ -6114,6 +6376,7 @@ function buildTaskCol(instruction, aMsg, opts = {}) {
   acts.appendChild(includeToggle(aMsg));
   col.appendChild(acts);
   col._body = body; col._status = status;
+  col._resultWrap = resultWrap; col._resultLabel = rLabel; col._resultBtn = rBtn;
   return col;
 }
 
@@ -6206,6 +6469,22 @@ function handleTasksPlan(obj, bubble) {
 function handleTaskChunk(obj) {
   // 对话日志：/api/tasks（拆分执行）路径的模型调用同样收入面板
   if (obj.type === "llm_log") { applyLlmLogEntry(obj.entry, obj.task_index); return; }
+  if (obj.type === "steering_applied") {
+    // orchestrate worker 在轮边界收到同波互发消息：纯 UI 旁路，只在它的
+    // 分栏列里留一条提示。绝不弹全局 toast / 清父流 steer 标记 —— 后端
+    // 现在给这类事件补了 task_index，才会走到这里而不是主气泡分支。
+    const col = taskCols[obj.task_index];
+    const host = col && (col._body || col);
+    const wmId = String(obj.id || "");
+    if (host && wmId
+        && !host.querySelector('.trace-worker-msg[data-wm-id="' + wmId + '"]')) {
+      const chip = el("div", "trace-worker-msg");
+      chip.dataset.wmId = wmId;
+      chip.textContent = "📨 " + String(obj.content || "引导消息已生效");
+      host.appendChild(chip);
+    }
+    return;
+  }
   // 子任务的停滞 / 续期提醒也是纯 UI 旁路，只在状态区轻提示，不打断分栏渲染
   if (obj.type === "stall_warning" || obj.type === "budget_extended") {
     setTaskStatusSafe(obj.type === "stall_warning"
@@ -6231,6 +6510,17 @@ function handleTaskChunk(obj) {
   } else if (obj.type === "task_start") {
     const i = obj.index;
     const t = obj.task || {};
+    if (obj.tid) {
+      orchTidByIndex[i] = obj.tid;  // orchestrate worker：分栏列 ↔ 黑板任务 id
+      if (orchPanel) {
+        // 统一走 orchSetTask：行已由 orch_wave 建好（dataset.tid 正确），
+        // 这里补执行中状态与指令/依赖全文，弹层才不会缺内容。
+        const patch = { id: obj.tid, status: "running" };
+        if (t.instruction) patch.instruction = t.instruction;
+        if (t.depends_on) patch.depends_on = t.depends_on;
+        orchSetTask(obj.tid, patch);
+      }
+    }
     // 分组依据优先级：① 前端本次执行清单 currentExecTasks[i].group（最可靠，客户端自选分组）；
     // ② 后端 task_start 回显的 group；③ 退化为 i+1（每任务独占一块，绝不串块）。
     // 同一 group 的任务分栏并排展示；不同 group 各成一块（按批次先后出现）。
@@ -6290,6 +6580,10 @@ function handleTaskChunk(obj) {
     taskBubbles[i] = col._body; taskAcc[i] = ""; col._body._msg = aMsg;
     taskStopBtns[i] = col.querySelector(".stop-task");
     taskCols[i] = col;
+    if (col._resultWrap) {  // 执行中展开结果区，实时跟随流式输出
+      col._resultWrap.classList.remove("collapsed");
+      col._resultBtn.textContent = "收起 ▴";
+    }
     scrollToBottom();
   } else if (obj.type === "delta") {
     const i = obj.task_index;
@@ -6331,25 +6625,55 @@ function handleTaskChunk(obj) {
   } else if (obj.type === "task_done") {
     const i = obj.index;
     const b = taskBubbles[i];
+    // orchestrate worker：把终态同步回黑板面板（run_tasks 无 tid，此分支为 no-op）
+    // worker 可能是 done / unfinished（半成品）/ error / aborted，一律按
+    // 服务端真实 status 渲染，旧实现无条件标 done 会谎报完成。
+    const finalStatus = obj.status || (obj.stopped === true ? "aborted" : "done");
+    const abnormal = finalStatus === "error" || finalStatus === "unfinished";
+    const stopped = obj.stopped === true || finalStatus === "aborted";
+    {
+      const _tid = obj.tid || orchTidByIndex[i];
+      if (_tid) orchSetTask(_tid, {
+        status: finalStatus,
+        result: (b && b._msg && b._msg.content) || obj.content || "",
+        error: obj.error || "",
+      });
+    }
     if (b && b._msg) { b._msg.content = obj.content || taskAcc[i] || ""; setBubble(b, b._msg.content); }
+    const colR = taskCols[i];
+    if (colR && colR._resultLabel) {
+      const txt = (b && b._msg && b._msg.content) || "";
+      colR._resultLabel.textContent = "📄 执行结果 · " + txt.length + " 字";
+    }
     const card = taskCards[i];
     if (card) {
       card.classList.remove("running");
-      const stopped = obj.stopped === true;
-      card.classList.add(stopped ? "stopped" : "done");
+      card.classList.add(stopped ? "stopped" : abnormal ? "failed" : "done");
       const st = card.querySelector(".task-status");
-      if (st) { st.textContent = stopped ? "⏸ 已停止" : "✓ 完成"; st.className = "task-status " + (stopped ? "stopped" : "done"); }
+      if (st) {
+        st.textContent = stopped ? "⏸ 已停止"
+          : abnormal ? (ORCH_STATUS_LABEL[finalStatus] || "✗ 失败") : "✓ 完成";
+        st.className = "task-status " + (stopped ? "stopped" : abnormal ? "failed" : "done");
+      }
     }
     // 同步更新分栏列状态
     const col = taskCols[i];
     if (col) {
-      const stopped = obj.stopped === true;
       const truncated = obj.truncated === true;
       col.classList.remove("running");
-      col.classList.add(stopped ? "stopped" : truncated ? "truncated" : "done");
-      const label = stopped ? "⏸ 已停止" : truncated ? "⚠️ 已截断" : "✓ 完成";
-      const cls = stopped ? "stopped" : truncated ? "truncated" : "done";
+      col.classList.add(stopped ? "stopped" : abnormal ? "failed" : truncated ? "truncated" : "done");
+      const label = stopped ? "⏸ 已停止"
+        : abnormal ? (ORCH_STATUS_LABEL[finalStatus] || "✗ 失败")
+        : truncated ? "⚠️ 已截断" : "✓ 完成";
+      const cls = stopped ? "stopped" : abnormal ? "failed" : truncated ? "truncated" : "done";
       if (col._status) { col._status.textContent = label; col._status.className = "task-col-status " + cls; }
+      if (col._resultWrap) {  // 完成后默认收起结果，标题条显示字数
+        const txt = (b && b._msg && b._msg.content) || "";
+        if (col._resultLabel) col._resultLabel.textContent =
+          "📄 执行结果 · " + txt.length + " 字";
+        col._resultWrap.classList.add("collapsed");
+        if (col._resultBtn) col._resultBtn.textContent = "展开 ▾";
+      }
       // 被 max_tokens 截断：给列内加一条可见提示，避免用户误以为输出完整。
       // 服务端默认不做自动续写，由用户发送「继续」显式接续。
       if (truncated && !col.querySelector(".task-trunc-note")) {
@@ -6360,8 +6684,9 @@ function handleTaskChunk(obj) {
     }
     // 该任务完成后移除其专属停止按钮（并行批次里其余任务仍可单独停）
     if (taskStopBtns[i]) { taskStopBtns[i].remove(); delete taskStopBtns[i]; }
-    // 状态行统计（两条路径共用）：完成 / 停止 / 截断分类计数
-    countTaskFinish(i, obj.stopped === true ? "stopped" : "done", obj.truncated === true);
+    // 状态行统计（两条路径共用）：完成 / 停止 / 失败 / 截断分类计数
+    countTaskFinish(i, stopped ? "stopped" : abnormal ? "failed" : "done",
+                    obj.truncated === true);
   } else if (obj.type === "task_continue") {
     // 默认关闭自动续写，正常不会收到；仅服务端把 TASK_MAX_CONTINUE 改回 >0 时生效。
     // 列状态改为“续写中”，让用户知道还在继续
@@ -7361,3 +7686,989 @@ function stopJobsPoll() {
 })();
 
 initApp();
+
+
+// ===================== 多 Agent 编排（orchestrate）黑板面板 =====================
+// 后端 orchestrator.py 推 orch_start / orch_wave / orch_done（父流，见 handleChunk）；
+// worker 子任务复用 task_start / task_done 分栏渲染（带 tid 映射回黑板任务）。
+// 面板实时显示：波次进度、各任务状态与依赖、事件流、最终汇总。
+const ORCH_STATUS_LABEL = {
+  pending: "⏳ 等待", running: "🏃 执行中", done: "✓ 完成",
+  unfinished: "⚠ 半成品", error: "✗ 失败", aborted: "⏸ 已停止",
+};
+// 刷新回放：从一列的工具痕迹里找 orchestrate 调用（tool 结果 JSON 带
+// goal / status / tasks / summary），还原一块只读的编排黑板面板。
+// 面板插在工具卡片之后（.tool-calls 后、结果气泡前），与实时顺序一致。
+function restoreOrchPanelsInCol(col, trace) {
+  if (!col) return;
+  // 重连/切回会话可能重复触发回放：同一列只还原一次，避免面板叠罗汉
+  if (col.querySelector(".orch-restored")) return;
+  // 黑板快照由 orch_done 旁路落进 agent-history 的 orchestration 段
+  // （纯展示、不回喂模型），刷新后用它还原事件流与互发消息。
+  const orch = trace && trace.orchestration;
+  const calls = [];
+  for (const card of col.querySelectorAll(".tool-card")) {
+    const name = card.querySelector(".tool-name");
+    if (!name || name.textContent.indexOf("orchestrate") === -1) continue;
+    const out = card.querySelector(".tool-out");
+    let res = null;
+    try { res = JSON.parse(out ? out.textContent : ""); } catch (e) {
+      // 落盘 tool 结果可能被 compact_result 截断：容错提取 tasks 数组
+      const txt = out ? out.textContent : "";
+      const m = txt.match(/"tasks"\s*:\s*(\[.*?\])\s*[,}\]]/s);
+      if (m) {
+        try {
+          const tasks = JSON.parse(m[1]);
+          const gm = txt.match(/"goal"\s*:\s*"((?:[^"\\]|\\.)*)"/s);
+          if (Array.isArray(tasks) && tasks.length) {
+            res = { goal: gm ? JSON.parse('"' + gm[1] + '"') : "",
+                    status: "done", tasks: tasks };
+          }
+        } catch (e2) { /* 放弃 */ }
+      }
+    }
+    // 回喂模型的 tool_result 只有 ok/waves/status/tasks/summary/note，
+    // 不含 goal；按 res.goal 过滤会让刷新后整块黑板面板消失。
+    if (res && (res.goal || res.status || res.summary || res.waves
+                || Array.isArray(res.tasks))) calls.push(res);
+  }
+  if (!calls.length && !(orch && orch.events)) return;
+  const anchor = col.querySelector(".tool-calls");
+  const bubble = directChild(col, "bubble");
+  const wrap = el("div", "orch-restored");
+  for (const res of (calls.length ? calls : [{}])) {
+    const goalText = (orch && orch.goal) || res.goal || "编排任务";
+    const status = (orch && orch.status) || res.status;
+    const summary = (orch && orch.summary) || res.summary || "";
+    const panel = buildOrchPanel({
+      goal: goalText, max_waves: (orch && orch.waves) || 1, max_workers: 1 });
+    panel.classList.add("orch-restored-panel");
+    const card = panel.querySelector(".orch-card");
+    const st = panel.querySelector(".tool-state");
+    const done = status === "done";
+    if (st) {
+      st.textContent = done ? "✓ 完成" : (status === "aborted" ? "⏸ 已停止" : "⚠ 波次用尽");
+      st.className = "tool-state " + (done ? "done" : "failed");
+    }
+    if (card) {
+      card.open = false;  // 回放默认收起，点开可看
+      const goal = card.querySelector(".orch-goal");
+      if (goal) goal.textContent = "回放 · " + String(goalText);
+      const wave = panel.querySelector(".orch-wave");
+      if (wave) wave.textContent = "（刷新回放：以下为落盘黑板快照）";
+      const tasks = panel.querySelector(".orch-tasks");
+      if (tasks) for (const t of (res.tasks || [])) orchSetTaskInto(tasks, t);
+      const evs = panel.querySelector(".orch-events");
+      if (evs) {
+        while (evs.firstChild) evs.removeChild(evs.firstChild);
+        const evList = orch && Array.isArray(orch.events) ? orch.events : [];
+        if (evList.length) {
+          // 复用实时渲染（含 worker-msg 的 A → B 气泡），回放与实时一致
+          for (const e of evList) orchAppendEventInto(panel, e.agent, e.kind, e.detail);
+        } else {
+          const row = el("div", "orch-event orch-ev-file");
+          row.textContent = "worker 执行明细见下方分栏；完整黑板文件见会话落盘记录";
+          evs.appendChild(row);
+        }
+        if (orch && orch.bb_path) {
+          const row = el("div", "orch-event orch-ev-file");
+          row.textContent = "黑板落盘：" + String(orch.bb_path);
+          evs.appendChild(row);
+        }
+      }
+      const bbBox = panel.querySelector(".orch-bb-box");
+      const bbData = orch && orch.blackboard;
+      if (bbBox && bbData && Object.keys(bbData).length) {
+        const bbList = bbBox.querySelector(".orch-bb-list");
+        while (bbList.firstChild) bbList.removeChild(bbList.firstChild);
+        for (const k of Object.keys(bbData)) {
+          const item = el("div", "orch-bb-item");
+          item.appendChild(el("div", "orch-bb-key", k));
+          item.appendChild(el("div", "orch-bb-val", String(bbData[k])));
+          bbList.appendChild(item);
+        }
+        bbBox.classList.add("show");
+      }
+      const box = panel.querySelector(".orch-summary-box");
+      if (box && summary) {
+        box.classList.add("show");
+        const head = box.querySelector(".orch-sum-head");
+        const body = box.querySelector(".orch-sum-body");
+        const btn = box.querySelector(".orch-sum-toggle");
+        if (head) head.querySelector("span").textContent =
+          "编排结论 · " + String(summary).length + " 字";
+        if (body) body.textContent = String(summary);
+        if (btn) btn.textContent = "展开";
+      }
+    }
+    wrap.appendChild(panel);
+  }
+  if (anchor) anchor.after(wrap);
+  else if (bubble) col.insertBefore(wrap, bubble);
+  else col.appendChild(wrap);
+}
+// 黑板任务行统一构建：行上挂 _task 数据，点击打开详情弹层
+function orchTaskRow(t) {
+  const row = el("div", "orch-task orch-st-" + (t.status || "pending"));
+  row.dataset.tid = t.id;
+  row.appendChild(el("span", "orch-task-badge", ORCH_STATUS_LABEL[t.status || "pending"] || t.status));
+  row.appendChild(el("span", "orch-task-title", t.title || t.id));
+  const deps = t.depends_on || [];
+  if (deps.length) row.appendChild(el("span", "orch-task-deps", "依赖 " + deps.join(", ")));
+  row._task = Object.assign({ id: t.id }, t);
+  row.title = "点击查看该 agent 的任务详情";
+  row.addEventListener("click", () => openTaskModal({
+    title: row._task.title || row._task.id,
+    status: (ORCH_STATUS_LABEL[row._task.status] || row._task.status || "") +
+      (row._task.status === "done" ? " ✓" : row._task.status === "error" ? " ✗" : ""),
+    instruction: row._task.instruction || "",
+    content: row._task.result || row._task.error ||
+      (row._task.status === "unfinished"
+        ? "该 worker 未形成结论（只有思考占位或输出被截断），需重做。" : ""),
+    deps: row._task.depends_on || [],
+  }));
+  return row;
+}
+// 回放专用：直接向任务列表塞一条（不走 orchPanel 全局状态）
+function orchSetTaskInto(list, t) {
+  list.appendChild(orchTaskRow(t));
+}
+function buildOrchPanel(obj) {
+  const panel = el("div", "msg orch-panel");
+  panel.dataset.group = "orch";
+  panel.appendChild(el("div", "avatar", "🎛"));
+  const col = el("div", "col");
+  col.style.flex = "1";
+  const card = el("details", "orch-card");
+  card.open = true;
+  const sum = el("summary", "orch-summary");
+  sum.appendChild(el("span", "tool-name", "🎛 orchestrate 编排黑板"));
+  sum.appendChild(el("span", "tool-state running", "进行中…"));
+  sum.appendChild(el("span", "orch-goal", String(obj.goal || "")));
+  card.appendChild(sum);
+  const body = el("div", "orch-body");
+  body.appendChild(el("div", "orch-wave",
+    "波次 0 / " + (obj.max_waves || 5) + " · 每波最多 " + (obj.max_workers || 4) + " 个 worker"));
+  body.appendChild(el("div", "orch-tasks"));
+  const evTitle = el("div", "orch-ev-title");
+  evTitle.appendChild(el("span", "orch-ev-title-text", "事件流"));
+  const evToggle = el("button", "orch-ev-toggle", "收起");
+  evToggle.type = "button";
+  evToggle.addEventListener("click", (e) => {
+    e.stopPropagation();
+    const box = evTitle.nextElementSibling;
+    const collapsed = box.classList.toggle("collapsed");
+    evToggle.textContent = collapsed ? "展开" : "收起";
+  });
+  evTitle.appendChild(evToggle);
+  body.appendChild(evTitle);
+  body.appendChild(el("div", "orch-events"));
+  const sumBox = el("div", "orch-summary-box");
+  sumBox.appendChild(el("div", "orch-sum-head"));
+  const sumTitle = el("span", null, "编排结论");
+  const sumBtn = el("button", "orch-sum-toggle", "展开");
+  sumBtn.type = "button";
+  sumBtn.addEventListener("click", (e) => {
+    e.stopPropagation();
+    const b = sumBox.querySelector(".orch-sum-body");
+    const collapsed = b.classList.toggle("show");
+    sumBtn.textContent = collapsed ? "收起" : "展开";
+  });
+  sumBox.querySelector(".orch-sum-head").appendChild(sumTitle);
+  sumBox.querySelector(".orch-sum-head").appendChild(sumBtn);
+  sumBox.appendChild(el("div", "orch-sum-body"));
+  body.appendChild(sumBox);
+  const bbBox = el("div", "orch-bb-box");
+  bbBox.appendChild(el("div", "orch-bb-head", "📋 黑板数据（worker 写入的键值 + 互发消息）"));
+  bbBox.appendChild(el("div", "orch-bb-list"));
+  body.appendChild(bbBox);
+  card.appendChild(body);
+  col.appendChild(card);
+  panel.appendChild(col);
+  panel._maxWaves = obj.max_waves || 5;
+  return panel;
+}
+function placeOrchPanel(panel, bubble) {
+  // 与分栏块同一条「过程区」路径：挂在父气泡行的 .col 内、工具卡片之后、汇总气泡之前
+  const holder = taskGroupHolder;
+  if (holder) {
+    holder.insertBefore(panel, holder.firstChild);
+  } else {
+    const col = bubble && bubble.parentElement;
+    const parentRow = bubble && bubble.closest(".msg");
+    if (col) {
+      col.insertBefore(panel, bubble);
+    } else {
+      logEl.appendChild(panel);
+      if (parentRow) logEl.appendChild(parentRow);
+    }
+  }
+  scrollToBottom();
+}
+function orchSetTask(tid, t) {
+  if (!orchPanel) return;
+  const list = orchPanel.querySelector(".orch-tasks");
+  if (!list) return;
+  let row = null;
+  for (const r of list.children) { if (r.dataset.tid === tid) { row = r; break; } }
+  if (!row) {
+    // 必须补 id：orchTaskRow 用 t.id 写 dataset.tid，缺了会变成
+    // "undefined"，后续 task_start / task_done 按 tid 找不到行就再插一条，
+    // 每个任务出现「⏳ 等待」+「✓ 完成」两行（CDP 实测 3 任务 6 行）。
+    row = orchTaskRow(Object.assign({ id: tid }, t));
+    list.appendChild(row);
+  } else if (row._task) {
+    Object.assign(row._task, t);  // 弹层详情随事件更新（instruction / result 等）
+  }
+  if (t.title) row.querySelector(".orch-task-title").textContent = t.title;
+  const status = t.status || "pending";
+  row.className = "orch-task orch-st-" + status;
+  row.querySelector(".orch-task-badge").textContent = ORCH_STATUS_LABEL[status] || status;
+  const deps = t.depends_on || [];
+  let d = row.querySelector(".orch-task-deps");
+  if (deps.length) {
+    if (!d) { d = el("span", "orch-task-deps", ""); row.appendChild(d); }
+    d.textContent = "依赖 " + deps.join(", ");
+  } else if (d) { d.remove(); }
+}
+function orchAppendEventInto(panel, agent, kind, detail) {
+  if (!panel) return;
+  const box = panel.querySelector(".orch-events");
+  if (!box) return;
+  const raw = String(detail || "");
+  const isMsg = kind === "worker-msg" && /^worker:/.test(String(agent || ""));
+  const row = el("div", "orch-event orch-ev-" + kind + (isMsg ? " orch-ev-msg" : ""));
+  // 收尾全量回放按 (agent, kind, detail) 去重追加，不清空实时流
+  row.dataset.key = [agent, kind, raw].join("|");
+  if (isMsg) {
+    // 互发消息渲染成 A → B 气泡：detail 形如「→ t2（排队待启动）：内容」。
+    // 只做字符串解析，不引入 innerHTML；解析失败时完整原文兜底显示。
+    const m = raw.match(/^→\s*([^：:]+?)\s*[：:]\s*([\s\S]*)$/);
+    const to = m ? m[1].replace(/（[^）]*）/g, "").trim() : "";
+    row.appendChild(el("span", "orch-msg-from",
+      String(agent).replace(/^worker:/, "") || "?"));
+    row.appendChild(el("span", "orch-msg-arrow", "→"));
+    row.appendChild(el("span", "orch-msg-to", to || "?"));
+    if (/排队待启动/.test(raw)) {
+      row.appendChild(el("span", "orch-msg-tag", "待投递"));
+    }
+    row.appendChild(el("span", "orch-ev-detail", m ? m[2] : raw));
+  } else {
+    const who = agent === "supervisor" ? "🧠 编排者"
+      : "👷 " + String(agent || "").replace(/^worker:/, "");
+    row.appendChild(el("span", "orch-ev-who", who));
+    row.appendChild(el("span", "orch-ev-kind", kind));
+    row.appendChild(el("span", "orch-ev-detail", raw));
+  }
+  box.appendChild(row);
+  while (box.children.length > 200) box.removeChild(box.firstChild);
+  // 只让事件流自身滚到底，不拽整个会话流（避免每次事件都抢滚动位置）
+  if (!box.classList.contains("collapsed")) box.scrollTop = box.scrollHeight;
+}
+function orchAppendEvent(agent, kind, detail) {
+  orchAppendEventInto(orchPanel, agent, kind, detail);
+}
+function orchSetWave(wave, note) {
+  if (!orchPanel) return;
+  const w = orchPanel.querySelector(".orch-wave");
+  if (w) w.textContent = "波次 " + wave + " / " + orchPanel._maxWaves
+    + (note ? " · " + note : "");
+}
+// ---------- 任务详情弹层（master-detail 交互的核心） ----------
+// run_tasks 分栏列头 / orchestrate 黑板任务行 点击后都走这里：
+// 指令全文 + 执行结果 + 依赖 + 保存/纳入上下文，列表区只留紧凑行。
+let taskModalEl = null;
+function openTaskModal(opts) {
+  closeTaskModal();
+  const ov = el("div", "task-modal-ov");
+  const box = el("div", "task-modal");
+  const head = el("div", "task-modal-head");
+  const title = el("span", "task-modal-title", opts.title || "任务");
+  head.appendChild(title);
+  if (opts.status) head.appendChild(el("span", "task-modal-status", opts.status));
+  const x = el("button", "task-modal-x", "✕");
+  x.type = "button";
+  x.addEventListener("click", closeTaskModal);
+  head.appendChild(x);
+  box.appendChild(head);
+  const body = el("div", "task-modal-body");
+  const mk = (label, text, cls) => {
+    if (!text) return;
+    const sec = el("div", "task-modal-sec" + (cls ? " " + cls : ""));
+    sec.appendChild(el("div", "task-modal-sec-label", label));
+    sec.appendChild(el("div", "task-modal-sec-body", text));
+    body.appendChild(sec);
+  };
+  mk("📋 指令", opts.instruction || "");
+  if (opts.deps && opts.deps.length) mk("🔗 依赖", opts.deps.join(", "));
+  mk("📄 执行结果", opts.content || "");
+  if (body.children.length === 0) body.appendChild(el("div", "task-modal-empty", "暂无详情"));
+  const acts = el("div", "task-modal-actions");
+  if (opts.content) {
+    const sb = el("button", "mini", "⤓ 保存结果");
+    sb.addEventListener("click", () => saveProduct(opts.content, "产物_" + tsName() + ".md"));
+    acts.appendChild(sb);
+    acts.appendChild(includeToggle({ content: opts.content }));
+  }
+  box.appendChild(body);
+  if (acts.children.length) box.appendChild(acts);
+  ov.appendChild(box);
+  ov.addEventListener("click", (e) => { if (e.target === ov) closeTaskModal(); });
+  document.body.appendChild(ov);
+  taskModalEl = ov;
+}
+function closeTaskModal() {
+  if (taskModalEl) { taskModalEl.remove(); taskModalEl = null; }
+}
+
+function handleOrchStart(obj, bubble) {
+  orchPanel = null;
+  orchTidByIndex = {};
+  orchPanel = buildOrchPanel(obj);
+  placeOrchPanel(orchPanel, bubble);
+  // 用户手动开合过卡片后，不再自动开合（尊重手动状态）
+  const card = orchPanel.querySelector(".orch-card");
+  card.addEventListener("toggle", () => { orchPanel._userToggled = true; });
+}
+function handleOrchWave(obj) {
+  if (!orchPanel) return;
+  if (obj.action === "plan") {
+    orchSetWave(obj.wave, obj.note);
+    const ds = obj.dispatch || [];
+    ds.forEach(d => orchSetTask(d.id, {
+      id: d.id, title: d.title,
+      instruction: d.instruction || "", depends_on: d.depends_on || [],
+      status: "pending", queued: !!d.queued,
+    }));
+    orchAppendEvent("supervisor", "plan",
+      ds.length ? "派出 " + ds.map(d => d.id).join(", ")
+        + (obj.note ? "（" + obj.note + "）" : "")
+        : (obj.note || "无可派任务"));
+  } else if (obj.action === "finish") {
+    orchSetWave(obj.wave, "收尾");
+    orchAppendEvent("supervisor", "finish", obj.summary || "");
+  }
+}
+function handleOrchEvent(obj) {
+  // 后端 Blackboard.event() 旁路推送：worker 启动/完成/写黑板/互发消息
+  orchAppendEvent(obj.agent, obj.kind, obj.detail);
+}
+function handleOrchDone(obj) {
+  if (!orchPanel) return;
+  const st = orchPanel.querySelector(".tool-state");
+  if (st) {
+    const done = obj.status === "done";
+    st.textContent = done ? "✓ 完成" : (obj.status === "aborted" ? "⏸ 已停止" : "⚠ 波次用尽");
+    st.className = "tool-state " + (done ? "done" : "failed");
+  }
+  const box = orchPanel.querySelector(".orch-summary-box");
+  if (box) {
+    box.classList.add("show");
+    const head = box.querySelector(".orch-sum-head");
+    const body = box.querySelector(".orch-sum-body");
+    const btn = box.querySelector(".orch-sum-toggle");
+    if (head) head.querySelector("span").textContent =
+      "编排结论 · " + String(obj.summary || "").length + " 字";
+    if (body) body.textContent = String(obj.summary || "");
+    if (btn) btn.textContent = "展开";  // 默认收起，点「展开」查看全文
+  }
+  const evs = orchPanel.querySelector(".orch-events");
+  // 收尾：以落盘黑板事件流为准补齐缺失行。旧实现 innerHTML="" 清空后
+  // 重放，会把 SSE 实时推到但没落盘的事件（含文件行）一并抹掉；改为按
+  // (agent, kind, detail) 去重增量追加，实时流与落盘流取并集。
+  if (evs && Array.isArray(obj.events) && obj.events.length) {
+    const seen = new Set(Array.from(evs.querySelectorAll(".orch-event"))
+      .map(r => r.dataset.key || ""));
+    for (const e of obj.events) {
+      const key = [e.agent, e.kind, String(e.detail || "")].join("|");
+      if (seen.has(key)) continue;
+      seen.add(key);
+      orchAppendEventInto(orchPanel, e.agent, e.kind, e.detail);
+    }
+  }
+  if (evs && obj.bb_path) {
+    const row = el("div", "orch-event orch-ev-file");
+    row.textContent = "黑板落盘：" + obj.bb_path;
+    evs.appendChild(row);
+  }
+  // 黑板数据段：worker 用 bb_write 写的键值 + agent-communications（互发消息）
+  if (obj.blackboard && Object.keys(obj.blackboard).length) {
+    const bbBox = orchPanel.querySelector(".orch-bb-box");
+    if (bbBox) {
+      const list = bbBox.querySelector(".orch-bb-list");
+      while (list.firstChild) list.removeChild(list.firstChild);
+      for (const k of Object.keys(obj.blackboard)) {
+        const item = el("div", "orch-bb-item");
+        item.appendChild(el("div", "orch-bb-key", k));
+        item.appendChild(el("div", "orch-bb-val", String(obj.blackboard[k])));
+        list.appendChild(item);
+      }
+      bbBox.classList.add("show");
+    }
+  }
+  const card = orchPanel.querySelector(".orch-card");
+  if (card && !orchPanel._userToggled) card.open = false;  // 收尾后默认收起（手动开合过则保持）
+  scrollToBottom();
+}
+
+
+// ===================== 语音：输入（ASR）/ 输出（TTS） =====================
+// 设计（2026-11-28 重构）：
+//   · 采集走 AudioWorklet（16k 直采，不占主线程）；不支持时回退 ScriptProcessor，
+//     两种路径都经 0 增益节点连到 destination，绝不把麦克风声音回放出去。
+//   · 前端 VAD 自动断句，逐段 POST /api/asr，文本按请求顺序追加进输入框
+//     （边说边出字），不再等整段录完才识别；服务端再用 Silero VAD 精切。
+//   · 朗读走 /api/tts stream=1 的分帧流，Web Audio 队列逐句播放，首句到即出声。
+//   · 同一时刻只有一路朗读；停止 / 切消息时按钮状态与 AudioContext 统一复位。
+
+// ---------- 语音纯函数（scripts/test_ui_voice.js 抽取这一段做 Node 自测） ----------
+const MIC_SR = 16000;
+const VOICE_MAX_SEC = 180;
+const VOICE_SEG_CLOSE_MS = 900;
+const VOICE_SEG_MAX_MS = 20000;
+const VOICE_ERR_MAGIC = 0xFFFFFFFF;
+
+// 朗读前清洗：代码块 / 图片 / 链接 / URL / emoji / markdown 标记都不该被念出来
+function cleanSpeechText(src) {
+  let t = String(src == null ? "" : src);
+  t = t.replace(/```[\s\S]*?```/g, " ");
+  t = t.replace(/`([^`]*)`/g, "$1");
+  t = t.replace(/!\[[^\]]*\]\([^)]*\)/g, " ");
+  t = t.replace(/\[([^\]]*)\]\([^)]*\)/g, "$1");
+  t = t.replace(/<[^>]{1,200}>/g, " ");
+  t = t.replace(/https?:\/\/\S+|www\.\S+/gi, " ");
+  t = t.replace(/[\u{1F000}-\u{1FAFF}\u2600-\u27BF\uFE0F]/gu, "");
+  t = t.replace(/^\s{0,3}#{1,6}\s*/gm, "");
+  t = t.replace(/^\s{0,3}>\s*/gm, "");
+  t = t.replace(/\*\*|__/g, "");
+  t = t.replace(/[`*_~|]/g, " ");
+  t = t.replace(/^\s*[-+•]\s+/gm, "");
+  t = t.replace(/\s+/g, " ");
+  return t.trim();
+}
+
+// 浏览器采样率（44.1k/48k）→ 16k Int16：盒式平均先低通抗混叠，再取点
+function downsampleTo16k(buf, inRate) {
+  const rate = inRate == null ? MIC_SR : Number(inRate);
+  if (!Number.isFinite(rate) || !(rate > 0)) return new Int16Array(0);
+  const ratio = rate / MIC_SR;
+  const outLen = Math.floor(buf.length / ratio);
+  const out = new Int16Array(outLen);
+  const half = Math.max(1, Math.floor(ratio / 2));
+  for (let i = 0; i < outLen; i++) {
+    const c = i * ratio;
+    const i0 = Math.floor(c);
+    let sum = 0, n = 0;
+    for (let k = -half; k <= half; k++) {
+      const j = i0 + k;
+      if (j >= 0 && j < buf.length) { sum += buf[j]; n++; }
+    }
+    const v = n ? sum / n : 0;
+    out[i] = Math.max(-32768, Math.min(32767, Math.round(v * 32767)));
+  }
+  return out;
+}
+
+// Int16 PCM 的 RMS（归一化到 0~1）；隔点采样，够做 VAD 且省 CPU
+function voiceRms(ints) {
+  if (!ints || !ints.length) return 0;
+  let sum = 0, n = 0;
+  for (let i = 0; i < ints.length; i += 2) {
+    const v = ints[i] / 32768;
+    sum += v * v; n++;
+  }
+  return n ? Math.sqrt(sum / n) : 0;
+}
+
+// 一帧音频后的 VAD 状态推进（纯函数，返回新状态 + 是否起段 / 是否封段）
+function voiceVadStep(state, rms, dtMs, floor) {
+  const open = Math.max(0.006, Math.min(0.08, (floor || 0) * 3));
+  const close = open * 0.6;
+  const s = {
+    speaking: !!state.speaking,
+    silenceMs: state.silenceMs || 0,
+    segMs: state.segMs || 0,
+    floor: state.floor || 0,
+  };
+  let start = false, cut = false;
+  if (!s.speaking) {
+    if (rms > open) {
+      s.speaking = true; s.segMs = 0; s.silenceMs = 0; start = true;
+    }
+  } else {
+    s.segMs += dtMs;
+    if (rms > close) s.silenceMs = 0;
+    else s.silenceMs += dtMs;
+    if (s.silenceMs >= VOICE_SEG_CLOSE_MS || s.segMs >= VOICE_SEG_MAX_MS) {
+      cut = true;
+      s.speaking = false; s.silenceMs = 0; s.segMs = 0;
+    }
+  }
+  return { state: s, start: start, cut: cut };
+}
+
+// 解析 /api/tts 分帧流： [u32 长度][完整 WAV] ... ；0xFFFFFFFF = 错误帧
+function parseVoiceFrames(chunk, rest) {
+  const add = chunk instanceof Uint8Array ? chunk : new Uint8Array(chunk || []);
+  const prev = rest instanceof Uint8Array ? rest : new Uint8Array(rest || []);
+  let buf = add;
+  if (prev.length) {
+    buf = new Uint8Array(prev.length + add.length);
+    buf.set(prev, 0);
+    buf.set(add, prev.length);
+  }
+  const u32 = (b, p) => ((b[p] * 0x1000000) + (b[p + 1] << 16)
+    + (b[p + 2] << 8) + b[p + 3]) >>> 0;
+  const frames = [];
+  let off = 0, error = "";
+  while (buf.length - off >= 4) {
+    const len = u32(buf, off);
+    if (len === VOICE_ERR_MAGIC) {
+      if (buf.length - off < 8) break;
+      const elen = u32(buf, off + 4);
+      if (buf.length - off < 8 + elen) break;
+      let msg = "";
+      try {
+        const raw = buf.subarray(off + 8, off + 8 + elen);
+        msg = JSON.parse(new TextDecoder().decode(raw)).error || "";
+      } catch (e) { /* 错误帧解析不出来就给通用文案 */ }
+      error = msg || "服务端合成失败";
+      off += 8 + elen;
+      break;
+    }
+    if (len <= 0 || len > 20 * 1024 * 1024) {
+      error = "音频帧长度非法"; off = buf.length; break;
+    }
+    if (buf.length - off < 4 + len) break;   // 等下一批字节
+    frames.push(buf.slice(off + 4, off + 4 + len));
+    off += 4 + len;
+  }
+  return { frames: frames, rest: buf.slice(off), error: error };
+}
+
+function formatVoiceClock(sec) {
+  const s = Math.max(0, Math.floor(Number(sec) || 0));
+  return String(Math.floor(s / 60)).padStart(2, "0")
+    + ":" + String(s % 60).padStart(2, "0");
+}
+// ---------- 语音纯函数结束 ----------
+
+const _voice = {
+  sid: 0, speed: 1.0, engine: "auto", edgeVoice: "",
+  ready: false, loading: false,
+  recording: false, stream: null, ctx: null, srcNode: null, node: null, mute: null,
+  startedAt: 0, hudTimer: null, level: 0,
+  preRoll: [], seg: [], vad: null, noiseFrames: 0, noiseSum: 0,
+  asrQueue: Promise.resolve(), pending: 0, done: 0, hadText: false,
+  play: null, cache: new Map(), token: 0,
+};
+window.__voiceEnabled = false;
+
+async function loadVoiceState(attempt) {
+  attempt = attempt || 0;
+  try {
+    const r = await fetch("/api/voice", { cache: "no-store" });
+    const d = await r.json();
+    window.__voiceEnabled = !!d.enabled;
+    _voice.ready = !!d.ready;
+    _voice.loading = !!d.loading;
+    if (Number.isFinite(Number(d.tts_sid))) _voice.sid = Number(d.tts_sid);
+    if (Number.isFinite(Number(d.tts_speed))) _voice.speed = Number(d.tts_speed) || 1.0;
+    _voice.engine = d.tts_engine || "auto";
+    _voice.edgeVoice = d.tts_edge_voice || "";
+    syncVoiceButtons();
+    if (d.loading && attempt < 20) {
+      setTimeout(() => loadVoiceState(attempt + 1), 1500);  // 预热完成后刷新提示
+    }
+  } catch (e) {
+    if (attempt < 2) setTimeout(() => loadVoiceState(attempt + 1), 1200);
+  }
+}
+
+function syncVoiceButtons() {
+  const mic = document.getElementById("micBtn");
+  if (mic) mic.style.display = window.__voiceEnabled ? "" : "none";
+  const title = (_voice.loading && !_voice.ready)
+    ? "语音模型加载中，首次朗读可能稍慢；再点一次停止"
+    : "朗读这条回复（流式合成；再点一次停止）";
+  document.querySelectorAll(".tts-btn").forEach((b) => {
+    b.style.display = window.__voiceEnabled ? "" : "none";
+    if (!_voice.play || _voice.play.btn !== b) b.title = title;
+  });
+}
+loadVoiceState();
+
+// --------------------------- 录音 / 识别 ---------------------------
+function toggleMic() {
+  if (_voice.recording) stopMic();
+  else startMic();
+}
+
+async function startMic() {
+  const btn = document.getElementById("micBtn");
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+    toast("语音输入需要 https 或 localhost 打开页面（当前不是安全上下文）");
+    return;
+  }
+  let stream = null;
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({
+      audio: {
+        channelCount: 1, echoCancellation: true,
+        noiseSuppression: true, autoGainControl: true,
+      },
+    });
+  } catch (e) {
+    toast("无法打开麦克风：" + (e && e.message ? e.message : e));
+    return;
+  }
+  const AC = window.AudioContext || window.webkitAudioContext;
+  let ctx = null;
+  try { ctx = new AC({ sampleRate: MIC_SR, latencyHint: "interactive" }); }
+  catch (e) { try { ctx = new AC(); } catch (e2) { /* 无音频设备 */ } }
+  if (!ctx) {
+    toast("无法创建音频上下文");
+    stream.getTracks().forEach((t) => t.stop());
+    return;
+  }
+  try { await ctx.resume(); } catch (e) { /* 某些浏览器需用户手势，点击已满足 */ }
+
+  _voice.stream = stream;
+  _voice.ctx = ctx;
+  _voice.recording = true;
+  _voice.startedAt = Date.now();
+  _voice.preRoll = []; _voice.seg = []; _voice.level = 0;
+  _voice.pending = 0; _voice.done = 0; _voice.hadText = false;
+  _voice.noiseFrames = 0; _voice.noiseSum = 0;
+  _voice.vad = { speaking: false, silenceMs: 0, segMs: 0, floor: 0 };
+
+  let worklet = false;
+  if (ctx.sampleRate === MIC_SR && ctx.audioWorklet) {
+    try {
+      await ctx.audioWorklet.addModule("/voice-worklet.js");
+      const node = new AudioWorkletNode(ctx, "dsone-pcm16", {
+        numberOfInputs: 1, numberOfOutputs: 1, outputChannelCount: [1],
+        processorOptions: { frameSize: 1024 },
+      });
+      node.port.onmessage = (e) => onPcmFrame(new Int16Array(e.data));
+      _voice.node = node;
+      worklet = true;
+    } catch (e) { worklet = false; }  // 回退到 ScriptProcessor
+  }
+  try {
+    _voice.srcNode = ctx.createMediaStreamSource(stream);
+    if (!worklet) {
+      const node = ctx.createScriptProcessor(4096, 1, 1);
+      node.onaudioprocess = (e) => onPcmFrame(downsampleTo16k(
+        e.inputBuffer.getChannelData(0), e.inputBuffer.sampleRate));
+      _voice.node = node;
+    }
+    // AudioWorklet / ScriptProcessor 都必须连到 destination 才会被驱动；
+    // 中间接 0 增益节点，避免把麦克风原声回放进扬声器造成回声。
+    const mute = ctx.createGain();
+    mute.gain.value = 0;
+    _voice.mute = mute;
+    _voice.srcNode.connect(_voice.node);
+    _voice.node.connect(mute);
+    mute.connect(ctx.destination);
+  } catch (e) {
+    toast("录音初始化失败：" + (e.message || e));
+    stopMic(true);
+    return;
+  }
+  if (btn) {
+    btn.classList.add("rec");
+    btn.textContent = "⏹";
+    btn.title = "录音中，停顿自动出字，再点一下停止并识别剩余内容";
+  }
+  _updateVoiceHud();
+  _voice.hudTimer = setInterval(_updateVoiceHud, 120);
+}
+
+function onPcmFrame(ints) {
+  if (!_voice.recording || !ints || !ints.length) return;
+  const dtMs = ints.length / MIC_SR * 1000;
+  const rms = voiceRms(ints);
+  _voice.level = rms;
+  // 开头 8 帧估计环境噪声底，之后固定（避免把说话声算进噪声里）
+  if (_voice.noiseFrames < 8) {
+    _voice.noiseSum += rms;
+    _voice.noiseFrames++;
+    _voice.vad.floor = _voice.noiseSum / _voice.noiseFrames;
+  }
+  const wasSpeaking = _voice.vad.speaking;
+  const step = voiceVadStep(_voice.vad, rms, dtMs, _voice.vad.floor);
+  _voice.vad = step.state;
+  if (!step.state.speaking && !wasSpeaking) {
+    // 未说话：保留最近约 0.35s 前置音频，起段时并进去，防丢首字
+    _voice.preRoll.push(ints);
+    let n = 0;
+    _voice.preRoll.forEach((c) => (n += c.length));
+    while (_voice.preRoll.length > 1
+           && n - _voice.preRoll[0].length > MIC_SR * 0.35) {
+      n -= _voice.preRoll.shift().length;
+    }
+  } else {
+    if (step.start) {
+      _voice.seg = _voice.preRoll.slice();
+      _voice.preRoll = [];
+    }
+    _voice.seg.push(ints);
+    if (step.cut) flushVoiceSegment();
+  }
+  if (Date.now() - _voice.startedAt >= VOICE_MAX_SEC * 1000) {
+    toast("已到 " + VOICE_MAX_SEC + " 秒上限，自动停止录音");
+    stopMic();
+  }
+}
+
+function flushVoiceSegment() {
+  const chunks = _voice.seg;
+  _voice.seg = [];
+  if (!chunks || !chunks.length) return;
+  let total = 0;
+  chunks.forEach((c) => (total += c.length));
+  if (total < MIC_SR * 0.30) return;   // 太短，多半是咳嗽 / 键盘声
+  const pcm = new Int16Array(total);
+  let off = 0;
+  for (const c of chunks) { pcm.set(c, off); off += c.length; }
+  _voice.pending++;
+  _updateVoiceHud();
+  // 串行提交：多段识别结果必须按说话顺序进输入框
+  _voice.asrQueue = _voice.asrQueue
+    .then(() => asrSegment(pcm.buffer))
+    .catch((e) => toast("识别失败：" + (e && e.message ? e.message : e)))
+    .finally(() => {
+      _voice.pending = Math.max(0, _voice.pending - 1);
+      _voice.done++;
+      _updateVoiceHud();
+    });
+}
+
+async function asrSegment(buffer) {
+  const r = await fetch("/api/asr", {
+    method: "POST",
+    headers: { "Content-Type": "application/octet-stream" },
+    body: buffer,
+  });
+  const d = await r.json().catch(() => ({}));
+  if (!r.ok || !d.ok) throw new Error(d.error || ("HTTP " + r.status));
+  if (d.text) {
+    _voice.hadText = true;
+    const input = document.getElementById("input");
+    if (input) {
+      const sep = input.value && /[A-Za-z0-9]$/.test(input.value)
+        && /^[A-Za-z0-9]/.test(d.text) ? " " : "";
+      input.value += sep + d.text;
+      if (typeof autoGrow === "function") autoGrow(input);
+    }
+  }
+}
+
+function stopMic(silent) {
+  const btn = document.getElementById("micBtn");
+  const wasRecording = _voice.recording;
+  _voice.recording = false;
+  if (_voice.hudTimer) { clearInterval(_voice.hudTimer); _voice.hudTimer = null; }
+  try { _voice.node && _voice.node.disconnect(); } catch (e) {}
+  try { _voice.srcNode && _voice.srcNode.disconnect(); } catch (e) {}
+  try { _voice.mute && _voice.mute.disconnect(); } catch (e) {}
+  if (_voice.node && _voice.node.port) {
+    try { _voice.node.port.onmessage = null; } catch (e) {}
+  }
+  try { _voice.ctx && _voice.ctx.close(); } catch (e) {}
+  if (_voice.stream) _voice.stream.getTracks().forEach((t) => t.stop());
+  _voice.node = _voice.srcNode = _voice.mute = _voice.ctx = _voice.stream = null;
+  if (btn) {
+    btn.classList.remove("rec");
+    btn.textContent = "🎤";
+    btn.title = "语音输入：点一下开始，停顿自动出字，再点一下停止（结果填入输入框）";
+  }
+  if (!wasRecording) return;
+  if (_voice.seg.length) flushVoiceSegment();   // 收尾：最后一段还没等到静音
+  _voice.preRoll = [];
+  _updateVoiceHud();
+  _voice.asrQueue.then(() => {
+    if (_voice.recording) return;             // 用户又开了新一轮
+    if (!silent && !_voice.hadText) toast("未识别到语音内容");
+    setTimeout(() => { if (!_voice.recording) _updateVoiceHud(); }, 900);
+  });
+}
+
+function _updateVoiceHud() {
+  const hud = document.getElementById("voiceHud");
+  if (!hud) return;
+  const active = _voice.recording || _voice.pending > 0;
+  hud.style.display = active ? "flex" : "none";
+  if (!active) return;
+  const sec = Math.floor((Date.now() - _voice.startedAt) / 1000);
+  const txt = document.getElementById("voiceHudText");
+  if (txt) {
+    txt.textContent = _voice.recording
+      ? "录音 " + formatVoiceClock(sec) + " · 已送出 "
+        + (_voice.done + _voice.pending) + " 段"
+        + (_voice.pending ? " · 识别中 " + _voice.pending : "")
+      : "识别中 " + _voice.pending + " 段 · 已出字 " + _voice.done + " 段";
+  }
+  const bar = document.getElementById("voiceLevelBar");
+  if (bar) bar.style.width = Math.min(100, Math.round(_voice.level / 0.12 * 100)) + "%";
+}
+
+const _micBtn = document.getElementById("micBtn");
+if (_micBtn) _micBtn.addEventListener("click", toggleMic);
+const _voiceHudStop = document.getElementById("voiceHudStop");
+if (_voiceHudStop) _voiceHudStop.addEventListener("click", () => stopMic());
+
+// --------------------------- 朗读 / 播放 ---------------------------
+function _resetSpeechButton(btn) {
+  if (!btn) return;
+  btn.textContent = "🔊 朗读";
+  btn.title = "朗读这条回复（流式合成；再点一次停止）";
+}
+
+function stopSpeech() {
+  const play = _voice.play;
+  if (!play) return;
+  play.done = true;
+  if (play.timer) clearTimeout(play.timer);
+  try { play.abort && play.abort.abort(); } catch (e) {}
+  (play.sources || []).forEach((s) => { try { s.stop(); } catch (e) {} });
+  try { play.ctx && play.ctx.close(); } catch (e) {}
+  _resetSpeechButton(play.btn);
+  if (_voice.play === play) _voice.play = null;
+}
+
+function finishSpeech(play) {
+  if (!play || play.done) return;
+  play.done = true;
+  if (play.timer) clearTimeout(play.timer);
+  try { play.ctx && play.ctx.close(); } catch (e) {}
+  _resetSpeechButton(play.btn);
+  if (_voice.play === play) _voice.play = null;
+}
+
+async function* streamVoiceFrames(body) {
+  const reader = body.getReader();
+  let rest = new Uint8Array(0);
+  try {
+    for (;;) {
+      const part = await reader.read();
+      if (part.done) break;
+      const parsed = parseVoiceFrames(part.value, rest);
+      rest = parsed.rest;
+      if (parsed.error) throw new Error(parsed.error);
+      for (const f of parsed.frames) yield f;
+    }
+  } finally {
+    try { reader.releaseLock(); } catch (e) {}
+  }
+}
+
+// 逐帧解码并按时间轴排队：句与句之间不留空隙，首帧到就开始出声
+async function playSpeechFrames(play, frames) {
+  const AC = window.AudioContext || window.webkitAudioContext;
+  if (!AC) throw new Error("浏览器不支持 Web Audio");
+  const ctx = new AC();
+  play.ctx = ctx;
+  try { await ctx.resume(); } catch (e) {}
+  let nextStart = ctx.currentTime + 0.02;
+  let count = 0;
+  for await (const frame of frames) {
+    if (play.done || _voice.play !== play) return;
+    const ab = frame.buffer.slice(frame.byteOffset,
+                                  frame.byteOffset + frame.byteLength);
+    play.frames.push(ab);
+    let buf = null;
+    // decodeAudioData 会 detach 传入的 buffer，必须传副本，原件留作缓存
+    try { buf = await ctx.decodeAudioData(ab.slice(0)); }
+    catch (e) { continue; }
+    if (play.done || _voice.play !== play) return;
+    const src = ctx.createBufferSource();
+    src.buffer = buf;
+    src.connect(ctx.destination);
+    const at = Math.max(ctx.currentTime + 0.01, nextStart);
+    try { src.start(at); } catch (e) { continue; }
+    nextStart = at + buf.duration;
+    play.sources.push(src);
+    count++;
+    play.btn.title = "正在朗读（第 " + count + " 句，点一下停止）";
+  }
+  if (play.done || _voice.play !== play) return;
+  if (!count) throw new Error("没有可播放的音频");
+  if (play.frames.length) {
+    _voice.cache.set(play.key, play.frames.slice());
+    while (_voice.cache.size > 12) {
+      _voice.cache.delete(_voice.cache.keys().next().value);
+    }
+  }
+  const waitMs = Math.max(0, (nextStart - ctx.currentTime) * 1000 + 150);
+  await new Promise((res) => { play.timer = setTimeout(res, waitMs); });
+  if (!play.done) finishSpeech(play);
+}
+
+async function speakBubble(btn, getTextFn) {
+  if (_voice.play && _voice.play.btn === btn) { stopSpeech(); return; }
+  if (_voice.play) stopSpeech();   // 切到另一条消息：旧按钮先复位
+  let raw = "";
+  try { raw = getTextFn ? getTextFn() : ""; } catch (e) {}
+  const text = cleanSpeechText(raw);
+  if (!text) { toast("没有可朗读的文本"); return; }
+  const key = _voice.engine + "|" + _voice.edgeVoice + "|"
+    + _voice.sid + "|" + _voice.speed + "|" + text;
+  const play = {
+    btn: btn, key: key, token: ++_voice.token,
+    abort: new AbortController(), ctx: null, sources: [], frames: [],
+    timer: null, done: false,
+  };
+  _voice.play = play;
+  btn.textContent = "⏹ 停止";
+  btn.title = (_voice.loading && !_voice.ready)
+    ? "语音模型加载中，请稍候…" : "正在合成，点一下停止";
+  try {
+    const cached = _voice.cache.get(key);
+    if (cached && cached.length) {
+      await playSpeechFrames(play, cached[Symbol.iterator]());
+      return;
+    }
+    const r = await fetch("/api/tts", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ text: text, sid: _voice.sid,
+                             speed: _voice.speed, stream: 1 }),
+      signal: play.abort.signal,
+    });
+    if (!r.ok) {
+      const d = await r.json().catch(() => ({}));
+      throw new Error(d.error || ("HTTP " + r.status));
+    }
+    const ctype = r.headers.get("Content-Type") || "";
+    if (r.body && ctype.indexOf("octet-stream") >= 0) {
+      await playSpeechFrames(play, streamVoiceFrames(r.body));
+    } else {
+      // 旧服务端忽略 stream 参数时返回整段 WAV，同样走播放队列
+      const ab = await r.arrayBuffer();
+      await playSpeechFrames(play, [new Uint8Array(ab)][Symbol.iterator]());
+    }
+  } catch (e) {
+    if (play.done || play.abort.signal.aborted || _voice.play !== play) return;
+    // 流式一帧都没到：退回整段合成（兼容老后端 / 代理截断流）
+    if (!play.frames.length) {
+      try {
+        const r2 = await fetch("/api/tts", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ text: text, sid: _voice.sid,
+                                 speed: _voice.speed }),
+          signal: play.abort.signal,
+        });
+        if (r2.ok) {
+          const ab = await r2.arrayBuffer();
+          await playSpeechFrames(play, [new Uint8Array(ab)][Symbol.iterator]());
+          return;
+        }
+      } catch (e2) { /* 落到统一报错 */ }
+    }
+    toast("朗读失败：" + (e && e.message ? e.message : e));
+    finishSpeech(play);
+  }
+}

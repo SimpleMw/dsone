@@ -32,6 +32,7 @@ import os
 import re
 import shlex
 import threading
+import time
 import uuid
 from dataclasses import dataclass, field
 from typing import Any, Callable, Iterable
@@ -131,6 +132,48 @@ _OPAQUE_WRAPPERS = {"nohup", "env", "sudo", "timeout", "nice", "time",
 _NUMERIC_ARG_RE = re.compile(r"^-{1,2}\d+(?:\.\d+)?[smhd]?$|^-n\d+$")
 # 动态路径：$VAR / ${…} / `cmd` / $(cmd) / glob——写目标无法静态解析。
 _DYNAMIC_PATH_RE = re.compile(r"[$\x60*?]")
+# here-doc 引入行（只认带引号的定界符：shell 不会展开其中内容，正文是纯数据）。
+# 形如 <<'EOF' / << "EOF" / <<- 'EOF'；裸 <<EOF 会被 shell 做变量/命令替换，
+# 正文里可能藏真命令，一律不剥离以免削弱检测。
+_HEREDOC_OPEN_RE = re.compile(
+    r"<<-?\s*(?:'([^']+)'|\"([^\"]+)\")")
+
+
+def strip_quoted_heredoc_bodies(command: str) -> str:
+    """把带引号定界符的 here-doc **正文**从命令里摘掉，保留引入行。
+
+    here-doc 正文是数据而不是命令。旧实现把整段文本一起喂给 shlex 与管道
+    切分，于是 ``cat > report.md <<'EOF'`` 里 Markdown 表格的 ``|`` 被当成
+    管道符，表格单元格里的 ``pip`` / ``gradle`` 之类又被当成命令首词，
+    写一份普通报告也会命中 opaqueCommands.mode=ask 弹授权（2026-11-27 实测）。
+    引入行（含 ``> report.md`` 重定向）必须保留，写目标边界照常检查。
+
+    只处理**带引号**的定界符：``<<'EOF'`` / ``<<"EOF"`` 下 shell 不做任何
+    展开，正文不可能变成命令；裸 ``<<EOF`` 里的 ``$(...)`` 会被执行，保守
+    起见保留原文。未闭合的 here-doc 同样返回原文，不做激进剥离。
+    """
+    text = str(command or "")
+    lines = text.splitlines(keepends=True)
+    if len(lines) < 2:
+        return text
+    kept: list[str] = []
+    delim: str | None = None
+    opened = False
+    for line in lines:
+        if delim is None:
+            kept.append(line)
+            m = _HEREDOC_OPEN_RE.search(line)
+            if m:
+                delim = m.group(1) or m.group(2) or ""
+                opened = True
+            continue
+        # 结束行（<<- 允许前导 tab）本身也不参与扫描，只是定界符
+        if line.strip() == delim or line.rstrip("\r\n").lstrip("\t").strip() == delim:
+            delim = None
+        # 正文整行丢弃
+    if opened and delim is not None:
+        return text
+    return "".join(kept) if opened else text
 
 
 def find_opaque_commands(command: str, extra: Iterable[str] = (),
@@ -140,12 +183,15 @@ def find_opaque_commands(command: str, extra: Iterable[str] = (),
     除了解释器 / 安装器，还把「重定向右侧或写类命令操作数里出现变量、
     命令替换、glob」的命令标成 ``dynamic_path``，一起按含写处理。
     """
+    # here-doc 正文是数据不是命令：先摘掉再切管道 / shlex，否则正文里
+    # Markdown 表格的竖线与 pip / gradle 之类会被误判成命令。
+    scan_text = strip_quoted_heredoc_bodies(command)
     universe = set(_OPAQUE_COMMANDS) | {
         os.path.basename(str(x)).lower().removesuffix(".exe") for x in extra}
     exempt_set = {
         os.path.basename(str(x)).lower().removesuffix(".exe") for x in exempt}
     hits: list[str] = []
-    for segment in _SEG_SPLIT_RE.split(str(command or "")):
+    for segment in _SEG_SPLIT_RE.split(scan_text):
         try:
             toks = shlex.split(segment, posix=True)
         except ValueError:
@@ -209,7 +255,9 @@ _PSEUDO_PATHS = {"/dev/null", "/dev/stdout", "/dev/stderr", "/dev/zero",
 
 _MSYS_RE = re.compile(r"^/([A-Za-z])/(.*)$")
 _DRIVE_RE = re.compile(r"^([A-Za-z]):[\\/](.*)$")
-_SEG_SPLIT_RE = re.compile(r"&&|\|\||;|\|")
+# 换行同样是 POSIX 命令分隔符：heredoc 之后的第二行命令不能并进第一行的
+# token 里，否则 `cat > f <<'EOF'\nEOF\npip install x` 的 pip 会被漏检。
+_SEG_SPLIT_RE = re.compile(r"&&|\|\||;|\||\r?\n")
 _REDIRECT_RE = re.compile(r"(?:\d?&?>{1,2})\s*(\"[^\"]*\"|'[^']*'|[^\s;&|<>]+)")
 
 _SED_CMDS = {"sed", "gsed", "msed", "xsed"}
@@ -604,7 +652,11 @@ def evaluate(command: str, *, cwd: str | None, workspace_root: str | None = None
     # 这个首词弹一次审批；_skip_opaque 是服务端内部字段，不写回 config.json。
     if (bash_cfg or {}).get("_skip_opaque"):
         opq = {**opq, "mode": "off"}
-    writes, reads = extract_command_paths(command, cwd)
+    # here-doc 正文是数据：路径提取同样不能把它当命令 token，否则报告里的
+    # Markdown 表格单元格会被当成越界读路径（实测冒出 "f:\\" 假目标）。
+    # 引入行的 ``> report.md`` 仍在，写目标边界不会丢。
+    writes, reads = extract_command_paths(
+        strip_quoted_heredoc_bodies(command), cwd)
     dec.write_targets, dec.read_paths = writes, reads
 
     def violation(path: str, kind: str, detail: str) -> None:
@@ -754,7 +806,8 @@ class ApprovalBroker:
                 timeout: int = 60,
                 on_allow_always: Callable[[dict], None] | None = None,
                 on_stall: Callable[[], None] | None = None,
-                stall_after: int = 0) -> dict:
+                stall_after: int = 0,
+                session_id: str = "") -> dict:
         """等待用户授权。
 
         on_stall / stall_after：挂起宽限通知。审批挂起超过 stall_after 秒仍
@@ -769,6 +822,10 @@ class ApprovalBroker:
         rec: dict[str, Any] = {
             "event": ev, "decision": None, "sse": sse, "payload": payload,
             "on_allow_always": on_allow_always,
+            # session_id / deadline：供 /api/chat/status 查询「当前挂起审批」，
+            # 前端重连（飞书叫回 / 刷新 / 切会话）时补画授权框——approval_required
+            # 事件会被 from_seq 回放跳过，不补画用户就看不到按钮。
+            "session_id": session_id, "deadline": time.time() + timeout,
         }
         with self._lock:
             self._pending[token] = rec
@@ -836,6 +893,22 @@ class ApprovalBroker:
         # /api/approval 的 message 也带回「记住了什么」：前端 fetch 响应可能
         # 比 approval_resolved SSE 晚到，两处都能显示，避免互相覆盖成空文案。
         return True, (decision["reason"] + ("；" + remembered if remembered else ""))
+
+    def pending_for(self, session_id: str) -> list[dict]:
+        """该会话当前挂起中的审批（重连补画授权框用）。
+
+        返回 [{token, payload, remaining_seconds}]；deadline 已过但等待线程
+        还没醒的按 0 秒返回，前端照样画框（马上就会自动拒绝）。
+        """
+        if not session_id:
+            return []
+        now = time.time()
+        with self._lock:
+            pairs = [(t, r) for t, r in self._pending.items()
+                     if r.get("session_id") == session_id]
+        return [{"token": t, "payload": r["payload"],
+                 "remaining_seconds": max(0, int(r["deadline"] - now))}
+                for t, r in pairs]
 
     def cancel_all(self) -> None:
         """服务关闭 / 请求取消时叫醒所有等待者。"""

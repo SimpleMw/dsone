@@ -4,3 +4,7 @@
 smolagents==1.26.0
 # 本地 ONNX embedding（bge-small-zh-v1.5 int8），供 app/embedding.py 使用
 onnxruntime
+
+# TTS 在线后端（edge 音色，晓晓）+ MP3 解码（miniaudio 内置 minimp3）
+edge-tts
+miniaudio

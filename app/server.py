@@ -51,6 +51,7 @@ import os
 import queue
 import secrets
 import socket
+import struct
 import subprocess
 import sys
 import threading
@@ -65,14 +66,16 @@ for _k in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy",
            "ALL_PROXY", "all_proxy"):
     os.environ.pop(_k, None)
 
-from .config import CHAT_TOKEN, HOST, PORT, INDEX_HTML, STATIC_DIR, PROJECTS_ROOT, DEFAULT_CONFIG, CONTEXT_CONFIG, TOOLS_CONFIG, reload_config, save_tools_config, save_prompts_config, save_mcp_config, save_skills_config, save_permissions_config, get_tools_config, get_prompts_config, get_prompts_overridden, get_cache_profile_config, get_mcp_config, get_skills_config, get_permissions_config, get_steering_config, active_config_path, config_status, get_cli_config, save_cli_config, NOTIFY_CONFIG
+from .config import CHAT_TOKEN, HOST, PORT, INDEX_HTML, STATIC_DIR, PROJECTS_ROOT, DEFAULT_CONFIG, CONTEXT_CONFIG, TOOLS_CONFIG, reload_config, save_tools_config, save_prompts_config, save_mcp_config, save_skills_config, save_permissions_config, get_tools_config, get_prompts_config, get_prompts_overridden, get_cache_profile_config, get_mcp_config, get_skills_config, get_permissions_config, get_steering_config, active_config_path, config_status, get_cli_config, save_cli_config, NOTIFY_CONFIG, get_voice_config, save_voice_config
 from . import llm_log, cache_profile, file_diff
+from . import restart_coordinator as restart_rc
 from . import steering as steer_mod
 from . import tool_history as tool_hist
 from . import permissions as perms
 from . import bash_sandbox as sandbox
 from . import mcp as mcp_client
 from . import skills as skills_mod
+from . import voice as voice_mod
 from .mcp_config import format_mcp_json, parse_mcp_json, to_mcp_json
 from .llm import (stream_llm, _build_model, call_llm, sanitize_messages,
                   UNFINISHED_ANSWER_PLACEHOLDER, content_text)
@@ -140,6 +143,9 @@ _active_lock = threading.Lock()
 _restart_pending = threading.Event()
 _restart_exit = threading.Event()
 _restart_started_at = time.time()
+# 实例身份：每次进程启动唯一生成。重启成功 = pid 变 + instance_id 变，
+# 只比 pid 会在端口复用 / 多实例并存时误判。
+INSTANCE_ID = restart_rc.new_instance_id()
 # 回合内引导邮箱：req_id -> SteeringMailbox，与 _active_requests 同生命周期。
 # 独立于 tools / prompts，纯服务端内部控制，不进 L0 / L3 / tools schema，
 # 因此开关变化不影响 compute_identity 与任何历史会话的 KV 前缀。
@@ -525,7 +531,8 @@ class Handler(BaseHTTPRequestHandler):
             # shell_paths 只是三个手工路径的解析结果（生效/无效），不是提示词。
             bash_cfg = TOOLS_CONFIG.get("bash") or {}
             self._json(200, {**DEFAULT_CONFIG, "context": CONTEXT_CONFIG,
-                             "tools": TOOLS_CONFIG, "prompts": get_prompts_config(),
+                             "tools": TOOLS_CONFIG, "voice": get_voice_config(),
+                             "prompts": get_prompts_config(),
                              "prompts_overridden": get_prompts_overridden(),
                              "shell_paths": resolved_shell_paths(
                                  bash_path=bash_cfg.get("bash_path"),
@@ -555,9 +562,15 @@ class Handler(BaseHTTPRequestHandler):
                              "persist_path": sandbox.get_persist_path() or ""})
         elif p.path == "/api/skills":
             self._handle_skills_get(p)
-        if p.path == "/api/health":
+        elif p.path == "/api/voice":
+            # 语音能力状态：前端据此决定按钮显隐与「模型加载中」提示。
+            # 必须是 elif：独立 if 会把前面的 /api/* 分支再走一遍 404，
+            # 造成一次请求发两个 HTTP 响应（连接池被脏字节污染）。
+            self._json(200, {"ok": True, **voice_mod.status()})
+        elif p.path == "/api/health":
             # 健康检查（无需 token）：前端重启自动重试 / watchdog 探活用
             self._json(200, {"ok": True, "pid": os.getpid(),
+                             "instance_id": INSTANCE_ID,
                              "uptime": round(time.time() - _restart_started_at, 1)})
         elif p.path == "/api/prompt":
             # 返回当前生效的系统提示词（config.json 覆写或代码默认），
@@ -684,8 +697,115 @@ class Handler(BaseHTTPRequestHandler):
             self._json(200, {"ok": True})
         elif path == "/api/jobs":
             self._handle_jobs_post()
+        elif path == "/api/asr":
+            self._handle_asr()
+        elif path == "/api/tts":
+            self._handle_tts()
         else:
             self.send_error(404, "Not Found")
+
+    # ---------- 语音：ASR / TTS ----------
+    # 分帧流协议（stream=1）：[u32 长度][完整 WAV 帧] 重复；
+    # 0xFFFFFFFF 是错误帧，后面再跟 [u32 长度][UTF-8 JSON]。
+    _VOICE_ERR_MAGIC = 0xFFFFFFFF
+
+    def _handle_asr(self):
+        """POST /api/asr：body 为 16kHz 16bit 单声道裸 PCM（application/octet-stream）。"""
+        if not voice_mod.enabled():
+            self._json(503, {"ok": False, "error": "语音能力已在设置中关闭（voice.enabled）"})
+            return
+        try:
+            length = int(self.headers.get("Content-Length", 0) or 0)
+        except (TypeError, ValueError):
+            self._json(400, {"ok": False, "error": "Content-Length 非法"})
+            return
+        if length <= 0 or length > self.MAX_BODY_BYTES:
+            self._json(400, {"ok": False, "error": "请求体大小非法"})
+            return
+        pcm = self.rfile.read(length)
+        try:
+            self._json(200, voice_mod.asr(pcm))
+        except Exception as e:  # noqa: BLE001
+            self._json(500, {"ok": False, "error": f"识别失败：{e}"})
+
+    def _handle_tts(self):
+        """POST /api/tts：{"text": ..., "sid": 47, "speed": 1.0, "stream": 1}。
+
+        stream=0（默认）返回单个 WAV，兼容旧前端 / 外部调用；
+        stream=1 返回逐句分帧流，合成一句发一句，前端边收边播。
+        """
+        if not voice_mod.enabled():
+            self._json(503, {"ok": False, "error": "语音能力已在设置中关闭（voice.enabled）"})
+            return
+        data = self._read_json()
+        if "_parse_error" in data:
+            self._json(400, {"ok": False, "error": data["_parse_error"]})
+            return
+        text = str(data.get("text") or "")
+        try:
+            sid = int(data.get("sid", voice_mod.default_sid()))
+            speed = float(data.get("speed", 1.0))
+        except (TypeError, ValueError):
+            self._json(400, {"ok": False, "error": "sid/speed 非法"})
+            return
+        stream = data.get("stream") in (1, True, "1", "true")
+        if not stream:
+            try:
+                wav = voice_mod.tts(text, sid=sid, speed=speed)
+            except Exception as e:  # noqa: BLE001
+                self._json(500, {"ok": False, "error": f"合成失败：{e}"})
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "audio/wav")
+            self.send_header("Content-Length", str(len(wav)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(wav)
+            return
+
+        gen = voice_mod.tts_stream(text, sid=sid, speed=speed)
+        # 先取第一帧再发响应头：模型缺失 / 空文本这类错误还能正常回 500 JSON，
+        # 不用让前端去解析半截音频流。
+        try:
+            first = next(gen)
+        except StopIteration:
+            self._json(500, {"ok": False, "error": "合成失败：无音频输出"})
+            return
+        except Exception as e:  # noqa: BLE001
+            self._json(500, {"ok": False, "error": f"合成失败：{e}"})
+            return
+        self.send_response(200)
+        self.send_header("Content-Type", "application/octet-stream")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Accel-Buffering", "no")
+        self.send_header("Connection", "close")
+        self.end_headers()
+        wav = first
+        try:
+            while True:
+                self.wfile.write(struct.pack(">I", len(wav)))
+                self.wfile.write(wav)
+                self.wfile.flush()
+                wav = next(gen)
+        except StopIteration:
+            pass
+        except (BrokenPipeError, ConnectionResetError,
+                ConnectionAbortedError, OSError):
+            pass  # 用户点了停止 / 切会话，连接断开属正常
+        except Exception as e:  # noqa: BLE001
+            err = json.dumps({"error": f"合成失败：{e}"},
+                             ensure_ascii=False).encode("utf-8")
+            try:
+                self.wfile.write(struct.pack(">II", self._VOICE_ERR_MAGIC,
+                                            len(err)) + err)
+                self.wfile.flush()
+            except OSError:
+                pass
+        finally:
+            try:
+                gen.close()
+            except Exception:  # noqa: BLE001
+                pass
 
     # ---------- Agent 痕迹：读取（供前端刷新后回放） ----------
     def _handle_agent_history_get(self, parsed_path):
@@ -837,8 +957,9 @@ class Handler(BaseHTTPRequestHandler):
             return
         tools = payload.get("tools")
         prompts = payload.get("prompts")
-        if tools is None and prompts is None:
-            self._json_error(400, "缺少 tools 或 prompts 对象")
+        voice = payload.get("voice")
+        if tools is None and prompts is None and voice is None:
+            self._json_error(400, "缺少 tools / prompts / voice 对象")
             return
         if isinstance(tools, dict):
             ok, err = save_tools_config(tools)
@@ -850,10 +971,16 @@ class Handler(BaseHTTPRequestHandler):
             if not ok:
                 self._json_error(400, err)
                 return
+        if isinstance(voice, dict):
+            ok, err = save_voice_config(voice)
+            if not ok:
+                self._json_error(400, err)
+                return
         # 返回写入后的最新配置，供前端刷新缓存；config_path 用于回显实际落盘位置
         self._json(200, {"ok": True, "tools": get_tools_config(),
                          "prompts": get_prompts_config(),
                          "prompts_overridden": get_prompts_overridden(),
+                         "voice": get_voice_config(),
                          **config_status()})
 
     # ---------- 从磁盘重新加载生效配置（前端「刷新配置」按钮） ----------
@@ -1396,6 +1523,10 @@ class Handler(BaseHTTPRequestHandler):
             config["api_key"] = payload["api_key"]
         # 日志面板用的模型名（请求未指定时取服务端默认）
         model_label = config.get("model_id") or DEFAULT_CONFIG.get("model_id") or ""
+        # 双预算必须提前解包：下面的 llm_log request 事件就要用，旧代码
+        # 直到函数后半段才解包，/api/tasks 首条日志会抛 UnboundLocalError
+        # 并直接中断整条 SSE 流。
+        max_tokens, reasoning_budget = _budget_from_payload(payload)
 
         # 统一解析「工作空间 → 会话」：未指定项目 / 会话时用默认工作空间新建会话
         project_arg = payload.get("project")
@@ -1530,7 +1661,6 @@ class Handler(BaseHTTPRequestHandler):
             return text
 
         temperature = payload.get("temperature")
-        max_tokens, reasoning_budget = _budget_from_payload(payload)
         accumulate = list(seed)
         total = len(tasks)
 
@@ -1953,11 +2083,18 @@ class Handler(BaseHTTPRequestHandler):
             if cs.get("id") == sid and not turn.get("done"):
                 with turn["ev_lock"]:
                     last_seq = turn["seq"][0]
-                self._json(200, {"ok": True, "active": True,
-                                 "request_id": turn["req_id"],
-                                 "assistant_id": turn["assistant_id"],
-                                 "last_seq": last_seq,
-                                 "started_at": turn["started_at"]})
+                body = {"ok": True, "active": True,
+                        "request_id": turn["req_id"],
+                        "assistant_id": turn["assistant_id"],
+                        "last_seq": last_seq,
+                        "started_at": turn["started_at"]}
+                # 挂起中的审批：approval_required 事件会被 from_seq 回放跳过，
+                # 前端拿到这里补画授权框（飞书叫回 / 刷新 / 切会话场景）。
+                try:
+                    body["pending_approvals"] = perms.broker.pending_for(sid)
+                except Exception:      # noqa: BLE001  查询失败不影响状态本身
+                    body["pending_approvals"] = []
+                self._json(200, body)
                 return
         self._json(200, {"ok": True, "active": False})
 
@@ -2111,8 +2248,30 @@ class Handler(BaseHTTPRequestHandler):
         # 磁盘 IO）。事件本身只写缓冲、不再因连接断开抛异常——回合的
         # 生死与任何观看者的离开无关。
 
+        # 编排黑板快照只走 SSE 旁路：按 assistant_id 落盘一份供刷新回放
+        # （goal 来自 orch_start，快照来自 orch_done；纯展示，不回喂模型）。
+        orch_goal_holder = {"goal": ""}
+
         def sse_guarded(obj: dict) -> None:
-            if obj.get("type") == "done":
+            _ev_type = obj.get("type")
+            if _ev_type == "orch_start":
+                orch_goal_holder["goal"] = str(obj.get("goal") or "")
+            elif _ev_type == "orch_done":
+                try:
+                    save_agent_history(folder, assistant_id, {
+                        "orchestration": {
+                            "goal": orch_goal_holder["goal"],
+                            "status": str(obj.get("status") or ""),
+                            "waves": int(obj.get("waves") or 0),
+                            "summary": str(obj.get("summary") or ""),
+                            "bb_path": str(obj.get("bb_path") or ""),
+                            "blackboard": obj.get("blackboard") or {},
+                            "events": list(obj.get("events") or [])[-200:],
+                        },
+                    })
+                except Exception:  # noqa: BLE001  回放数据落盘失败不阻断回合
+                    pass
+            if _ev_type == "done":
                 # 结束状态落盘：truncated / finish_reason 以前只走 SSE 事件，
                 # 刷新回放时 end_reason 仍是 completed，复盘查不出哪一轮被
                 # max_tokens 截断、哪一轮只吐了半成品。写进 agent-history.json
@@ -2617,7 +2776,8 @@ class Handler(BaseHTTPRequestHandler):
                 payload, sse=sse_guarded, timeout=approval_timeout,
                 on_allow_always=_persist_always,
                 on_stall=_notify_stall,
-                stall_after=stall_after)
+                stall_after=stall_after,
+                session_id=str((cur_session or {}).get("id") or ""))
 
         bash_cfg["_approval_cb"] = _approval_cb
 
@@ -3009,6 +3169,29 @@ class Handler(BaseHTTPRequestHandler):
             wait_seconds = int(payload.get("wait_seconds", 30))
         except (TypeError, ValueError):
             wait_seconds = 30
+
+        # 幂等闸门：同一时刻只允许一次重启。重复请求（用户连点 / agent
+        # 叠加 / 桌面脚本重试）返回 409，绝不再拉第二个 watchdog——
+        # 并发 watchdog 会在端口释放瞬间同时 spawn 多个 main.py，Windows
+        # 的 SO_REUSEADDR 允许它们一起 LISTEN，请求随机落到旧实例。
+        generation = restart_rc.new_instance_id()[:8]
+        got_lock, info = restart_rc.acquire_restart_lock({
+            "op": "restart", "generation": generation,
+            "old_pid": os.getpid(), "old_instance": INSTANCE_ID,
+            "force": force, "wait_seconds": wait_seconds,
+        }, PORT)
+        if not got_lock:
+            self._json(409, {
+                "ok": False, "restarting": True,
+                "reason": "已有重启进行中，重复请求已忽略",
+                "generation": info.get("generation"),
+                "state": restart_rc.read_state(PORT),
+            })
+            return
+        restart_rc.write_state("requested", PORT,
+                               generation=generation, old_pid=os.getpid(),
+                               old_instance=INSTANCE_ID)
+
         base_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
         env = dict(os.environ)
         env.setdefault("CHAT_HOST", HOST)
@@ -3016,14 +3199,25 @@ class Handler(BaseHTTPRequestHandler):
         if CHAT_TOKEN:
             env["CHAT_TOKEN"] = CHAT_TOKEN
         flags = 0x08000000 if os.name == "nt" else 0  # CREATE_NO_WINDOW
+        gen_log = os.path.join(restart_rc.LOG_DIR,
+                               "restart_watchdog_%s.log" % generation)
         try:
-            subprocess.Popen(
-                [sys.executable or "python",
-                 os.path.join(base_dir, "restart_watchdog.py")],
-                cwd=base_dir, env=env,
-                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                creationflags=flags)
+            with open(gen_log, "a", encoding="utf-8") as lf:
+                subprocess.Popen(
+                    [sys.executable or "python",
+                     os.path.join(base_dir, "restart_watchdog.py"),
+                     "--old-pid", str(os.getpid()),
+                     "--old-instance", INSTANCE_ID,
+                     "--generation", generation,
+                     "--port", str(PORT),
+                     "--wait-seconds", str(wait_seconds)],
+                    cwd=base_dir, env=env,
+                    stdout=lf, stderr=subprocess.STDOUT,
+                    creationflags=flags)
         except OSError as e:
+            restart_rc.release_restart_lock(PORT)
+            restart_rc.write_state("failed", PORT, generation=generation,
+                                   error="拉起 watchdog 失败：%s" % e)
             self._json_error(500, f"拉起 watchdog 失败：{e}")
             return
         _restart_pending.set()
@@ -3035,20 +3229,45 @@ class Handler(BaseHTTPRequestHandler):
                     ev.set()
 
         def _wait_and_exit():
-            # 等在途回合清空（或超时兜底）后置位退出标志
+            restart_rc.write_state("waiting_turns", PORT,
+                                   generation=generation, active_requests=active)
+            # 等在途回合清空后置位退出标志。2026-11-28 修复：旧实现只在
+            # wait_seconds 超时后置位，进程随即退出——daemon 回合线程被直接
+            # 杀掉，_run_turn 的 finally（save_context 落盘）永远没机会跑，
+            # 表现为"重启不落盘"。现在超时后先对每个在途回合置位 stop_event
+            # 并杀掉其挂起的 bash，让 worker 走正常停止路径（finally 照常
+            # 落盘、并从 _active_requests 注销自己）；再给 grace 秒收尾，
+            # 仍不空则放弃等待强制退出（最坏丢最后几秒增量）。
             deadline = time.time() + max(1, min(wait_seconds, 300))
             while time.time() < deadline:
                 with _active_lock:
                     if not _active_requests:
                         break
                 time.sleep(0.2)
+            with _active_lock:
+                stuck = dict(_active_requests)
+            if stuck:
+                for _rid, _ev in stuck.items():
+                    _ev.set()
+                    try:
+                        kill_bash_by_request(_rid)
+                    except Exception:
+                        pass
+                grace = time.time() + 15
+                while time.time() < grace:
+                    with _active_lock:
+                        if not _active_requests:
+                            break
+                    time.sleep(0.2)
+            restart_rc.write_state("exiting", PORT, generation=generation)
             _restart_exit.set()
 
         threading.Thread(target=_wait_and_exit, daemon=True,
                          name="restart-waiter").start()
         self._json(202, {"ok": True, "restarting": True,
                          "active_requests": active,
-                         "wait_seconds": wait_seconds})
+                         "wait_seconds": wait_seconds,
+                         "generation": generation})
 
     # ---------- 中断当前生成 ----------
     def _handle_cancel(self):
@@ -3557,6 +3776,15 @@ def run_job(ws_root: str, job: dict) -> dict:
 
 
 def run_server() -> None:
+    # 单实例闸门：Windows 上 SO_REUSEADDR 允许多个 python main.py 同时
+    # LISTEN 同一端口，请求会被随机分到旧实例（改完代码像没生效）。
+    # 抢不到锁就立刻退出，不进到 bind 阶段。
+    _lock_ok, _lock_info = restart_rc.acquire_server_lock(PORT, INSTANCE_ID)
+    if not _lock_ok:
+        print(f"[启动失败] 端口 {PORT} 已有实例在运行（PID={_lock_info.get('pid')}）。"
+              "重复启动会产生多个同时 LISTEN 的服务，请求随机落到旧实例。",
+              flush=True)
+        sys.exit(2)
     if ":" in HOST:
         # IPv6 监听（"::" 为双栈，同时接受 IPv4；Python 的 TCPServer
         # 对 AF_INET6 自动设 V6ONLY=0）
@@ -3592,6 +3820,7 @@ def run_server() -> None:
             _verbose = bool(sys.stdout.isatty())
         except Exception:
             _verbose = True
+    restart_rc.write_instance(os.getpid(), PORT, INSTANCE_ID)
     print(f"聊天服务已启动： {_url}   （监听 {HOST}:{PORT}）")
     if CHAT_TOKEN:
         print("访问 token： 已启用（前端首次打开会提示输入；浏览器直接访问可加 ?token=***")
@@ -3660,6 +3889,12 @@ def run_server() -> None:
         embedding.warmup()
     except Exception as _e:
         print(f"[embedding] 启动钩子异常（忽略，降级纯子串）: {_e}", flush=True)
+    # 语音：后台线程预热 ASR/TTS 模型（首次 TTS 合成实测 ~50s，不预热则
+    # 用户点朗读等不了会刷新页面 abort 请求 → 表现为没声音）
+    try:
+        voice_mod.prewarm()
+    except Exception as _e:
+        print(f"[voice] 启动预热钩子异常（忽略）: {_e}", flush=True)
     def _shutdown_on_restart() -> None:
         # serve_forever 会一直阻塞直到 shutdown()；由本线程等在
         # _restart_exit 置位（在途回合已清空 / 超时）后调用，
@@ -3683,7 +3918,33 @@ def run_server() -> None:
         if _restart_exit.is_set():
             print("[restart] 在途回合已清空，退出进程（watchdog 将拉起新进程）",
                   flush=True)
-        # 必须收掉 stdio 子进程 / SSE 长连接，否则 Ctrl+C 后会留下孤儿 node 进程
+            # 2026-11-28 修复：Windows 上 mcp_client.close_all() 可能永久挂死
+            # （taskkill /T 杀掉 node 子进程后，proc.stdin.close() 要等管道
+            # 全部写入端关闭，npx 派生的孙进程还活着就一直阻塞），进程卡在
+            # finally 里到不了 server_close() → 端口永不释放 → watchdog 60s
+            # 后放弃。此时落盘已完成（回合 finally 先于 _restart_exit 置位），
+            # 故清理放后台线程限时 10s，超时直接 os._exit 强退，保证端口释放。
+            def _cleanup() -> None:
+                restart_rc.release_server_lock(PORT, os.getpid())
+                try:
+                    sched_mod.scheduler.stop()
+                    mcp_client.close_all()
+                except Exception:
+                    pass
+                try:
+                    server.server_close()
+                except Exception:
+                    pass
+            _ct = threading.Thread(target=_cleanup, daemon=True,
+                                   name="restart-cleanup")
+            _ct.start()
+            _ct.join(10)
+            if _ct.is_alive():
+                print("[restart] 清理超时（>10s），os._exit 强退", flush=True)
+            os._exit(0)
+        # 非重启路径（Ctrl+C 等）：必须收掉 stdio 子进程 / SSE 长连接，
+        # 否则 Ctrl+C 后会留下孤儿 node 进程
+        restart_rc.release_server_lock(PORT, os.getpid())
         sched_mod.scheduler.stop()
         mcp_client.close_all()
         server.server_close()

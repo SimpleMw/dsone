@@ -38,12 +38,15 @@ dsone/
 │   ├── steering.py       # 回合内引导（agent 回合进行中向邮箱投递补充指令）
 │   ├── scheduler.py      # 定时任务调度（cron / interval，到点向会话注入指令跑一轮 agent 回合）
 │   ├── orchestrator.py   # 多 agent 编排（supervisor-worker + 持久黑板，多波次 / 改派 / 断点续跑）
+│   ├── worker_msgs.py    # worker 间通信（send_message 直连邮箱 + 排队投递 + 黑板审计，编排专用）
 │   ├── mcp.py            # MCP 客户端（stdio / http / sse，工具发现、调用、连接生命周期）
 │   ├── mcp_config.py     # 市面通用 mcpServers JSON ↔ 内部 servers 列表互转（纯函数）
-│   └── skills.py         # Agent Skills（SKILL.md 解析 / 发现 / 安装 / 启停 / load_skill 工具）
+│   ├── skills.py         # Agent Skills（SKILL.md 解析 / 发现 / 安装 / 启停 / load_skill 工具）
+│   └── voice.py          # 本地语音（SenseVoice ASR + Silero VAD 断句 + TTS：edge 在线优先 / Kokoro 本地兜底）
 ├── static/
 │   ├── index.html        # 前端结构（左侧会话目录 + 右侧对话区 + 设置弹框 / 日志抽屉，无 CDN）
 │   ├── styles.css        # 前端样式（同上，无 CDN）
+│   ├── voice-worklet.js  # 麦克风直采 AudioWorklet（16kHz Int16 PCM，不占主线程、不丢帧）
 │   └── app.js            # 前端逻辑（对话流、Markdown 渲染、会话树、设置弹框、上下文策略、工具调用卡片、日志面板、定时任务 / CLI 注册表面板）
 ├── scripts/
 │   ├── demo_chat.py      # 可选：命令行直接调模型的示例
@@ -53,10 +56,29 @@ dsone/
 │   ├── demo_tools.py     # 可选：演示 bash 工具 + Agent 循环（无需真实模型）
 │   ├── smoke_e2e.py      # 可选：端到端冒烟（需 llama-server + 本服务在跑）
 │   ├── test_projects_api.py   # 单元：项目 / 会话 CRUD + 上下文兼容 + 提示词注入
-│   └── test_ui_workspace.js   # 浏览器端到端：项目 + 会话侧栏（Edge + CDP，需本服务在跑）
-├── restart_watchdog.py   # 优雅重启守护（/api/restart 拉起：等端口释放 → 重跑 main.py → 轮询 health）
+│   ├── test_ui_workspace.js   # 浏览器端到端：项目 + 会话侧栏（Edge + CDP，需本服务在跑）
+│   ├── test_orchestrate.py    # 单元：编排 14 节桩（跨进程锁 + 通信全链路，无需真实模型）
+│   ├── test_worker_sender.py  # 单元：send_message / bb_write 接线打桩集成
+│   ├── test_e2e_orchestrate.py  # 端到端：真模型编排主流程（需服务 + 模型）
+│   ├── test_e2e_worker_comms.py # 端到端：worker 互发 / 直投 / 延迟投递 / 留痕（需服务 + 模型）
+│   ├── test_restart_ctl.py    # 单元：重启仲裁（孤立端口 + 假 health，不碰真实服务）
+│   ├── test_ui_orchestrate.js # 浏览器端到端：黑板面板 / 详情弹层 / 刷新回放 / 窄屏（Edge + CDP）
+│   ├── test_voice.py          # 单元：语音断句 / 清洗 / ASR 回环 / 流式 TTS（有模型时跑真实识别合成）
+│   └── test_ui_voice.js       # 单元：语音前端纯函数 + 接线断言（Node，无需服务）
+├── dsone_ctl.py          # 唯一控制入口：restart / status / logs / start（桌面与 agent 都用它）
+├── restart_watchdog.py   # 重启看门狗：等端口+旧PID释放 → 拉起新实例 → 核验 pid+instance_id
+├── app/restart_coordinator.py  # 单实例锁 / 重启幂等锁 / instance_id / 阶段状态文件
 └── requirements.txt
 ```
+
+> **重启唯一入口（2026-11-28）**：桌面 `dsone-快速重启.bat`、agent、手工操作都只用
+> `python dsone_ctl.py restart`（另有 `status` / `logs` / `start`）。不要再即兴
+> `nohup main.py` / `taskkill /T` / 一次性 ps1。原因：Windows 上 `SO_REUSEADDR`
+> 允许多个 `main.py` 同时 LISTEN 4466，请求会随机落到旧实例（改完代码像没生效）。
+> 现在 `app/restart_coordinator.py` 用单实例锁拒绝重复启动，重启锁保证同一时刻只有
+> 一个 watchdog；`/api/health` 返回 `instance_id`，**pid 和 instance_id 都变**才算
+> 重启成功。排查用 `dsone_ctl.py status`（会列出所有监听进程），阶段状态在
+> `logs/restart_state_4466.json`，新实例日志在 `logs/instances/`。
 
 > **上帝文件治理（2026-11-15）**：`server.py` / `tools.py` / `agent_loop.py` 仍是
 > 单文件大模块。本轮把 `tools.py` 里内聚的「进程登记 + Windows Job Object + 进程树
@@ -717,6 +739,31 @@ supervisor 循环「读黑板 → 再规划 → 派 worker → 循环」，worke
   （worker 复用真实工具集：bash / code / websearch 等，但**不能再调 `run_tasks` / `orchestrate`**）；
   黑板落盘 `<会话目录>/orchestration/`（跨波次共享状态与中间产物），支持多波次依赖编排、
   动态改派 / 纠偏、**断点续跑**（失败后基于黑板现状重新规划）。
+- **通信（双通道）**：worker 用 `send_message` **直连**同波在跑的 worker，不经 supervisor 中转；
+  消息在目标下一轮边界以 `role=user` 追加（复用 `/api/steer` 机制，KV 前缀逐位不动）。
+  发送同时写黑板 `events(kind=worker-msg)` 与 `blackboard.agent-communications`，supervisor
+  每波只读快照做审计。目标未启动/已结束/邮箱满时消息排队到黑板 `pending_msgs`，该任务启动
+  时取走注入（跨波次可达）；始终没被取走的在编排收尾标 `[未送达]`。回执 `delivery` 区分
+  `mailbox` / `queued`。`bb_write` 的键值与互发消息会注入后续 worker 的入口上下文（≤1500 字），
+  不再只给文件路径。刷新回放靠 `agent-history.json` 的 `orchestration` 段（纯展示、不回喂模型）。
+  同一波的邮箱在启动线程前统一预注册，避免 A 抢在 B 的 register 之前发消息被误判成排队。
+- **调度健壮性**：超出 `max_workers` 的任务、以及 `depends_on` 指向本波任务的任务，
+  都统一登记为黑板 `pending`，由后续波次按依赖自动续跑（deferred 队列），不再永久
+  等待或被静默丢弃；`orch_wave` 携带 `instruction` / `depends_on` / `queued` / `running`，
+  前端任务行、详情弹层与排队状态据此渲染。黑板读写用跨进程文件锁（`<黑板>.lock`）
+  + 唯一的临时文件名，多服务实例并发写不丢键；supervisor 决策以 `assistant` 回写，
+  连续 user 变成规范的多轮对话，前缀稳定。
+- **不谎报完成**：worker 只有思考占位 / 正文残留文本工具标记 / 被截断时标 `unfinished`，
+  supervisor 必须派修正任务重做；解析失败（哪怕正文带 `finish` 字样）不再误当收尾，
+  三次失败返回 `parse_failed` 并重试格式纠偏；黑板仍有非 `done` 任务时，即使 supervisor
+  输出 finish 也降级 `exhausted`，汇总与 `note` 如实列出未完成项。
+- **全局停止**：worker 的停止信号由本任务 `te` 与全局 `stop_event` 合成（`_AnyStop`），
+  不带 `task_index` 的取消也能立刻中断在跑的 worker。worker 的 `steering_applied` 等
+  展示事件一律带 `task_index`，不会串到父流弹全局提示。
+- **回归脚本**：`scripts/test_orchestrate.py`（14 节桩，含跨进程锁与通信全链路）、
+  `scripts/test_ui_orchestrate.js`（CDP 桌面 / 390px 窄屏）、
+  `scripts/test_e2e_worker_comms.py`（真模型验证 worker 互发 / 直投 / 延迟投递 / 留痕）、
+  `scripts/test_e2e_orchestrate.py`（真模型编排主流程，支持 `DSONE_E2E_PROMPT` 覆盖）。
 - **限制**：一次请求只允许真正执行一次编排（`orch_executed`）；父循环对 `run_tasks` / `orchestrate`
   共享同一份 diff 快照，编排落盘的改动不会触发二次执行。
 - **前端**：worker 子任务与 `run_tasks` 同一套分栏 UI 渲染，编排进度经 `orchestrate` 工具卡片推送。
@@ -1514,8 +1561,8 @@ ID / 主题规则与增量写入同源，重复执行幂等；脚本内置模型
 | POST | `/api/cancel` | 中断当前生成（对话或任务执行通用，可带 `task_index` 只停某一子任务） |
 | POST | `/api/steer` | 回合内引导：`{request_id, text}` 把追加指令投进在途 Agent 回合，轮边界生效；只作用于 `/api/chat` 的 Agent 模式（见下节） |
 | GET | `/api/events?session=<id>` | 会话级 SSE 事件流（`job_done` / `chat_done` 等，多设备广播；浏览器开着不用手动刷新） |
-| POST | `/api/restart` | 优雅重启：拉起 restart_watchdog（默认等在途回合结束，`force=true` 立即中断），看门狗等端口释放后重跑 main.py |
-| GET | `/api/health` | 健康检查（豁免 token，供前端启动探活 / 重启看门狗轮询） |
+| POST | `/api/restart` | 优雅重启：先抢重启锁（重复请求返回 409，不再拉第二个 watchdog），等在途回合结束后退出；看门狗核验 **pid + instance_id 都变**才算成功。推荐走 `python dsone_ctl.py restart`，见下节 |
+| GET | `/api/health` | 健康检查（豁免 token）；返回 `pid` + `instance_id`，供重启结果核验与前端探活 |
 | POST | `/api/bash/stop` | 按 `call_id` 终止某条 bash 命令（含 `nohup &` 后台化的常驻服务） |
 | GET  | `/api/bash/orphans` | 列出服务重启后遗留的 bash 进程登记（只列不杀，附 `alive` 判定） |
 | GET  | `/api/jobs` | 当前工作空间的定时任务列表（`<工作空间>/.dsone/jobs.json`）+ 运行状态 |
@@ -1550,3 +1597,54 @@ ID / 主题规则与增量写入同源，重复执行幂等；脚本内置模型
 | POST | `/api/llm_log/clear` | 清空 LLM 对话日志 |
 | POST | `/api/llm_test` | 测试模型连接（请求 `/models`） |
 | POST | `/api/models` | 拉取服务端可用模型列表（供前端「一键设置模型」） |
+| GET  | `/api/voice` | 语音能力状态（enabled / ready / loading / vad / 音色 / 语速 / 模型目录） |
+| POST | `/api/asr` | body 为 16kHz 16bit 单声道裸 PCM → `{ok, text, segments, duration, vad, empty}` |
+| POST | `/api/tts` | `{"text","sid","speed","stream":1}`；stream=1 返回 `[u32长度][WAV帧]…` 分帧流，省略 stream 返回单个 WAV |
+
+## 语音输入与朗读（本地 ASR / 可配 TTS）
+
+识别全程本地：`sherpa-onnx` + SenseVoice + Silero VAD（断句），不上传音频；朗读默认 `auto` —— edge-tts 在线优先、失败回退本地 Kokoro（`voice.tts_engine=kokoro` 可强制全程离线）。模型放 `models/voice/`（二进制不入库，手动放置）。
+
+**交互**
+
+- 🎤 点一下开始录音，说话停顿约 0.9s 自动断句识别，文字按序追加到输入框（边说边出字）；再点一下停止并收尾。状态条显示时长、实时音量、识别进度，180s 自动停止。
+- 🔊 每条回复可朗读：服务端逐句合成、逐句下发，前端 Web Audio 队列边收边播，首句 1~2s 出声；再点一次停止。重复点同一条走本地缓存。
+
+**实现要点**
+
+- 采集用 AudioWorklet 直采 16kHz Int16 PCM（不占主线程、不丢帧）；不支持时回退 ScriptProcessor + 抗混叠降采样。输出经 0 增益节点，不会把麦克风回放出来。
+- 服务端 Silero VAD 精切并给每段加 200/250ms padding，避免吞首尾字；模型缺失才回退自适应能量法；判定全静音直接返回空文本，不让 ASR 幻觉出文字。
+- Kokoro 挂三语言 lexicon + 中文 date/number/phone FST + dict_dir，中英混读、日期、电话、金额才不会逐位念数字；长回答按句流式朗读，不再截断到 1000 字。
+- ASR / TTS 各一把锁互不阻塞；启动后台预热模型并跑一次短合成；合成结果有 LRU 缓存。
+
+**配置**（config.json 的 `voice` 段；改完重启或 POST `/api/config/reload`）
+
+| 键 | 默认 | 说明 |
+| --- | --- | --- |
+| `enabled` / `model_dir` | `true` / `""` | 总开关 / 模型目录（留空 = 项目根 `models/voice/`） |
+| `tts_engine` / `tts_edge_voice` | `auto` / `zh-CN-XiaoxiaoNeural` | TTS 后端（`auto` = edge 在线优先、失败回退 Kokoro；`kokoro` = 全程离线）/ edge 音色 |
+| `asr_threads` / `asr_max_input_sec` | `4` / `180` | 识别线程 / 单次音频上限 |
+| `vad_model` / `vad_threshold` | `""` / `0.5` | VAD 模型路径（留空自动找 `silero_vad.onnx`）/ 语音概率阈值 |
+| `vad_min_silence` / `vad_min_speech` | `0.3` / `0.15` | 段尾静音封段时长 / 最短语音段（秒） |
+| `tts_threads` / `tts_sid` / `tts_speed` | `4` / `47` / `1.0` | 合成线程 / 音色（默认中文女声，0~53）/ 语速（0.5~2.0） |
+| `tts_chunk_chars` / `tts_max_chars` / `tts_cache_size` | `120` / `6000` / `24` | 送引擎的文本块长度 / 单次文本上限 / LRU 条数 |
+
+**朗读音色**：默认 `47 = zf_xiaoxiao`（晓晓，中文女声）。Kokoro 的中文女声候选：
+
+| sid | 音色 | 说明 |
+| --- | --- | --- |
+| 47 | `zf_xiaoxiao` | 晓晓 · 吐字清楚、语调自然（默认） |
+| 46 | `zf_xiaoni` | 晓妮 · 偏柔和 |
+| 45 | `zf_xiaobei` | 晓贝 · 偏清亮 |
+| 48 | `zf_xiaoyi` | 晓伊 · 偏沉稳 |
+
+改 `config.json` 的 `voice.tts_sid` 即可切换，重启或 `POST /api/config/reload` 生效；`GET /api/voice` 会返回当前 `tts_voice` 与 `tts_voices` 候选表。
+
+**注意**：`getUserMedia` / AudioWorklet 需要安全上下文，请用 `http://localhost:4466` 或 `http://127.0.0.1:4466` 访问；局域网 IP 的纯 HTTP 页面拿不到麦克风权限。启用 CHAT_TOKEN 时语音请求由前端统一注入令牌。
+
+**自测**
+
+```bash
+D:/soft/miniconda/envs/myenv/python.exe scripts/test_voice.py   # 后端（有模型时含识别/合成回环）
+node scripts/test_ui_voice.js                                   # 前端纯函数 + 接线断言
+```

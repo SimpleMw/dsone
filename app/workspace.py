@@ -325,6 +325,10 @@ def save_agent_history(folder: str, message_id: str, entry: dict) -> None:
                                  finish_reason, continue_rounds}；以前只走 SSE，
                                  刷新后查不到哪一轮被 max_tokens 截断，现落盘
                                  供回放提示与事后复盘（纯展示，不回喂模型）
+        orchestration: dict       orchestrate 编排的黑板快照（goal/status/waves/
+                                 summary/blackboard/events）。与 completion 同理：
+                                 orch_done 只走 SSE 旁路，刷新后回放面板需要它
+                                 还原事件流与互发消息；纯展示，绝不回喂模型。
     同一 message_id 重复写入时合并覆盖（流式中途更新）。rounds 每次都是
     调用方给出的完整快照，整体替换即可，不做逐轮累加。
     context_events 例外：按事件 key 追加去重，保留一轮里发生的每一次压缩。
@@ -340,7 +344,8 @@ def save_agent_history(folder: str, message_id: str, entry: dict) -> None:
             by_message = obj.setdefault("by_message", {})
             cur = by_message.get(message_id) or {}
             for key in ("reasoning", "tools", "rounds", "diffs", "end_reason",
-                        "context", "context_events", "completion"):
+                        "context", "context_events", "completion",
+                        "orchestration"):
                 val = entry.get(key)
                 if val in (None, "", []):
                     continue
