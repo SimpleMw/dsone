@@ -784,9 +784,21 @@ def run_job(ws_root: str, job: dict) -> dict:
             trace_out=loop_trace,
         )
 
+    # ---- 记忆预检索（2026-11-28）：与主对话回合同一套纪律 ----
+    mem_block_msg = None
+    try:
+        from . import memory_prefetch as _mp
+        mem_block_msg = _mp.build_memory_block(prompt, TOOLS_CONFIG.get("memory") or {}, managed)
+        if mem_block_msg is not None:
+            managed = _mp.inject_memory_block(managed, mem_block_msg)
+    except Exception:
+        mem_block_msg = None
+
     # ---- 落盘（与 chat finally 一致：工具轨迹紧凑化 + 最终 assistant 消息）----
     at = text or ""
     full = list(messages)
+    if mem_block_msg is not None:
+        _mp.append_for_persist(full, mem_block_msg)
     history_file = os.path.join(folder, "agent-history.json").replace("\\", "/")
     trace_msgs = (tool_hist.compact_trace(
         loop_trace, assistant_id=assistant_id, cfg=tool_hist_cfg,

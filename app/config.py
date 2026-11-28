@@ -231,6 +231,9 @@ _DEFAULT_TOOLS: dict[str, Any] = {
         "max_jobs_per_workspace": 20,  # 单工作空间任务数上限
     },
     "memory": {
+        "prefetch_enabled": True,    # 预检索：每轮自动注入相关记忆（独立消息，缓存安全）
+        "prefetch_top_n": 3,         # 预检索注入条数上限
+        "prefetch_min_chars": 4,     # 短于此长度的用户消息不触发预检索
         "enabled": True,               # 长期记忆：~/.dsone/memory/*.md
         "max_content_chars": 20000,   # read/search 单次回喂模型的最大字符数
         "rerank_enabled": False,      # L3.5：search 结果 27B 重排（默认关，按需开）

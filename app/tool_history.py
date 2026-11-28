@@ -662,10 +662,17 @@ def merge_disk_trace(incoming: list[dict], disk: list[dict]) -> list[dict]:
         is_proto = (role == "tool"
                     or (role == "assistant" and m.get("tool_calls"))
                     or steer_mod.is_steer_message(m))
-        if not is_proto:
+        # 记忆预检索块（id=mem:<digest>）也按「协议组」补回：锚点是它后面那条
+        # 末条 user 的 id，下一轮必须回到锚点之前，与本轮模型所见位置一致。
+        is_mem = isinstance(m.get("_memory_block"), dict)
+        if not is_proto and not is_mem:
             continue
         mid = str(m.get("id") or "")
         if not mid or mid in ids_in:
+            continue
+        if is_mem:
+            anchor = str((m.get("_memory_block") or {}).get("anchor") or "")
+            groups.setdefault(anchor, []).append(m)
             continue
         owner = mid.split(":tc:")[0].split(":tool:")[0].split(":steer:")[0]
         if owner and owner != mid:
@@ -679,9 +686,19 @@ def merge_disk_trace(incoming: list[dict], disk: list[dict]) -> list[dict]:
             continue
         owner = str(m.get("id") or "")
         pending = groups.get(owner)
-        if (pending and m.get("role") == "assistant" and not m.get("tool_calls")
+        if pending:
+            # 记忆块：锚点是 user 消息，插到锚点之前（与本轮模型所见一致）
+            mems = [x for x in pending if isinstance(x.get("_memory_block"), dict)]
+            if mems and m.get("role") == "user":
+                out.extend(mems)
+                groups[owner] = [x for x in pending
+                                 if not isinstance(x.get("_memory_block"), dict)]
+                if not groups[owner]:
+                    del groups[owner]
+        if (groups.get(owner) and m.get("role") == "assistant"
+                and not m.get("tool_calls")
                 and m.get("include_in_context") is not False):
-            out.extend(pending)
+            out.extend(groups[owner])
             del groups[owner]
         out.append(m)
     return out

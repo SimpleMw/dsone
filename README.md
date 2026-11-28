@@ -49,7 +49,7 @@ dsone/
 | [03 上下文管线与缓存](docs/03-context.md) | L0–L3 分层、工具结果跨轮历史、CacheProfile、命中统计、压缩提示条、Steering、逐条归档 |
 | [04 Agent 与工具](docs/04-agent-tools.md) | 任务拆分、run_tasks、多 Agent 编排、内置工具、文件权限、diff 卡片 |
 | [05 MCP、Skills 与日志面板](docs/05-integrations.md) | 外部工具接入、技能按需加载、对话日志面板 |
-| [06 长期记忆与会话归档](docs/06-memory.md) | 向量库、双路检索、回填对账、归档与历史检索 |
+| [06 长期记忆与会话归档](docs/06-memory.md) | 向量库、三路检索 + 重排、记忆预检索、回填对账、归档与历史检索 |
 | [07 API 与语音](docs/07-api-voice.md) | API 一览、本地 ASR / TTS |
 | [08 自测](docs/08-testing.md) | 分组、统一入口、运行条件与已知坑 |
 

@@ -2337,6 +2337,59 @@ def _rerank_memory(query: str, candidates: list, cfg: dict) -> list:
     except Exception:
         return candidates
 
+def _memory_search_hits(query: str, limit: int, cfg: dict) -> list:
+    """三路检索（L1 索引路由 + 子串 + 向量）+ 可选重排。
+
+    search action 与 memory_prefetch 共用；返回命中列表
+    [{"topic", "line", "score"?}]，按 limit 截断。
+    """
+    d = _memory_dir()
+    # L1 索引路由：query 命中 topic / tags / 首行描述 → 该主题全部条目纳入
+    index_topics = set()
+    meta = _load_index_meta()
+    for topic, desc, _n in _scan_memory_topics():
+        m = meta.get(topic) or {}
+        hay = " ".join([topic] + list(m.get("tags") or []) + [desc]).lower()
+        if query.lower() in hay:
+            index_topics.add(topic)
+    # 子串路（原逻辑，原样保留）
+    hits = []
+    seen = set()
+    for f in sorted(os.listdir(d)):
+        if not f.endswith(".md") or not _memory_topic_ok(f[:-3]) or f[:-3] in _MEMORY_RESERVED:
+            continue
+        topic = f[:-3]
+        p = os.path.join(d, f)
+        try:
+            with io.open(p, "r", encoding="utf-8") as fh:
+                content = fh.read()
+        except OSError:
+            continue
+        for line in content.splitlines():
+            if not line.strip():
+                continue
+            if query.lower() in line.lower() or topic in index_topics:
+                key = (topic, line.strip()[:300])
+                if key in seen:
+                    continue
+                seen.add(key)
+                hits.append({"topic": topic, "line": line.strip()[:300]})
+    # 向量路（未就绪自动退化为空，用户无感知）
+    vec_hits = _memory_vector_search(query, max(1, limit // 300))
+    for h in vec_hits:
+        key = (h["topic"], h["line"])
+        if key in seen:
+            continue
+        seen.add(key)
+        hits.append(h)
+    # L3.5 重排：27B 按相关性重排（默认关；失败静默回退原序）
+    if cfg.get("rerank_enabled") and hits:
+        hits = _rerank_memory(query, hits, cfg)
+    if len(hits) * 300 > limit:
+        hits = hits[: max(1, limit // 300)]
+    return hits
+
+
 def run_memory(args: dict, cfg: dict) -> dict:
     from datetime import datetime as _dt
     action = str(args.get("action") or "list").strip()
@@ -2411,49 +2464,7 @@ def run_memory(args: dict, cfg: dict) -> dict:
         query = str(args.get("query") or "").strip()
         if not query:
             return {"ok": False, "error": "search 需要 query"}
-        # L1 索引路由：query 命中 topic / tags / 首行描述 → 该主题全部条目纳入
-        index_topics = set()
-        meta = _load_index_meta()
-        for topic, desc, _n in _scan_memory_topics():
-            m = meta.get(topic) or {}
-            hay = " ".join([topic] + list(m.get("tags") or []) + [desc]).lower()
-            if query.lower() in hay:
-                index_topics.add(topic)
-        # 子串路（原逻辑，原样保留）
-        hits = []
-        seen = set()
-        for f in sorted(os.listdir(d)):
-            if not f.endswith(".md") or not _memory_topic_ok(f[:-3]) or f[:-3] in _MEMORY_RESERVED:
-                continue
-            topic = f[:-3]
-            p = os.path.join(d, f)
-            try:
-                with io.open(p, "r", encoding="utf-8") as fh:
-                    content = fh.read()
-            except OSError:
-                continue
-            for line in content.splitlines():
-                if not line.strip():
-                    continue
-                if query.lower() in line.lower() or topic in index_topics:
-                    key = (topic, line.strip()[:300])
-                    if key in seen:
-                        continue
-                    seen.add(key)
-                    hits.append({"topic": topic, "line": line.strip()[:300]})
-        # 向量路（未就绪自动退化为空，用户无感知）
-        vec_hits = _memory_vector_search(query, limit // 300)
-        for h in vec_hits:
-            key = (h["topic"], h["line"])
-            if key in seen:
-                continue
-            seen.add(key)
-            hits.append(h)
-        # L3.5 重排：27B 按相关性重排（默认关；失败静默回退原序）
-        if cfg.get("rerank_enabled") and hits:
-            hits = _rerank_memory(query, hits, cfg)
-        if len(hits) * 300 > limit:
-            hits = hits[: max(1, limit // 300)]
+        hits = _memory_search_hits(query, limit, cfg)
         return {"ok": True, "query": query, "count": len(hits),
                 "hits": hits, "reranked": bool(cfg.get("rerank_enabled"))}
 

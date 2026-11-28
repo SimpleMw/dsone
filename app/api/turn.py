@@ -20,6 +20,7 @@ from .. import cache_profile, event_bus, llm_log, mcp as mcp_client, notify, per
 from ..workspace import load_workspace_settings, save_agent_history, save_context, save_workspace_settings
 from ..agent_loop import run_agent_loop
 from ..agent_loop import TASK_MAX_CONTINUE
+from .. import memory_prefetch as _mp
 from ..tools import _TOOL_ORDER
 
 # 进行中的对话请求登记表：request_id -> threading.Event
@@ -955,6 +956,20 @@ def run_turn(h: "Handler", turn: dict) -> None:
         managed = append_runtime_context(
             managed, "\n\n".join(runtime_blocks), title=_runtime_header())
 
+    # ---- 记忆预检索（2026-11-28）：确定性触发，独立消息落盘注入 ----
+    # 缓存纪律：块插在末条 user 之前（末条 user 保持纯净，KVMem 检索不受影响）；
+    # digest 去重（历史已有同指纹块则不注入）；写盘后永不改写/重排。
+    mem_block_msg = None
+    if effective_tools.get("memory"):
+        try:
+            from .. import memory_prefetch as _mp
+            mem_block_msg = _mp.build_memory_block(
+                request_prompt, TOOLS_CONFIG.get("memory") or {}, managed)
+            if mem_block_msg is not None:
+                managed = _mp.inject_memory_block(managed, mem_block_msg)
+        except Exception:
+            mem_block_msg = None
+
     # 对话日志：请求开始（面板按 request_id 分组；mode 决定渲染风格）
     llm_log.log_event(
         sse_guarded, "request", request_id=req_id,
@@ -1110,6 +1125,8 @@ def run_turn(h: "Handler", turn: dict) -> None:
         # 前端渲染/刷新回放都靠这个 id 关联思考与工具痕迹。
         at = "".join(assistant_parts)
         full = list(messages)
+        if mem_block_msg is not None:
+            _mp.append_for_persist(full, mem_block_msg)
         # run_tasks 拆分执行的子任务消息（并行批次结束顺序不固定，按
         # (group, index) 排序，保持「原始需求 → 各子任务 Q&A → 综合回答」
         # 的可读顺序）。id 与前端渲染/持久化用的同一批（task_start 下发的

@@ -36,17 +36,42 @@
 - `server.py` 启动时在**后台线程**预热（`embedding.warmup()`），不阻塞服务启动；
   预热完成前向量路自动返回空结果，用户无感知。
 
-### 双路检索
+### 检索管线（三路 + 可选重排）
 
-`memory.search` 走两路，按「主题 + 正文」去重后合并：
+`memory.search` 与记忆预检索共用同一检索入口（`tools._memory_search_hits`），
+按「主题 + 正文」去重后合并：
 
 | 路 | 原理 | 擅长 |
 |---|---|---|
+| L1 索引路由 | query 命中主题名 / tags / 首行描述 → 该主题全部条目纳入 | 主题记忆整段召回（索引由 `list` 自动生成，tags 随 `append` 写入） |
 | 子串路 | 对 Markdown 各行做大小写不敏感子串匹配 | 精确关键词命中，零依赖 |
 | 向量路 | 查询 embed 后在 SQLite 向量库做余弦检索（top-k） | **零字符重叠的语义命中**（「家里养的什么动物」能命中「养了只狗」） |
 
+可选 L3.5 重排：`rerank_enabled` 开启且候选 ≥3 时，由 27B 模型按相关性重排
+（`rerank_top_k` 限制参与重排的候选数；超时 / 格式错误静默回退原序）。
+
 向量路仅在模型就绪时生效；`memory.append` 写入时自动 embed 并 upsert 进向量库
 （条目 ID = `sha1(topic + 行)[:12]`，确定性生成，重复写入幂等）。
+
+### 记忆预检索（prefetch）
+
+模型不必主动调 `memory.search`：每轮回合开始，服务端自动检索与用户当前消息相关的
+记忆（`app/memory_prefetch.py`），以独立 user 消息注入上下文（末条 user 之前的
+「【相关长期记忆】」块，前端不渲染成用户气泡）。与缓存纪律绑定：
+
+- 块插在**末条 user 之前**——末条 user 保持纯净，KVMem 以末条 user 为 query 的检索质量不受影响；
+- 块 ID 形如 `mem:<digest>`（digest = 命中行集合 sha1 前 12 位，与顺序无关），内容确定，
+  写盘后**永不改写 / 重排**（与 `_runtime_base` 同纪律）；
+- **指纹去重**：同一 digest 已出现在本会话历史中则不再注入——块数量 ≈ 话题切换次数
+  而非轮次数，历史不被记忆块灌水；
+- 落盘时块按同一相对位置写进 `context.json` / `agent-history.json`；下一轮
+  `merge_disk_trace` 按锚点（末条 user 的 ID）把块补回锚点之前，与本轮模型所见
+  逐 token 一致，前缀缓存零损失；
+- 主对话回合与 `run_tasks` 子任务（`run_job`）同一条纪律；任何异常静默降级，
+  绝不影响回合主流程。
+
+配置（`tools.memory`）：`prefetch_enabled`（默认开）/ `prefetch_top_n`（默认 3，
+注入条数上限）/ `prefetch_min_chars`（默认 4，短于此长度的用户消息不触发）。
 
 ### 回填与对账（`app/backfill.py`）
 

@@ -4723,6 +4723,7 @@ function renderMessages(list, traceByMsg) {
     // 必须放在最前面跳过，否则会误触发下面子任务分组的 flushGroup，打乱列顺序。
     if (m.role === "tool" ||
         (m.role === "assistant" && m.tool_calls && m.tool_calls.length)) continue;
+    if (String(m.id || "").indexOf("mem:") === 0) continue;  // 记忆预检索块：不渲染成用户气泡
     if (m.role === "system") {
       flushGroup();
       pendingHolder = null; orphanHolder = null;   // 明细区结束，后续消息回到常规顺序
