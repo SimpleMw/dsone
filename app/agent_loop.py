@@ -874,9 +874,16 @@ def _execute_tool(name: str, arguments: dict, bash_cfg: dict | None,
             str(arguments.get("value") or ""), bb=worker_bb)
     if name == "load_skill":
         # 技能按需加载：读 SKILL.md 正文或附件，路径被 skills.py 锁死在技能目录内。
-        return skills_mod.call_tool(skills_ctx,
-                                    str(arguments.get("name") or ""),
-                                    arguments.get("file") or None)
+        # action=create 走 create_skill：模型自生成技能（L2 闭环最小入口），
+        # 同名拒绝、名称与 frontmatter 必须一致，复用 install_skill 的安全限制。
+        return skills_mod.call_tool(
+            skills_ctx,
+            str(arguments.get("name") or ""),
+            arguments.get("file") or None,
+            action=str(arguments.get("action") or "") or None,
+            content=str(arguments.get("content") or ""),
+            files=arguments.get("files") if isinstance(arguments.get("files"), dict) else None,
+            scope=str(arguments.get("scope") or "global"))
     if mcp_client.is_mcp_tool(name):
         # 外部 MCP 工具：连接/发现已在 schema 装配阶段完成，这里只做 tools/call。
         # 失败一律转成带 ok=False 的 dict 回喂模型，绝不把异常抛到 SSE 外层。

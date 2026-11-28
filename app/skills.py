@@ -56,6 +56,8 @@ LOAD_SKILL_TOOL_SCHEMA: dict = {
             "不传 name 时返回「可用 Skills」清单（名称 + 适用场景）；任务明确匹配某项技能时，"
             "再用 name 读取它的完整说明并按规范执行。name 必须与清单里的名称完全一致。"
             "需要技能附带的参考文件 / 脚本时，同时传 file（相对路径，取值来自返回的 files 列表）。"
+            "action=create 时新建技能：传 name + content（完整 SKILL.md 文本，含 frontmatter），"
+            "可选 files 附件与 scope（默认 global）；创建成功后该技能立即可用。"
             "一次只加载一个最相关的技能；没有匹配的技能就正常回答，不要为了用而用。"
         ),
         "parameters": {
@@ -65,6 +67,15 @@ LOAD_SKILL_TOOL_SCHEMA: dict = {
                          "description": "技能名称；留空则列出全部可用技能"},
                 "file": {"type": "string",
                          "description": "可选：技能目录内的附件相对路径，如 references/api.md"},
+                "action": {"type": "string", "enum": ["create"],
+                           "description": "可选：create=新建技能（需同时传 name 与 content）"},
+                "content": {"type": "string",
+                            "description": "action=create 时必填：完整 SKILL.md 文本（含 --- frontmatter --- 与正文）"},
+                "files": {"type": "object",
+                          "additionalProperties": {"type": "string"},
+                          "description": "action=create 时可选：附件 {相对路径: base64 内容}，如 references/api.md"},
+                "scope": {"type": "string", "enum": ["global", "workspace"],
+                          "description": "action=create 时可选：安装作用域，默认 global"},
             },
             "required": [],
         },
@@ -343,13 +354,18 @@ def _truncate(text: str, limit: int) -> tuple[str, bool]:
     return text[:limit] + "\n…（技能内容已截断，可用 file 参数分段读取附件）", True
 
 
-def call_tool(ctx: dict | None, name: str, file: str | None = None) -> dict:
+def call_tool(ctx: dict | None, name: str, file: str | None = None,
+              action: str | None = None, content: str = "",
+              files: dict | None = None, scope: str = "global") -> dict:
     """执行 load_skill：读 SKILL.md 正文，或按 file 读技能附件。"""
     ctx = ctx or {}
     ws_root = str(ctx.get("ws_root") or PROJECTS_ROOT)
     include_global = ctx.get("include_global", True) is not False
     limit = max(500, min(200_000, int(ctx.get("max_chars") or MAX_CONTENT_CHARS_DEFAULT)))
     name = str(name or "").strip()
+    if action == "create":
+        return create_skill(ws_root, name, content, files=files,
+                            scope=str(scope or "global").strip() or "global")
     if not name:
         # 不传 name = 列出可用技能（按需发现）。清单只在这一刻作为工具结果回喂，
         # 不再每轮冻结进 system —— 技能再多也不占常规对话的上下文。
@@ -395,6 +411,63 @@ def call_tool(ctx: dict | None, name: str, file: str | None = None) -> dict:
         "hint": ("已加载技能正文。若正文里引用了参考文件，用 load_skill 的 file 参数按需读取；"
                  "不要重复加载同一技能。"),
     }
+
+
+# ---------------------------------------------------------------- 创建（agent 自生成技能）
+def create_skill(ws_root: str, name: str, content: str,
+                 files: dict | None = None, scope: str = "global") -> dict:
+    """Agent 自生成技能（L2 技能生成闭环的最小入口）。
+
+    与 install_skill 的区别：调用方是模型本身，不是用户面板——所以
+    * 名称必填且必须与 frontmatter 的 name 一致（不静默改名，避免模型
+      以为建了 A 实际建了 B）；
+    * 同名一律拒绝（模型无权覆盖用户装好的技能，覆盖要走面板勾选）；
+    * 创建成功即启用（无 .disabled 标记），下一轮 load_skill 清单里就能看到。
+    复用 install_skill 的暂存-原子替换与大小/文件数限制，不另起炉灶。
+    """
+    name = str(name or "").strip()
+    if not _safe_name(name):
+        return {"ok": False, "action": "create", "name": name,
+                "error": "技能名称不合法（只允许字母/数字/下划线/点/连字符，1-64 字符）",
+                "content": "", "files": []}
+    content = str(content or "")
+    if not content.strip():
+        return {"ok": False, "action": "create", "name": name,
+                "error": "content 为空：请提供完整 SKILL.md 文本（含 frontmatter）",
+                "content": "", "files": []}
+    meta, _body = parse_skill_md(content)
+    meta_name = str(meta.get("name") or "").strip()
+    if not meta_name:
+        return {"ok": False, "action": "create", "name": name,
+                "error": "SKILL.md 缺少 frontmatter 的 name 字段",
+                "content": "", "files": []}
+    if meta_name != name:
+        return {"ok": False, "action": "create", "name": name,
+                "error": f"frontmatter 的 name（{meta_name}）与参数 name（{name}）不一致",
+                "content": "", "files": []}
+    # 比面板安装更严：不取 _description 的正文首行回退——清单路由靠
+    # frontmatter 的 description 判断「何时该加载」，模型自生成必须显式写清。
+    if not str(meta.get("description") or "").strip():
+        return {"ok": False, "action": "create", "name": name,
+                "error": "SKILL.md 的 frontmatter 缺少 description（清单路由靠它判断何时加载，必填）",
+                "content": "", "files": []}
+    root_dir = (global_dir() if str(scope or "global") != "workspace"
+                else workspace_dir(ws_root))
+    if find_skill(ws_root, name):
+        available = [x["name"] for x in list_skills(ws_root)]
+        return {"ok": False, "action": "create", "name": name,
+                "error": f"技能 {name} 已存在；模型无权覆盖既有技能，请换一个名称"
+                         "（用户确认覆盖时请走技能面板）",
+                "available": available, "content": "", "files": []}
+    res = install_skill(root_dir, mode="text", name=name, content=content,
+                        files=files or {})
+    if not res.get("ok"):
+        res["action"] = "create"
+        return res
+    res["action"] = "create"
+    res["note"] = ("技能已创建并启用，下一轮 load_skill 清单中可见；"
+                   "建议正文里带「自检」一节，写一条可运行的最小验证命令")
+    return res
 
 
 # ---------------------------------------------------------------- 安装 / 删除
@@ -660,6 +733,9 @@ description: 一句话说明这个技能什么时候该用（会展示在「可�
 
 ## 注意事项
 - 需要读取配套资料时，把文件放在本目录下，用 load_skill 的 file 参数读取。
+
+## 自检
+- 一条可运行的最小验证命令（如 `python scripts/check.py`），确认技能依赖可用。
 """
 
 
