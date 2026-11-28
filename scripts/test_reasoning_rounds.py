@@ -9,6 +9,7 @@
      单字段仍保留（老前端 / 老会话兼容）；
   3. 静态接线断言：防止后续改动把 round 注入、落盘分组、前端分组渲染拆散。
 """
+from server_sources import server_code, server_ast  # noqa: E402
 import os
 import sys
 import tempfile
@@ -107,7 +108,7 @@ with tempfile.TemporaryDirectory() as d:
 
 # ---------------- 3. 静态接线断言 ----------------
 loop_src = read("app/agent_loop.py")
-server_src = read("app/server.py")
+server_src = server_code()
 ws_src = read("app/workspace.py")
 js_src = read("static/app.js")
 css_src = read("static/styles.css")
@@ -133,7 +134,7 @@ for token in (
     "function normalizeRound(", "function ensureTraceRound(",
     "function ensureRoundTools(", "function buildReasoningBox(",
     "function updateReasoningBoxBody(",
-    "function updateReasoningBoxIn(root, text, round)",
+    "function updateReasoningBoxIn(root, text, round, plan)",
     "ensureRoundTools(root, obj && obj.round)",
     "Array.isArray(trace.rounds)", "acc.roundReasoning", "col._roundReasoning",
     "第 \" + r + \" 轮",

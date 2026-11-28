@@ -18,6 +18,7 @@
 纯本地断言：不连模型、不启服务、不写真实会话与真实配置。
 """
 from __future__ import annotations
+from server_sources import server_code, server_ast  # noqa: E402
 
 import ast
 import json
@@ -50,7 +51,7 @@ def read(name: str) -> str:
 
 # ---------------------------------------------------------------- 1. 类结构
 print("[1] server.py 的 Handler 类结构")
-tree = ast.parse(read("app/server.py"))
+tree = server_ast()
 classes = [n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "Handler"]
 check("Handler 类存在", len(classes) == 1)
 methods = ([m.name for m in classes[0].body
@@ -71,7 +72,7 @@ for node in tree.body:
             leaks.append(f"{node.name}.{child.name}")
 check("没有类方法被吞进模块级函数", not leaks, str(leaks))
 
-srv_src = read("app/server.py")
+srv_src = server_code()
 check("_persist_context_event 是模块级 helper",
       any(isinstance(n, ast.FunctionDef) and n.name == "_persist_context_event"
           for n in tree.body))

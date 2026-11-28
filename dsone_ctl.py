@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""dsone 唯一控制入口：restart / status / logs / start。
+"""dsone 唯一控制入口：restart / status / logs / start / selftest。
 
 设计目标：桌面、agent、人工都只用这一条命令，不再有 nohup main.py、
 taskkill /T、一次性 ps1 等即兴路径。
@@ -8,6 +8,9 @@ taskkill /T、一次性 ps1 等即兴路径。
     python dsone_ctl.py status
     python dsone_ctl.py logs [N]
     python dsone_ctl.py start
+    python dsone_ctl.py selftest [tests/run.py 的参数，原样透传]
+
+selftest 的解释器取 DSONE_TEST_PYTHON（未设则 DSONE_PYTHON / 当前解释器）。
 
 restart 只在 health 的 pid 和 instance_id 都变时才返回 0；服务没起来时
 直接拉起新实例，不经过 watchdog。退出码：0 成功 / 1 失败 / 2 参数错。
@@ -229,6 +232,13 @@ def cmd_logs(args) -> int:
 
 
 def main() -> int:
+    # selftest 的参数与 runner 完全一致（--list / --only / --timeout ...），
+    # 在 argparse 之前直接透传，避免两级解析器抢同一批 flag。
+    if len(sys.argv) > 1 and sys.argv[1] == "selftest":
+        runner = os.path.join(BASE_DIR, "tests", "run.py")
+        python = os.environ.get("DSONE_TEST_PYTHON", DEFAULT_PYTHON)
+        return subprocess.call([python, runner] + sys.argv[2:], cwd=BASE_DIR)
+
     p = argparse.ArgumentParser(description="dsone 控制入口")
     sub = p.add_subparsers(dest="cmd", required=True)
     r = sub.add_parser("restart", help="优雅重启（唯一入口）")

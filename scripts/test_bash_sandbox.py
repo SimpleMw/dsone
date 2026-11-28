@@ -6,6 +6,7 @@
 标志、双端截断、实时输出、进程登记持久化、前后端接线静态断言。
 """
 from __future__ import annotations
+from server_sources import server_code, server_ast, tools_code, docs_code  # noqa: E402
 
 import os
 import sys
@@ -89,7 +90,12 @@ check("filtered 保留普通变量", env_f.get("DSONE_TEST_PLAIN") == "keep-me")
 check("filtered 保留 PATH", "PATH" in env_f or "Path" in env_f)
 check("minimal 只留白名单", "DSONE_TEST_PLAIN" not in env_m
       and ("PATH" in env_m or "Path" in env_m))
-check("inherit 返回 None", env_i is None)
+check("inherit 继承全量环境（含密钥变量与强制 UTF-8）",
+      isinstance(env_i, dict)
+      and env_i.get("DSONE_TEST_API_KEY") == "should-be-dropped"
+      and env_i.get("DSONE_TEST_PLAIN") == "keep-me"
+      and ("PATH" in env_i or "Path" in env_i)
+      and env_i.get("PYTHONIOENCODING") == "utf-8")
 check("env_allow 可强制保留", "DSONE_TEST_API_KEY" in (S.build_child_env(
       {"env_mode": "minimal", "env_allow": ["DSONE_TEST_API_KEY"]}) or {}))
 check("env_deny 可额外剔除", "DSONE_TEST_PLAIN" not in (S.build_child_env(
@@ -197,12 +203,12 @@ check("permissions 段支持新字段", "readMode" in C._PERMISSION_FS_SCALARS
       and "readRoots" in C._PERMISSION_FS_FIELDS)
 check("默认配置含新字段", all(k in C.TOOLS_CONFIG["bash"] for k in
                         ("live_output", "network_policy", "env_mode", "diff_roots")))
-tools_py = (ROOT / "app" / "tools.py").read_text(encoding="utf-8")
-server_py = (ROOT / "app" / "server.py").read_text(encoding="utf-8")
+tools_py = tools_code()
+server_py = server_code()
 agent_py = (ROOT / "app" / "agent_loop.py").read_text(encoding="utf-8")
 app_js = (ROOT / "static" / "app.js").read_text(encoding="utf-8")
 css = (ROOT / "static" / "styles.css").read_text(encoding="utf-8")
-readme = (ROOT / "README.md").read_text(encoding="utf-8")
+readme = docs_code()
 check("超时/停止走 job 感知 kill", tools_py.count("_kill_active_bash(call_id, proc)") >= 2
       and "def _kill_active_bash" in
       (ROOT / "app" / "bash_process.py").read_text(encoding="utf-8"))

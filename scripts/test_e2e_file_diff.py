@@ -71,7 +71,7 @@ def test_external_target():
         seen: list[list] = []
         call_no = [0]
 
-        def fake_stream(model, kwargs, *, sse, stop_event=None):
+        def fake_stream(model, kwargs, *, sse, stop_event=None, **_kw):
             call_no[0] += 1
             seen.append(copy.deepcopy(kwargs.get("messages") or []))
             if call_no[0] == 1:
@@ -139,7 +139,7 @@ def main():
         seen_messages: list[list] = []
         call_no = [0]
 
-        def fake_stream(model, kwargs, *, sse, stop_event=None):
+        def fake_stream(model, kwargs, *, sse, stop_event=None, **_kw):
             call_no[0] += 1
             seen_messages.append(copy.deepcopy(kwargs.get("messages") or []))
             if call_no[0] == 1:

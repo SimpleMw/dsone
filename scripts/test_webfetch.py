@@ -18,6 +18,7 @@
     D:/soft/miniconda/envs/myenv/python.exe scripts/test_webfetch.py
 """
 from __future__ import annotations
+from server_sources import server_code, server_ast, tools_code, docs_code  # noqa: E402
 
 import json
 import os
@@ -192,8 +193,7 @@ def test_wiring():
           captured["cfg"]["max_chars"] <= cfg.TOOLS_CONFIG["webfetch"]["max_chars"],
           captured)
 
-    with open(os.path.join(ROOT, "app", "server.py"), encoding="utf-8") as f:
-        server_src = f.read()
+    server_src = server_code()
     check("server 注册测试路由", "/api/webfetch/test" in server_src)
     check("server 装配 webfetch schema", '"webfetch": webfetch_tool_schema' in server_src)
     check("server 注入 webfetch 指南",
@@ -203,8 +203,7 @@ def test_wiring():
     check("前端有 webfetch 工具卡", "webfetch: {" in js_src)
     check("前端有网页抓取指南卡", "webfetch_tool_prompt: {" in js_src)
     check("前端调测试接口", '"/api/webfetch/test"' in js_src)
-    with open(os.path.join(ROOT, "README.md"), encoding="utf-8") as f:
-        doc = f.read()
+    doc = docs_code()
     check("README 有 webfetch 段落", "### webfetch：网页读取工具" in doc)
     check("README 有抓取参数表", "### 网页抓取参数" in doc)
 

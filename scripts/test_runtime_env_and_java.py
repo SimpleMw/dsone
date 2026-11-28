@@ -9,6 +9,8 @@
 """
 from __future__ import annotations
 
+from server_sources import server_code, server_ast, tools_code, docs_code  # noqa: E402
+
 import io
 import json
 import os
@@ -194,7 +196,7 @@ print("=== 6. 静态断言（不破坏前缀缓存相关的结构） ===")
 schema_props = set(T.CODE_TOOL_SCHEMA["function"]["parameters"]["properties"].keys())
 check("run_code schema 字段未变", schema_props == {"runtime", "code", "file", "args"},
       str(sorted(schema_props)))
-readme = (ROOT / "README.md").read_text(encoding="utf-8")
+readme = docs_code()
 check("README 记录环境数据只给位置、不预制答法", "环境数据位置" in readme
       and "预制答法" in readme)
 check("README 记录参数占位符照抄的根除",

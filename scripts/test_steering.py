@@ -14,6 +14,7 @@
 运行：D:/soft/miniconda/envs/myenv/python.exe scripts/test_steering.py
 """
 from __future__ import annotations
+from server_sources import server_code, server_ast  # noqa: E402
 
 import sys
 from pathlib import Path
@@ -195,11 +196,11 @@ check("steering 不进 prompt.py", "steer" not in src("app/prompt.py").lower())
 check("steering 不进系统提示词生成函数",
       "steering" not in src("app/prompt.py").lower())
 check("server 注册了 /api/steer 路由",
-      'path == "/api/steer"' in src("app/server.py"))
+      'path == "/api/steer"' in server_code())
 check("server 有 _handle_steer",
-      "def _handle_steer(self)" in src("app/server.py"))
+      "def _handle_steer(self)" in server_code())
 check("server finally 会 unregister（防泄漏）",
-      "_steer_registry.unregister(req_id)" in src("app/server.py"))
+      "_steer_registry.unregister(req_id)" in server_code())
 check("agent_loop 只在轮首 drain",
       "injected = steering.drain()" in src("app/agent_loop.py"))
 check("子任务不继承 steering",

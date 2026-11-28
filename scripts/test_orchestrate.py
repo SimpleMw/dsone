@@ -13,6 +13,7 @@
 前端刷新回放依赖的字段。
 """
 from __future__ import annotations
+from server_sources import server_code, server_ast  # noqa: E402
 
 import json
 import os
@@ -303,8 +304,7 @@ try:
         _fe = f.read()
     with open(_root("app/workspace.py"), "r", encoding="utf-8") as f:
         _ws = f.read()
-    with open(_root("app/server.py"), "r", encoding="utf-8") as f:
-        _srv = f.read()
+    _srv = server_code()
     check("前端回放不再以 res.goal 为唯一判定",
           "res.goal || res.status || res.summary || res.waves" in _fe)
     check("前端回放读取 orchestration 段",

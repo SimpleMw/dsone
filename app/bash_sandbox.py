@@ -271,11 +271,12 @@ def _denied(name: str, deny: list[str]) -> bool:
 
 
 def build_child_env(cfg: dict | None) -> dict[str, str] | None:
-    """构造子进程环境。返回 None = 完全继承（inherit 模式）。
+    """构造子进程环境。
 
+    inherit：返回全量环境副本 + 强制 UTF-8（不剔除任何变量）；
     filtered（默认）：复制全量环境，剔除 ``*KEY/*TOKEN/*PASSWORD/*SECRET`` 等
     疑似密钥与显式 env_deny；minimal：只保留运行所需白名单 + env_allow。
-    两者都不会剔除 PATH / HOME / 代理等必需变量（除非显式写进 env_deny）。
+    后两者都不会剔除 PATH / HOME / 代理等必需变量（除非显式写进 env_deny）。
     """
     c = cfg or {}
     mode = str(c.get("env_mode") or "filtered").lower()

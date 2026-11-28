@@ -14,6 +14,7 @@ Claude Code 风格文件权限自测（纯本地，不连模型、不启服务�
   · 前后端 / 服务端 / 文档接线点静态断言
 """
 from __future__ import annotations
+from server_sources import server_code, server_ast, tools_code, docs_code  # noqa: E402
 
 import os
 import sys
@@ -211,12 +212,12 @@ check("broker 拒绝未知 token", b.resolve("not-exist", "allow_once")[0] is Fa
 check("broker 拒绝非法 action", b.resolve("not-exist", "maybe")[0] is False)
 
 # ---------------------------------------------------------------- 接线点静态断言
-tools_py = (ROOT / "app" / "tools.py").read_text(encoding="utf-8")
+tools_py = tools_code()
 config_py = (ROOT / "app" / "config.py").read_text(encoding="utf-8")
-server_py = (ROOT / "app" / "server.py").read_text(encoding="utf-8")
+server_py = server_code()
 app_js = (ROOT / "static" / "app.js").read_text(encoding="utf-8")
 styles = (ROOT / "static" / "styles.css").read_text(encoding="utf-8")
-readme = (ROOT / "README.md").read_text(encoding="utf-8")
+readme = docs_code()
 check("tools.py 已接入权限判定", "perms.evaluate" in tools_py)
 check("config.py 暴露 permissions", "get_permissions_config" in config_py
       and "save_permissions_config" in config_py)

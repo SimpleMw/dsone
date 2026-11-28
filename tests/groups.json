@@ -1,0 +1,534 @@
+{
+  "version": 1,
+  "groups": {
+    "unit": {
+      "desc": "纯单元 / 桩断言为主，不默认要求外部服务与模型",
+      "default": true,
+      "items": [
+        {
+          "file": "scripts/test_agent_continue.py",
+          "runner": "python",
+          "needs": []
+        },
+        {
+          "file": "scripts/test_approval_and_tool_states.py",
+          "runner": "python",
+          "needs": [
+            "network"
+          ]
+        },
+        {
+          "file": "scripts/test_arg_placeholder_fix.py",
+          "runner": "python",
+          "needs": [
+            "config-write"
+          ]
+        },
+        {
+          "file": "scripts/test_bash_regression.py",
+          "runner": "python",
+          "needs": [
+            "config-write"
+          ]
+        },
+        {
+          "file": "scripts/test_bash_sandbox.py",
+          "runner": "python",
+          "needs": [
+            "model",
+            "network"
+          ]
+        },
+        {
+          "file": "scripts/test_cache_profile_radiance.py",
+          "runner": "python",
+          "needs": [
+            "model"
+          ]
+        },
+        {
+          "file": "scripts/test_config_path.py",
+          "runner": "python",
+          "needs": [
+            "model",
+            "config-write"
+          ]
+        },
+        {
+          "file": "scripts/test_context_events.py",
+          "runner": "python",
+          "needs": []
+        },
+        {
+          "file": "scripts/test_context_pipeline.py",
+          "runner": "python",
+          "needs": [
+            "model",
+            "config-write",
+            "network"
+          ]
+        },
+        {
+          "file": "scripts/test_file_diff.py",
+          "runner": "python",
+          "needs": []
+        },
+        {
+          "file": "scripts/test_final_round.py",
+          "runner": "python",
+          "needs": []
+        },
+        {
+          "file": "scripts/test_history_lookup.py",
+          "runner": "python",
+          "needs": []
+        },
+        {
+          "file": "scripts/test_mcp.py",
+          "runner": "python",
+          "needs": [
+            "config-write",
+            "network"
+          ]
+        },
+        {
+          "file": "scripts/test_memory_guard.py",
+          "runner": "python",
+          "needs": []
+        },
+        {
+          "file": "scripts/test_orchestrate.py",
+          "runner": "python",
+          "needs": []
+        },
+        {
+          "file": "scripts/test_permissions.py",
+          "runner": "python",
+          "needs": [
+            "model",
+            "config-write",
+            "network"
+          ]
+        },
+        {
+          "file": "scripts/test_projects_api.py",
+          "runner": "python",
+          "needs": []
+        },
+        {
+          "file": "scripts/test_prompt_no_split.py",
+          "runner": "python",
+          "needs": []
+        },
+        {
+          "file": "scripts/test_reasoning_rounds.py",
+          "runner": "python",
+          "needs": []
+        },
+        {
+          "file": "scripts/test_reasoning_stream.py",
+          "runner": "python",
+          "needs": []
+        },
+        {
+          "file": "scripts/test_restart_ctl.py",
+          "runner": "python",
+          "needs": []
+        },
+        {
+          "file": "scripts/test_rt_summary.py",
+          "runner": "python",
+          "needs": []
+        },
+        {
+          "file": "scripts/test_run_tasks_advanced.py",
+          "runner": "python",
+          "needs": []
+        },
+        {
+          "file": "scripts/test_run_tasks_stub.py",
+          "runner": "python",
+          "needs": []
+        },
+        {
+          "file": "scripts/test_runtime_env_and_java.py",
+          "runner": "python",
+          "needs": [
+            "config-write"
+          ]
+        },
+        {
+          "file": "scripts/test_session_archive.py",
+          "runner": "python",
+          "needs": []
+        },
+        {
+          "file": "scripts/test_skills.py",
+          "runner": "python",
+          "needs": [
+            "config-write"
+          ]
+        },
+        {
+          "file": "scripts/test_stall_detection.py",
+          "runner": "python",
+          "needs": [
+            "model"
+          ]
+        },
+        {
+          "file": "scripts/test_steering.py",
+          "runner": "python",
+          "needs": [
+            "service",
+            "model"
+          ]
+        },
+        {
+          "file": "scripts/test_subtask_truncated.py",
+          "runner": "python",
+          "needs": []
+        },
+        {
+          "file": "scripts/test_tool_call_json_safety.py",
+          "runner": "python",
+          "needs": []
+        },
+        {
+          "file": "scripts/test_tool_history.py",
+          "runner": "python",
+          "needs": []
+        },
+        {
+          "file": "scripts/test_unified_shell.py",
+          "runner": "python",
+          "needs": []
+        },
+        {
+          "file": "scripts/test_voice.py",
+          "runner": "python",
+          "needs": [
+            "network"
+          ]
+        },
+        {
+          "file": "scripts/test_webfetch.py",
+          "runner": "python",
+          "needs": [
+            "service",
+            "config-write",
+            "network"
+          ]
+        },
+        {
+          "file": "scripts/test_websearch_config.py",
+          "runner": "python",
+          "needs": [
+            "config-write",
+            "network"
+          ]
+        },
+        {
+          "file": "scripts/test_worker_sender.py",
+          "runner": "python",
+          "needs": []
+        }
+      ]
+    },
+    "ui": {
+      "desc": "前端纯函数与浏览器 CDP 冒烟；部分脚本需要 8099 临时服务与 Edge",
+      "default": false,
+      "items": [
+        {
+          "file": "scripts/test_log_render.js",
+          "runner": "node",
+          "needs": [
+            "model"
+          ]
+        },
+        {
+          "file": "scripts/test_ui_cfg_collapse.js",
+          "runner": "node",
+          "needs": [
+            "service",
+            "browser"
+          ]
+        },
+        {
+          "file": "scripts/test_ui_context_events.js",
+          "runner": "node",
+          "needs": []
+        },
+        {
+          "file": "scripts/test_ui_diff_full.js",
+          "runner": "node",
+          "needs": [
+            "service",
+            "browser"
+          ]
+        },
+        {
+          "file": "scripts/test_ui_diff_render.js",
+          "runner": "node",
+          "needs": []
+        },
+        {
+          "file": "scripts/test_ui_file_diff.js",
+          "runner": "node",
+          "needs": [
+            "service",
+            "browser"
+          ]
+        },
+        {
+          "file": "scripts/test_ui_live_metrics.js",
+          "runner": "node",
+          "needs": [
+            "service",
+            "browser"
+          ]
+        },
+        {
+          "file": "scripts/test_ui_mcp_panel.js",
+          "runner": "node",
+          "needs": [
+            "service",
+            "browser",
+            "network"
+          ]
+        },
+        {
+          "file": "scripts/test_ui_orchestrate.js",
+          "runner": "node",
+          "needs": [
+            "service",
+            "browser"
+          ]
+        },
+        {
+          "file": "scripts/test_ui_pure_chat_note.js",
+          "runner": "node",
+          "needs": []
+        },
+        {
+          "file": "scripts/test_ui_reasoning_rounds.js",
+          "runner": "node",
+          "needs": [
+            "browser"
+          ]
+        },
+        {
+          "file": "scripts/test_ui_scrollbar.js",
+          "runner": "node",
+          "needs": [
+            "service",
+            "browser"
+          ]
+        },
+        {
+          "file": "scripts/test_ui_skills_panel.js",
+          "runner": "node",
+          "needs": [
+            "service",
+            "browser"
+          ]
+        },
+        {
+          "file": "scripts/test_ui_steer_button.js",
+          "runner": "node",
+          "needs": [
+            "service",
+            "browser"
+          ]
+        },
+        {
+          "file": "scripts/test_ui_task_order.js",
+          "runner": "node",
+          "needs": [
+            "service",
+            "browser"
+          ]
+        },
+        {
+          "file": "scripts/test_ui_task_panel.js",
+          "runner": "node",
+          "needs": [
+            "service",
+            "browser"
+          ]
+        },
+        {
+          "file": "scripts/test_ui_unified_shell.js",
+          "runner": "node",
+          "needs": [
+            "service",
+            "browser"
+          ]
+        },
+        {
+          "file": "scripts/test_ui_voice.js",
+          "runner": "node",
+          "needs": [
+            "network"
+          ]
+        },
+        {
+          "file": "scripts/test_ui_workspace.js",
+          "runner": "node",
+          "needs": [
+            "service",
+            "browser"
+          ]
+        }
+      ]
+    },
+    "e2e": {
+      "desc": "端到端，需服务 + 本地模型，个别会写配置 / 起浏览器",
+      "default": false,
+      "items": [
+        {
+          "file": "scripts/smoke_e2e.py",
+          "runner": "python",
+          "needs": [
+            "model"
+          ]
+        },
+        {
+          "file": "scripts/test_e2e_context_pipeline.py",
+          "runner": "python",
+          "needs": [
+            "service",
+            "model"
+          ]
+        },
+        {
+          "file": "scripts/test_e2e_diff_live.py",
+          "runner": "python",
+          "needs": [
+            "model"
+          ]
+        },
+        {
+          "file": "scripts/test_e2e_file_diff.py",
+          "runner": "python",
+          "needs": []
+        },
+        {
+          "file": "scripts/test_e2e_force_tool_call.py",
+          "runner": "python",
+          "needs": []
+        },
+        {
+          "file": "scripts/test_e2e_orchestrate.py",
+          "runner": "python",
+          "needs": [
+            "model"
+          ]
+        },
+        {
+          "file": "scripts/test_e2e_rt.py",
+          "runner": "python",
+          "needs": []
+        },
+        {
+          "file": "scripts/test_e2e_session_history.py",
+          "runner": "python",
+          "needs": []
+        },
+        {
+          "file": "scripts/test_e2e_tool_history.py",
+          "runner": "python",
+          "needs": []
+        },
+        {
+          "file": "scripts/test_e2e_worker_comms.py",
+          "runner": "python",
+          "needs": [
+            "model"
+          ]
+        },
+        {
+          "file": "scripts/test_llm_log_e2e.py",
+          "runner": "python",
+          "needs": [
+            "config-write"
+          ]
+        },
+        {
+          "file": "scripts/test_run_tasks_e2e.py",
+          "runner": "python",
+          "needs": [
+            "service"
+          ]
+        },
+        {
+          "file": "scripts/test_task_index_e2e.py",
+          "runner": "python",
+          "needs": []
+        }
+      ]
+    },
+    "demos": {
+      "desc": "命令行示例与探针，人工运行为主",
+      "default": false,
+      "items": [
+        {
+          "file": "scripts/demo_chat.py",
+          "runner": "python",
+          "needs": [
+            "model"
+          ]
+        },
+        {
+          "file": "scripts/demo_context.py",
+          "runner": "python",
+          "needs": []
+        },
+        {
+          "file": "scripts/demo_tasks.py",
+          "runner": "python",
+          "needs": []
+        },
+        {
+          "file": "scripts/demo_tools.py",
+          "runner": "python",
+          "needs": []
+        },
+        {
+          "file": "scripts/probe_llm.py",
+          "runner": "python",
+          "needs": [
+            "model",
+            "config-write"
+          ]
+        },
+        {
+          "file": "scripts/probe_stream_tools.py",
+          "runner": "python",
+          "needs": [
+            "service",
+            "model"
+          ]
+        }
+      ]
+    },
+    "tools": {
+      "desc": "基准测试与一次性修复脚本，非断言测试",
+      "default": false,
+      "items": [
+        {
+          "file": "scripts/bench_256k_context.py",
+          "runner": "python",
+          "needs": [
+            "model"
+          ]
+        },
+        {
+          "file": "scripts/fix_broken_tool_args.py",
+          "runner": "python",
+          "needs": []
+        }
+      ]
+    }
+  }
+}

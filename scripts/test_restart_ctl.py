@@ -3,6 +3,7 @@ r"""重启仲裁自测：不碰真实服务，全部用孤立端口与假 health
 
     D:\soft\miniconda\envs\myenv\python.exe scripts\test_restart_ctl.py
 """
+from server_sources import server_code, server_ast  # noqa: E402
 import os
 import sys
 import time
@@ -118,9 +119,7 @@ class TestRestartCoordinator(unittest.TestCase):
         self.assertEqual(state["new_pid"], 2)
 
     def test_server_health_exposes_instance_id(self):
-        path = os.path.join(BASE, "app", "server.py")
-        with open(path, "r", encoding="utf-8") as f:
-            src = f.read()
+        src = server_code()
         self.assertIn('"instance_id": INSTANCE_ID', src)
         self.assertIn("acquire_server_lock(PORT, INSTANCE_ID)", src)
         self.assertIn("acquire_restart_lock({", src)

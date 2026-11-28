@@ -13,6 +13,7 @@
   · 前后端接线点静态断言（防止改代码时漏掉某一处）
 """
 from __future__ import annotations
+from server_sources import server_code, server_ast  # noqa: E402
 
 import os
 import sys
@@ -432,7 +433,7 @@ def test_wiring():
         return (ROOT / rel).read_text(encoding="utf-8")
 
     al = read("app/agent_loop.py")
-    sv = read("app/server.py")
+    sv = server_code()
     th = read("app/tool_history.py")
     ws = read("app/workspace.py")
     js = read("static/app.js")

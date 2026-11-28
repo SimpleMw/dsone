@@ -35,7 +35,8 @@ def run_case(*, max_rounds, bash_cfg, commands, result_fn, tail="完成"):
     events, calls, exec_log = [], [], []
     orig_stream, orig_exec = AL._stream_model_call, AL._execute_tool
 
-    def fake_stream(model, kwargs, *, sse, stop_event=None):
+    def fake_stream(model, kwargs, *, sse, stop_event=None, **_kw):
+        # 桩对新增采样参数（reasoning_budget 等）保持宽容：契约演进不应误报回归失败
         calls.append(kwargs)
         idx = len(calls) - 1
         if idx >= len(commands):

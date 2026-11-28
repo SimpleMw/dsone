@@ -7,6 +7,7 @@
     D:/soft/miniconda/envs/myenv/python.exe scripts/test_mcp.py
 """
 from __future__ import annotations
+from server_sources import server_code, server_ast  # noqa: E402
 
 import copy
 import json
@@ -541,7 +542,7 @@ def main():
             check(not cfg.save_mcp_config({"inline_limit": "abc"})[0],
                   "非法 inline_limit 被拒绝")
 
-            src = open(os.path.join(root_dir, "app", "server.py"), encoding="utf-8").read()
+            src = server_code()
             check('prompts.get("mcp_tool_prompt")' not in src,
                   "server 不再把 MCP 指南注入 system")
             check("skills_mod.catalog_block(" not in src,

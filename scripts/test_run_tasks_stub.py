@@ -62,7 +62,7 @@ def _stream(content="", tool_calls=None):
     return iter(chunks)
 
 
-def fake_create(client, kwargs):
+def fake_create(client, kwargs, **_kw):
     with mc_lock:
         model_calls["n"] += 1
     msgs = kwargs.get("messages") or []

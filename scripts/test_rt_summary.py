@@ -30,7 +30,7 @@ def make_fake(script):
     （父循环与子任务循环共用同一个队列——顺序即：父#1 → 子#1 → 子#2 → 父#2…）。"""
     state = {"i": 0, "events": []}
 
-    def fake(model, kwargs, *, sse, stop_event=None):
+    def fake(model, kwargs, *, sse, stop_event=None, **_kw):
         i = state["i"]
         state["i"] += 1
         state["events"].append({
@@ -194,6 +194,23 @@ check("用例4 含原始需求", "【用户的原始需求】详细介绍黑洞"
 check("用例4 原始需求带背景限定（防子任务执行父级指令）", "请只完成下面这条子任务指令" in all_text, True)
 check("用例4 含本条子任务指令", "执行子任务甲指令" in all_text, True)
 check("用例4 最终答案不受历史瘦身影响", "## 子任务甲" in r4["text"], True)
+
+# ---------- 防复发：思考预算必须贯穿 run_tasks 参数链 ----------
+# 曾因 run_subtasks 缺 reasoning_budget 参数，子任务循环抛 NameError 被兜底
+# except 吞掉，表现为「每条子任务都无内容」，且后续断言全部失效。
+import ast
+import inspect
+
+check("run_subtasks 声明 reasoning_budget 参数",
+      "reasoning_budget" in inspect.signature(agent_loop.run_subtasks).parameters,
+      True)
+_src = open("app/agent_loop.py", encoding="utf-8").read()
+_calls = [n for n in ast.walk(ast.parse(_src))
+          if isinstance(n, ast.Call) and isinstance(n.func, ast.Name)
+          and n.func.id == "run_subtasks"]
+check("父循环把 reasoning_budget 透传给 run_subtasks",
+      any(any(k.arg == "reasoning_budget" for k in c.keywords) for c in _calls),
+      True)
 
 print("\n" + ("全部通过" if fail == 0 else f"有 {fail} 项失败"))
 sys.exit(1 if fail else 0)

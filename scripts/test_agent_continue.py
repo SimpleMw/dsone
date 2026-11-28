@@ -16,7 +16,7 @@ def make_fake(script, stop_after=None):
     stop_after: 第 N 次调用后置位 stop_event（模拟用户停止）。"""
     state = {"i": 0, "events": []}
 
-    def fake(model, kwargs, *, sse, stop_event=None):
+    def fake(model, kwargs, *, sse, stop_event=None, **_kw):
         i = state["i"]
         state["i"] += 1
         state["events"].append({

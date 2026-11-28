@@ -56,7 +56,7 @@ def _stream(content="", tool_calls=None):
 def streaming(fn):
     """包装假响应函数：流式请求返回 chunk 迭代器；
     非流式请求（降级重试路径）返回原始 dict；异常自然穿透。"""
-    def wrapper(client, kwargs):
+    def wrapper(client, kwargs, **_kw):
         resp = fn(client, kwargs)
         if kwargs.get("stream"):
             msg = resp["choices"][0]["message"]
@@ -99,7 +99,7 @@ en_lock = threading.Lock()
 
 
 @streaming
-def fake_parallel(client, kwargs):
+def fake_parallel(client, kwargs, **_kw):
     msgs = kwargs.get("messages") or []
     has_tool_result = any(isinstance(m, dict) and m.get("role") == "tool" for m in msgs)
     last_user = ""
@@ -145,7 +145,7 @@ o_lock = threading.Lock()
 
 
 @streaming
-def fake_serial(client, kwargs):
+def fake_serial(client, kwargs, **_kw):
     msgs = kwargs.get("messages") or []
     has_tool_result = any(isinstance(m, dict) and m.get("role") == "tool" for m in msgs)
     last_user = ""
@@ -183,7 +183,7 @@ check("group2 在 group1 完成后才开始", order == ["s1-start", "s1-end", "s
 
 
 @streaming
-def fake_invalid(client, kwargs):
+def fake_invalid(client, kwargs, **_kw):
     msgs = kwargs.get("messages") or []
     has_tool_result = any(isinstance(m, dict) and m.get("role") == "tool" for m in msgs)
     if has_tool_result:
@@ -208,7 +208,7 @@ state = {"n": 0}
 
 
 @streaming
-def fake_no_tools(client, kwargs):
+def fake_no_tools(client, kwargs, **_kw):
     state["n"] += 1
     if "tools" in kwargs:
         raise Exception("Error code: 400 - tools parameter is not supported by this model")
@@ -226,7 +226,7 @@ check("未误报 error 事件（或仅一次模型调用失败提示后恢复）
 
 
 @streaming
-def fake_single(client, kwargs):
+def fake_single(client, kwargs, **_kw):
     msgs = kwargs.get("messages") or []
     has_tool_result = any(isinstance(m, dict) and m.get("role") == "tool" for m in msgs)
     last_user = ""
@@ -258,7 +258,7 @@ rounds6 = {"n": 0}
 
 
 @streaming
-def fake_stop(client, kwargs):
+def fake_stop(client, kwargs, **_kw):
     msgs = kwargs.get("messages") or []
     has_tool_result = any(isinstance(m, dict) and m.get("role") == "tool" for m in msgs)
     last_user = ""
@@ -329,7 +329,7 @@ check("父级仍给出综合回答", text6 == "汇总（含未完成项）")
 state7 = {"n": 0}
 
 
-def fake_stream_fail(client, kwargs):
+def fake_stream_fail(client, kwargs, **_kw):
     state7["n"] += 1
     if kwargs.get("stream"):
         raise Exception("Error code: 500 - stream unavailable")
@@ -347,7 +347,7 @@ check("降级内容仍推给前端（delta）",
 state8 = {"n": 0}
 
 
-def fake_stream_mid_fail(client, kwargs):
+def fake_stream_mid_fail(client, kwargs, **_kw):
     state8["n"] += 1
     if kwargs.get("stream"):
         def gen():

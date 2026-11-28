@@ -167,6 +167,13 @@ SUBTASK_RESULT_CHARS = 1500
 # 不会再发生。代码路径完整保留，改回 3 即可恢复旧行为（回滚零成本）。
 AGENT_MAX_CONTINUE = 0
 
+# 任务执行时“达到 max_tokens 上限自动续写”的最大轮数。
+# 默认 0 = 关闭自动续写：只标记 truncated，由前端提示用户显式发送「继续」。
+# 与 agent_loop.AGENT_MAX_CONTINUE 同策（2026-11-19 实测续写在 thinking 开启
+# 时容易连续空转）。代码路径保留，改回 3 即可恢复旧行为：每轮把已生成内容
+# 追加进上下文再要模型接着写，达到上限仍被截断则标记 truncated。
+TASK_MAX_CONTINUE = 0
+
 # 最后一轮（禁用工具后）追加给模型的收尾指令。追加在 work 之后只影响本轮
 # 调用，不写回存盘历史；前缀仍与上一轮逐 token 一致。
 _LAST_ROUND_PROMPT = (
@@ -1860,6 +1867,7 @@ def run_agent_loop(
                     config=config,
                     temperature=temperature,
                     max_tokens=max_tokens,
+                    reasoning_budget=reasoning_budget,
                     stop_event=stop_event,
                     task_stops=task_stops,
                     sse=sse,
@@ -2079,6 +2087,7 @@ def run_subtasks(
     config: dict[str, Any] | None,
     temperature: float | None,
     max_tokens: int | None,
+    reasoning_budget: int | None = None,
     stop_event,
     task_stops: dict[int, threading.Event] | None,
     sse: Callable[[dict], None],

@@ -18,6 +18,7 @@
 运行：D:/soft/miniconda/envs/myenv/python.exe scripts/test_reasoning_stream.py
 """
 from __future__ import annotations
+from server_sources import server_code, server_ast  # noqa: E402
 
 import json
 import sys
@@ -272,7 +273,7 @@ def test_chat_stream():
 
 # ---------------- 5. 接线静态断言 ----------------
 def test_wiring():
-    srv = src("app/server.py")
+    srv = server_code()
     al = src("app/agent_loop.py")
     js = src("static/app.js")
     check("/api/tasks 转发 reasoning",

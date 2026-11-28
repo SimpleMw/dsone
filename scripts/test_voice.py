@@ -8,6 +8,7 @@
 不写 config.json、不启服务、不改任何用户数据。
 """
 from __future__ import annotations
+from server_sources import server_code, server_ast  # noqa: E402
 
 import json
 import os
@@ -115,7 +116,7 @@ check("status：暴露当前音色与候选表",
       and len(st.get("tts_voices", [])) == 4, st)
 
 # ---------------- 5. 静态接线断言 ----------------
-server = (ROOT / "app" / "server.py").read_text(encoding="utf-8")
+server = server_code()
 app_js = (ROOT / "static" / "app.js").read_text(encoding="utf-8")
 index = (ROOT / "static" / "index.html").read_text(encoding="utf-8")
 css = (ROOT / "static" / "styles.css").read_text(encoding="utf-8")

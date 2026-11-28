@@ -14,6 +14,7 @@
 用 managed python 运行：
     python scripts/test_session_archive.py
 """
+from server_sources import server_code, server_ast  # noqa: E402
 import json
 import os
 import sys
@@ -178,13 +179,15 @@ check(not W.unarchive_session(proj_path, "not-exist"), "取消不存在的会话
 
 
 # ---------------- 6. 接线静态断言 ----------------
-srv = src("app/server.py")
+srv = server_code()
 check("search_history" in S._TOOL_ORDER, "_TOOL_ORDER 含 search_history")
 check(S._TOOL_ORDER[-1] == "load_skill",
       "load_skill 仍是末尾（compute_identity 单独 append 的就是它）")
-check(S._TOOL_ORDER[:5] == ("bash", "code", "run_tasks", "websearch",
-                            "webfetch"), "原 5 个内置工具顺序不变")
-check(S._TOOL_ORDER[5] == "search_history",
+check(S._TOOL_ORDER == ("bash", "code", "run_tasks", "orchestrate", "websearch",
+                        "webfetch", "search_history", "schedule_task",
+                        "memory", "load_skill"),
+      "内置工具顺序固定（新增一律追加，不改既有前缀）")
+check(S._TOOL_ORDER[-1] == "load_skill" and "search_history" in S._TOOL_ORDER,
       "新工具插在 load_skill 之前，保证身份指纹与 tools= 顺序一致")
 check('active_tool_names.append("load_skill")' in srv,
       "load_skill 仍由 skills_ctx 在末尾追加（两处顺序才不会错位）")
@@ -208,7 +211,7 @@ check('"search_history": {' in cfg, "默认配置段存在")
 
 js = src("static/app.js")
 check("search_history: {" in js, "前端 TOOL_META 有历史检索卡片")
-check('"search_history"];' in js or '"search_history"]' in js,
+check('"search_history"' in js.split("const DEFAULT_ON", 1)[-1].split("]", 1)[0],
       "前端 DEFAULT_ON 默认打开该开关（否则 getToolStates 恒为 false）")
 check("setSessionArchived" in js, "前端有归档/取消归档入口")
 check("sess-arch-head" in js, "前端有已归档分组")

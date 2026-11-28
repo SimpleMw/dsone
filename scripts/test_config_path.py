@@ -11,6 +11,7 @@
 或仓库根的 config.json；结束时恢复并 reload 一次。
 """
 from __future__ import annotations
+from server_sources import server_code, server_ast  # noqa: E402
 
 import json
 import os
@@ -195,7 +196,7 @@ def run_all(project_cfg: str, user_cfg: str) -> None:
           and C.get_prompts_config()["system_prompt"] == C._DEFAULT_PROMPTS["system_prompt"])
 
     # ---------- 8) 静态断言：接线不能悄悄回退 ----------
-    srv = src("app/server.py")
+    srv = server_code()
     check("8.1 L0 不再写死项目根路径", "config_path=CONFIG_JSON_PATH" not in srv)
     check("8.2 L0 用 active_config_path()", srv.count("active_config_path()") >= 2)
     check("8.3 /api/config 回显来源", "**config_status()" in srv)

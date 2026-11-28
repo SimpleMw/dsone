@@ -5,6 +5,7 @@
       普通模式降级 / 两轮落盘后发给模型的形态稳定性。
 """
 from __future__ import annotations
+from server_sources import server_code, server_ast  # noqa: E402
 
 import json
 import os
@@ -339,7 +340,7 @@ def main():
         with open(os.path.join(root, rel), encoding="utf-8") as f:
             return f.read()
 
-    srv, loop = _src("app/server.py"), _src("app/agent_loop.py")
+    srv, loop = server_code(), _src("app/agent_loop.py")
     ok("tool_entry_from_event(obj)" in srv, "父任务接线到 tool_entry_from_event")
     ok("tool_entry_from_event(o)" in loop, "子任务接线到 tool_entry_from_event")
     ok('"arguments_raw": raw_str' in loop, "SSE tool_call 携带原始参数串")

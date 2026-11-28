@@ -16,6 +16,7 @@
 运行：D:/soft/miniconda/envs/myenv/python.exe scripts/test_final_round.py
 """
 from __future__ import annotations
+from server_sources import server_code, server_ast  # noqa: E402
 
 import json
 import sys
@@ -179,7 +180,7 @@ def test_loop_unfinished() -> None:
              "<parameter=command>sed -n 3607,3625p app.js")
     events: list[dict] = []
 
-    def fake(model, kwargs, *, sse, stop_event=None):
+    def fake(model, kwargs, *, sse, stop_event=None, **_kw):
         for i in range(0, len(raw), 200):
             sse({"type": "delta", "content": raw[i:i + 200]})
         return {"content": raw, "reasoning": "", "tool_calls": [],
@@ -228,7 +229,7 @@ def _run_fake(raw: str, reasoning: str = "", finish: str = "length"):
     """用假模型跑一轮 agent loop，返回 (最终文本, SSE 事件, result_meta)。"""
     events: list[dict] = []
 
-    def fake(model, kwargs, *, sse, stop_event=None):
+    def fake(model, kwargs, *, sse, stop_event=None, **_kw):
         for i in range(0, len(raw), 200):
             sse({"type": "delta", "content": raw[i:i + 200]})
         return {"content": raw, "reasoning": reasoning, "tool_calls": [],
@@ -296,7 +297,7 @@ def test_loop_tool_round_think_fragment() -> None:
     sent: list[list] = []
     state = {"n": 0}
 
-    def fake(model, kwargs, *, sse, stop_event=None):
+    def fake(model, kwargs, *, sse, stop_event=None, **_kw):
         state["n"] += 1
         sent.append(kwargs.get("messages") or [])
         if state["n"] == 1:
@@ -359,7 +360,7 @@ def test_history() -> None:
 
 
 def test_wiring() -> None:
-    srv = (ROOT / "app/server.py").read_text(encoding="utf-8")
+    srv = server_code()
     wsp = (ROOT / "app/workspace.py").read_text(encoding="utf-8")
     js = (ROOT / "static/app.js").read_text(encoding="utf-8")
     check("done 事件写 completion 段", '"completion": {' in srv)

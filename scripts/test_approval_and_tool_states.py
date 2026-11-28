@@ -13,6 +13,7 @@
 纯本地断言：不连模型、不启服务、不写真实 config.json。
 """
 from __future__ import annotations
+from server_sources import server_code, server_ast, tools_code  # noqa: E402
 
 import os
 import sys
@@ -244,7 +245,7 @@ check("拒绝结果给出可操作提示",
 
 print("=== 6. 接线静态断言 ===")
 
-server_py = read("app/server.py")
+server_py = server_code()
 for name, needle in [
     ("服务端读取 tool_states", "payload.get(\"tool_states\")"),
     ("服务端定义 _session_on", "def _session_on"),
@@ -275,7 +276,7 @@ for name, needle in [
 ]:
     check(name, needle in perm_py, needle)
 
-tools_py = read("app/tools.py")
+tools_py = tools_code()
 check("payload 带 ask_reasons", "\"ask_reasons\": dec.ask_reasons" in tools_py)
 check("payload 带 network_hosts", "\"network_hosts\": dec.network_hosts" in tools_py)
 check("网络审批标 network", "ask_reasons=[\"network\"]" in tools_py)

@@ -40,31 +40,22 @@ scripts/_*
 *.bak-*
 /.dsone_tmp_*.py
 /static/*.tar.gz
-# 本机辅助脚本 / 基准测试报告
-/.restart-dsone-helper.bat
+# 基准测试报告
 /scripts/bench_256k_report.json
 /scripts/bench_256k_clean_report.json
 /scripts/bench_256k_session_report.json
 /scripts/bench_256k_smoke.json
 /.tmp_*
 
-# 运行期日志 / 一次性调试脚本（2026-11-27 清理）
+# 运行期日志
 /server.log
-/.bat-*.log
-/.bat-*.txt
-/.t2.bat
-/.patch_appjs.py
-/.relaunch.ps1
-/dsone-cleanup.ps1
 /logs/
+
+# 一次性重启调试脚本归档（2026-11-27 / 2026-11-28 两轮清理，不入库）
 /restart-scripts-archived/
 
 # 语音模型二进制（手动放置，不入库）
 /models/
-# 语音测试产物 / 一次性重启调试
+# 语音测试产物
 /tts_samples/
 /static/test_tts.wav
-/restart_test.py
-/restart_test_result.txt
-/restart_test_stdout.txt
-/detached_launcher.py

@@ -1,10 +1,12 @@
 # llm.py / agent_loop.py 手工适配 smolagents 的 ChatMessage 形态与 prompt 转换，
 # 升级可能破坏兼容逻辑、进而改变缓存计算身份（前缀逐 token 失效）。
-# 已验证版本：smolagents 1.26.0（openai 3.37.0）。升级前请跑回归自测。
+# 已验证版本：smolagents 1.26.0 + openai 3.37.0（成对验证，升级前请跑回归自测）。
 smolagents==1.26.0
+openai==3.37.0
+
 # 本地 ONNX embedding（bge-small-zh-v1.5 int8），供 app/embedding.py 使用
-onnxruntime
+onnxruntime==1.32.0
 
 # TTS 在线后端（edge 音色，晓晓）+ MP3 解码（miniaudio 内置 minimp3）
-edge-tts
-miniaudio
+edge-tts==7.3.1
+miniaudio==1.73
