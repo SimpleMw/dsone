@@ -11,7 +11,8 @@ reload_config 热重载）：
     "open_id": "ou_xxx",          # 收件人（飞书用户 open_id）
     "base_url": "https://dsone.dd-wxp.fun:4467",   # 推送按钮跳转用
     "push_chat_done": true,       # 对话回合完成时推送
-    "push_job_done": true         # 定时任务完成时推送
+    "push_job_done": true,        # 定时任务完成时推送
+    "push_restart": true          # 服务重启开始 / 完成时推送
   }
 }
 
@@ -92,8 +93,12 @@ def _merge_cfg(override: dict | None) -> dict:
 
 
 def push_card(title: str, md: str, url: str = "",
-              override: dict | None = None) -> bool:
-    """异步发一条飞书卡片；返回是否已受理（未启用/缺配置返回 False）。
+              override: dict | None = None, sync: bool = False) -> bool:
+    """发一条飞书卡片；返回是否已受理（未启用/缺配置返回 False）。
+
+    默认异步（daemon 线程，不阻塞调用方）；sync=True 时同步发送并等待
+    完成，返回 True/False 表示是否真正送达——供进程即将退出的调用方
+    （如 restart_watchdog）使用，避免线程随进程被杀、请求发不出去。
 
     override：任务级 notify 配置（jobs.json 的 notify.feishu），非空字段
     覆盖全局 config.json 的 notify 段；不传 = 纯全局配置。
@@ -103,6 +108,14 @@ def push_card(title: str, md: str, url: str = "",
         return False
     if requests is None:
         return False
+
+    if sync:
+        try:
+            _send_card(cfg, title, md, url)
+            return True
+        except Exception as e:  # noqa: BLE001
+            print(f"[notify] 飞书推送失败: {type(e).__name__}: {e}")
+            return False
 
     def _run():
         try:
@@ -171,3 +184,29 @@ def notify_approval_required(session_name: str, command: str, reason: str,
           f"**原因**：{reason}\n\n"
           f"⏳ {timeout_seconds} 秒内未处理将自动拒绝，请尽快打开会话处理")
     return push_card(f"🔐 「{session_name}」需要授权", md, session_url)
+
+
+def notify_restart_starting(old_instance: str = "", old_pid: int = 0) -> bool:
+    """服务即将重启 → 手机飞书（浏览器关着 / 人在手机上也能感知）。"""
+    cfg = dict(NOTIFY_CONFIG)
+    if not cfg.get("push_restart", True):
+        return False
+    md = ("**旧实例**：`%s`（pid=%s）\n\n"
+          "等待在途回合结束后退出，watchdog 拉起新进程并验证健康。"
+          % ((old_instance or "未知")[:8], old_pid or "?"))
+    # sync=True：server 推完即进入退出倒计时，异步线程可能来不及发完
+    return push_card("🔄 dsone 服务开始重启", md, str(cfg.get("base_url") or ""),
+                     sync=True)
+
+
+def notify_restart_done(old_instance: str = "", new_instance: str = "",
+                        new_pid: int = 0, elapsed: float = 0.0) -> bool:
+    """新进程通过 /api/health（pid + instance_id 都变了）→ 手机飞书。"""
+    cfg = dict(NOTIFY_CONFIG)
+    if not cfg.get("push_restart", True):
+        return False
+    md = ("**旧实例**：`%s` → **新实例**：`%s`（pid=%s）\n\n"
+          "健康检查通过，用时 %.1fs。"
+          % ((old_instance or "未知")[:8], (new_instance or "未知")[:8],
+             new_pid or "?", elapsed))
+    return push_card("✅ dsone 服务重启完成", md, str(cfg.get("base_url") or ""))

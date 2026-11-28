@@ -7337,6 +7337,76 @@ if (_toolsRefreshBtn) {
   });
 }
 
+
+// ===================== 重启感知（A 轮询 / C 系统通知） =====================
+// /api/health 返回 instance_id（每次启动随机 uuid）。页面常驻时服务重启 =
+// 轮询失败（横幅提示）→ 恢复后 instance_id 变化 → toast + 浏览器系统通知。
+let _serverInstanceId = null;
+let _healthPollTimer = null;
+let _healthUnhealthy = 0;
+
+function _sysNotify(title, body) {
+  if (!("Notification" in window)) return;
+  if (Notification.permission !== "granted") return;
+  if (localStorage.getItem("dsone_sys_notify") !== "1") return;
+  try {
+    const n = new Notification(title, {
+      body: body,
+      tag: "dsone-restart",
+      icon: "/static/favicon.ico",
+    });
+    n.onclick = () => { window.focus(); n.close(); };
+  } catch (e) {}
+}
+
+async function _healthTick() {
+  try {
+    const r = await fetch("/api/health", { cache: "no-store" });
+    if (!r.ok) throw new Error("http " + r.status);
+    const d = await r.json();
+    const inst = String(d.instance_id || "");
+    if (_healthUnhealthy > 0) {
+      const prev = _serverInstanceId;
+      _healthUnhealthy = 0;
+      _hideRestartBanner();
+      if (inst && prev && inst !== prev) {
+        const msg = "✅ dsone 服务已重启完成（新实例 " + inst.slice(0, 8)
+          + "，已运行 " + (d.uptime || 0) + "s）";
+        toast(msg);
+        _sysNotify("dsone 重启完成", "新实例 " + inst.slice(0, 8) + "，已运行 " + (d.uptime || 0) + "s");
+        try { refreshCurrentSessionMessages(); } catch (e) {}
+      } else if (!prev) {
+        // 页面加载时服务尚未就绪、随后才恢复：无法判断是否换了实例
+        toast("✅ dsone 服务已恢复连接");
+      }
+    }
+    if (inst) _serverInstanceId = inst;
+  } catch (e) {
+    _healthUnhealthy++;
+    if (_healthUnhealthy === 1) _showRestartBanner();
+  }
+}
+
+function _showRestartBanner() {
+  let b = document.getElementById("restartBanner");
+  if (b) return;
+  b = document.createElement("div");
+  b.id = "restartBanner";
+  b.style.cssText = "position:fixed;top:0;left:0;right:0;z-index:9999;" +
+    "background:#b45309;color:#fff;text-align:center;padding:6px 0;font-size:13px;";
+  b.textContent = "⏳ dsone 服务连接中断（可能正在重启），正在自动重连…";
+  document.body.appendChild(b);
+}
+function _hideRestartBanner() {
+  const b = document.getElementById("restartBanner");
+  if (b) b.remove();
+}
+
+function startHealthPolling() {
+  if (_healthPollTimer) return;
+  _healthPollTimer = setInterval(_healthTick, 5000);
+}
+
 // ===================== 启动 =====================
 // 服务健康检查：未就绪（正在重启/未启动）时显示顶部横幅，每 3s 重试，
 // 就绪后自动消失并重新初始化。
@@ -7352,8 +7422,13 @@ async function checkServerHealth() {
   };
   const hideBanner = () => { if (banner) { banner.remove(); banner = null; } };
   try {
-    const r = await fetch("/api/health");
-    if (r.ok) { hideBanner(); return true; }
+    const r = await fetch("/api/health", { cache: "no-store" });
+    if (r.ok) {
+      const d = await r.json().catch(() => ({}));
+      const inst = String(d.instance_id || "");
+      if (inst) _serverInstanceId = inst;
+      hideBanner(); return true;
+    }
   } catch (e) {}
   showBanner();
   return false;
@@ -7385,6 +7460,45 @@ async function initApp() {
   await loadPrompts();
   await loadWorkspaceSettings();
   loadTree();
+  startHealthPolling();
+  initSysNotifyToggle();
+}
+
+// C：浏览器系统通知开关（持久化到 localStorage；默认关，需用户主动开启
+// 并允许本站通知权限）
+function initSysNotifyToggle() {
+  const el = document.getElementById("sysNotifyToggle");
+  if (!el) return;
+  const on = localStorage.getItem("dsone_sys_notify") === "1";
+  _paintSysNotify(el, on);
+  el.addEventListener("click", async () => {
+    const cur = localStorage.getItem("dsone_sys_notify") === "1";
+    if (!cur) {
+      if (!("Notification" in window)) {
+        toast("当前浏览器不支持系统通知");
+        return;
+      }
+      const perm = await Notification.requestPermission();
+      if (perm !== "granted") {
+        toast("未获得通知权限，请在浏览器地址栏允许本站通知后重试");
+        return;
+      }
+      localStorage.setItem("dsone_sys_notify", "1");
+      _paintSysNotify(el, true);
+      toast("🔔 系统通知已开启（服务重启完成时会弹通知）");
+    } else {
+      localStorage.setItem("dsone_sys_notify", "0");
+      _paintSysNotify(el, false);
+      toast("系统通知已关闭");
+    }
+  });
+}
+function _paintSysNotify(el, on) {
+  el.style.background = on ? "#1d4ed8" : "";
+  el.style.color = on ? "#fff" : "";
+  el.title = on
+    ? "系统通知已开启（服务重启完成时弹浏览器通知）；点击关闭"
+    : "开启后，服务重启完成时弹浏览器系统通知（需先允许本站通知）";
 }
 
 // 任务执行开关：是否执行前先弹面板确认（默认开启）

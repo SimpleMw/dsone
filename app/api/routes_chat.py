@@ -859,6 +859,11 @@ def _handle_restart(self):
     restart_rc.write_state("requested", PORT,
                            generation=generation, old_pid=os.getpid(),
                            old_instance=INSTANCE_ID)
+    # 重启感知 B：推「开始重启」卡片（daemon 线程，失败不影响重启流程）
+    try:
+        notify.notify_restart_starting(INSTANCE_ID, os.getpid())
+    except Exception:
+        pass
 
     base_dir = PROJECT_ROOT
     env = dict(os.environ)

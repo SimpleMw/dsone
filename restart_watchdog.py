@@ -19,6 +19,8 @@ if BASE_DIR not in sys.path:
     sys.path.insert(0, BASE_DIR)
 
 from app import restart_coordinator as rc
+from app import notify as _notify
+from app.config import active_config_path
 
 HOST = os.environ.get("CHAT_HOST", "127.0.0.1")
 DEFAULT_PORT = int(os.environ.get("CHAT_PORT", "4466"))
@@ -122,9 +124,28 @@ def main() -> int:
                    new_pid=health.get("pid"),
                    new_instance=health.get("instance_id"))
     rc.release_restart_lock(port)
+    elapsed = time.time() - started
     _log("新进程已就绪 ✓ pid=%s instance=%s（用时 %.1fs）" % (
-        health.get("pid"), str(health.get("instance_id"))[:8],
-        time.time() - started))
+        health.get("pid"), str(health.get("instance_id"))[:8], elapsed))
+    # 重启感知 B：推「重启完成」卡片。watchdog 独立进程，直接读生效
+    # config.json 的 notify 段（不依赖 server 进程内存里的 NOTIFY_CONFIG）。
+    try:
+        import json as _json
+        with open(active_config_path(), "r", encoding="utf-8") as _f:
+            _ncfg = _json.load(_f).get("notify") or {}
+        if _ncfg.get("push_restart", True) and _ncfg.get("app_id")                 and _ncfg.get("open_id"):
+            # sync=True：watchdog 推完即退出，异步线程会随进程被杀、请求发不出
+            _ok = _notify.push_card(
+                "✅ dsone 服务重启完成",
+                "**旧实例**：`%s` → **新实例**：`%s`（pid=%s）\n\n"
+                "健康检查通过，用时 %.1fs。" % (
+                    (old_instance or "未知")[:8],
+                    str(health.get("instance_id") or "未知")[:8],
+                    health.get("pid") or "?", elapsed),
+                str(_ncfg.get("base_url") or ""), sync=True)
+            _log("飞书「重启完成」卡片已推送" if _ok else "飞书「重启完成」卡片推送失败")
+    except Exception as e:
+        _log("飞书重启完成推送失败（不影响重启）：%s" % e)
     return 0
 
 
