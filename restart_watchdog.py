@@ -92,6 +92,9 @@ def main() -> int:
     python = sys.executable or "python"
     env = dict(os.environ)
     env["CHAT_PORT"] = str(port)
+    # 默认监听局域网（0.0.0.0），方便手机 / 其它设备访问；
+    # 显式设置过 CHAT_HOST 时以环境变量为准；空值视为未设置。
+    env["CHAT_HOST"] = os.environ.get("CHAT_HOST") or "0.0.0.0"
     env["PYTHONIOENCODING"] = "utf-8"
     env["CHAT_QUIET"] = "1"
     inst_dir = os.path.join(rc.LOG_DIR, "instances")

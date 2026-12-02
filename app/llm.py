@@ -89,6 +89,52 @@ def response_field(obj: Any, name: str, default=None):
     return default if v is None else v
 
 
+def _reasoning_to_text(v: Any) -> str | None:
+    """把各种形态的思考值归一成字符串；取不到返回 None。
+
+    兼容：纯字符串 / {text|content|thinking|summary: str} 对象 /
+    这类值的列表（逐段拼接）。
+    """
+    if isinstance(v, str):
+        return v.strip() or None
+    if isinstance(v, dict):
+        for k in ("text", "content", "thinking", "summary"):
+            if isinstance(v.get(k), str) and v[k].strip():
+                return v[k]
+        return None
+    if isinstance(v, list):
+        parts = [_reasoning_to_text(item) for item in v]
+        return "".join(t for t in parts if t) or None
+    return None
+
+
+def extract_reasoning(obj: Any) -> str | None:
+    """从 message / delta 对象里提取思考内容，兼容各家字段命名。
+
+    不同厂商把"思考"放在不同字段：
+        - reasoning_content   智谱 GLM / DeepSeek / qwen 系
+        - reasoning           OpenAI o1/o3
+        - thoughts            Gemini
+        - thinking            部分厂商
+    按上述顺序取第一个非空值；再兜底 content 为数组（Anthropic 风格）
+    时找 thinking / reasoning block。都取不到返回 None。
+    """
+    if obj is None:
+        return None
+    for name in ("reasoning_content", "reasoning", "thoughts", "thinking"):
+        t = _reasoning_to_text(response_field(obj, name))
+        if t:
+            return t
+    content = response_field(obj, "content")
+    if isinstance(content, list):
+        for block in content:
+            if isinstance(block, dict) and block.get("type") in ("thinking", "reasoning"):
+                t = _reasoning_to_text(block.get("thinking") or block.get("text"))
+                if t:
+                    return t
+    return None
+
+
 def cache_stats(hit_tokens: Any, miss_tokens: Any, *,
                 source: str = "usage",
                 confidence: str = "exact") -> dict[str, Any] | None:
@@ -547,13 +593,10 @@ def call_llm(
         content = getattr(msg, "content", None)
         if content is None and isinstance(msg, dict):
             content = msg.get("content")
-        # thinking 模型在 thinking 未关闭时可能只回 reasoning_content，
-        # 此时兜底用思考内容，避免调用方拿到空回复
+        # thinking 模型在 thinking 未关闭时可能只回思考字段（各家命名不同），
+        # 此时兜底用归一化后的思考内容，避免调用方拿到空回复
         if not content:
-            reasoning = getattr(msg, "reasoning_content", None)
-            if not reasoning and isinstance(msg, dict):
-                reasoning = msg.get("reasoning_content")
-            content = reasoning or ""
+            content = extract_reasoning(msg) or ""
         return content
     if hasattr(response, "content"):
         return response.content
@@ -570,6 +613,7 @@ def stream_llm(
     max_tokens: int | None = None,
     stop_event=None,
     reasoning_budget: int | None = None,
+    force_disable_thinking: bool = False,
 ):
     """
     流式调用大模型，逐段 yield 数据（用于网页 SSE 对话）。
@@ -621,6 +665,7 @@ def stream_llm(
                 "stream_options": {"include_usage": True},
             },
             reasoning_budget=reasoning_budget,
+            force_disable_thinking=force_disable_thinking,
         )
         saw_content = False
         reasoning_buf: list[str] = []
@@ -651,9 +696,11 @@ def stream_llm(
                     if c:
                         saw_content = True
                         yield {"type": "delta", "content": c}
-                    # thinking 开启时 reasoning_content 与 content 可能同片到达，
-                    # 不能用 elif 跳过：实时推 reasoning 事件给前端折叠块展示
-                    rc = getattr(choice.delta, "reasoning_content", None)
+                    # thinking 开启时思考字段与 content 可能同片到达，
+                    # 不能用 elif 跳过：实时推 reasoning 事件给前端折叠块展示。
+                    # 各家字段命名不同（reasoning_content / reasoning / thoughts /
+                    # thinking），统一走 extract_reasoning 归一化。
+                    rc = extract_reasoning(choice.delta)
                     if rc:
                         reasoning_buf.append(rc)
                         yield {"type": "reasoning", "content": rc}

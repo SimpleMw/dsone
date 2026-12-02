@@ -90,6 +90,7 @@
       </div>
       <button class="send attach" id="attachBtn" title="添加图片（最多 4 张，随消息一起发给模型；也可直接粘贴或拖拽图片到输入框）">📎</button>
       <button class="send attach" id="micBtn" title="语音输入：点一下开始录音，再点一下停止并识别（结果填入输入框）" style="display:none">🎤</button>
+      <button class="send attach" id="voiceAutoBtn" title="语音对话模式：关（点一下开启：说一句话自动发送，回复自动朗读）" style="display:none">🎧</button>
       <input type="file" id="attachInput" accept="image/*" multiple style="display:none">
       <button class="send" id="sendBtn">发送</button>
       <button class="send task" id="planBtn" title="把当前输入拆成多个子任务并依次执行">🔧 拆分执行</button>
@@ -170,6 +171,10 @@
           <span class="tab-ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M11 5 6 9H2v6h4l5 4V5z"/><path d="M15.5 8.5a5 5 0 0 1 0 7"/><path d="M18.4 5.6a9 9 0 0 1 0 12.8"/></svg></span>
           语音
         </button>
+        <button class="settings-tab" data-pane="notify">
+          <span class="tab-ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9"/><path d="M10.3 21a1.94 1.94 0 0 0 3.4 0"/></svg></span>
+          通知推送
+        </button>
 
         <div class="settings-group-label">Agent</div>
         <button class="settings-tab" data-pane="tools">
@@ -237,9 +242,13 @@
         <section class="settings-pane active" id="pane-model" data-pane="model">
           <div class="pane-head">
             <div class="pane-title">模型配置</div>
-            <p class="pane-desc">保存在浏览器 localStorage，仅本机生效；服务端默认值见 <code>config.json</code>。</p>
+            <p class="pane-desc">保存写入 <code>~/.dsone/config.json</code> 的 <code>model</code> 段，全局生效、换浏览器不丢；「恢复默认」同样落盘。</p>
           </div>
           <div class="cfg-body" id="grp-model">
+            <label>服务商快捷选择
+              <select id="providerSelect" style="flex:1"></select>
+            </label>
+            <p class="hint">选中即自动填入该厂商的 api_base 与推荐 model_id（均为 OpenAI 兼容协议），再填 api_key 并「测试连接」即可。GLM 思考内容走 <code>reasoning_content</code> 字段，与本地 qwen 系一致，已原生支持。</p>
             <label>model_id
               <input id="modelId" type="text" spellcheck="false" />
             </label>
@@ -405,6 +414,14 @@
             </div>
             <div class="status" id="voiceStatus"></div>
           </div>
+        </section>
+
+        <section class="settings-pane" id="pane-notify" data-pane="notify">
+          <div class="pane-head">
+            <div class="pane-title">通知推送</div>
+            <p class="pane-desc">把会话事件（回复完成 / 定时任务 / 审批等待 / 服务重启）推到手机。渠道卡片由后端注册表渲染，新增渠道（微信 / 钉钉…）后自动出现；保存在 <code>config.json</code> 的 <code>notify</code> 段，保存即热生效。任务级覆盖见「定时任务」面板的通知卡，留空回落本面板设置。</p>
+          </div>
+          <div class="cfg-body" id="grp-notify"></div>
         </section>
 
         <section class="settings-pane" id="pane-tools" data-pane="tools">

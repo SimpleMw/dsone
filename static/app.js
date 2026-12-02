@@ -172,6 +172,50 @@ const TASK_EVENT_TYPES = new Set([
 const CONFIG_KEY = "chat_model_config";
 let modelConfig = null;  // {model_id, api_base, api_key}，随每次 /api/chat 发送
 
+// 主流服务商预设（全部为 OpenAI 兼容 /v1 协议，端点来自各家官方文档）：
+// 选中后自动填入 api_base + 推荐 model_id，api_key 仍需手动填写。
+// 注意：Anthropic 原生 Messages API 不兼容本协议，未列入；需要 Claude 时
+// 走兼容层（如百炼的 Anthropic 兼容端点）或自行适配。
+const PROVIDER_PRESETS = [
+  // ---- 国内 ----
+  { name: "智谱 GLM（bigmodel）", base: "https://open.bigmodel.cn/api/paas/v4", model: "glm-5.4",
+    note: "思考内容在 message.reasoning_content（流式 delta 同字段），与本地 qwen 系一致" },
+  { name: "DeepSeek", base: "https://api.deepseek.com/v1", model: "deepseek-chat",
+    note: "deepseek-chat=V3 对话 / deepseek-reasoner=R1 推理；思考内容走 reasoning_content" },
+  { name: "通义千问 Qwen（百炼 DashScope）", base: "https://dashscope.aliyuncs.com/compatible-mode/v1", model: "qwen-max",
+    note: "qwen-max / qwen-plus / qwen-turbo / qwen3 系；思考走 extra_body.enable_thinking（本端暂未透传）" },
+  { name: "Kimi（Moonshot）", base: "https://api.moonshot.cn/v1", model: "moonshot-v1-128k",
+    note: "moonshot-v1-8k/32k/128k 为稳定 ID；kimi-k2 系新模型建议「获取列表」查看" },
+  { name: "百度千帆（文心）", base: "https://qianfan.baidubce.com/v2", model: "ernie-4.0-turbo-8k",
+    note: "OpenAI 兼容端点 /v2；ernie-4.5 / ernie-4.0 系 ID 建议「获取列表」确认" },
+  { name: "腾讯混元 Hunyuan", base: "https://api.hunyuan.cloud.tencent.com/v1", model: "hunyuan-turbo",
+    note: "hunyuan-turbo / hunyuan-large / hunyuan-standard；ID 建议「获取列表」确认" },
+  { name: "火山方舟（豆包 / DeepSeek）", base: "https://ark.cn-beijing.volces.com/api/v3", model: "",
+    note: "model_id 是控制台里的接入点 ID（如 deepseek-v3-xxx），必须「获取列表」选" },
+  { name: "讯飞星火 Spark", base: "https://spark-api-open.xf-yun.com/v1", model: "generalv4.0",
+    note: "generalv4.0=4.0 Ultra / generalv3.5 / pro-128k；api_key 用 AppId:ApiKey:ApiSecret" },
+  { name: "阶跃 StepFun", base: "https://api.stepfun.com/v1", model: "step-2-16k",
+    note: "step 系 ID 建议「获取列表」确认" },
+  { name: "零一万物 Yi", base: "https://api.lingyiwanwu.com/v1", model: "yi-lightning",
+    note: "yi-lightning / yi-medium / yi-large；ID 建议「获取列表」确认" },
+  { name: "MiniMax", base: "https://api.minimaxi.com/v1", model: "MiniMax-Text-01",
+    note: "旧 abab 系已下线；新模型 ID 建议「获取列表」确认" },
+  { name: "硅基流动 SiliconFlow", base: "https://api.siliconflow.cn/v1", model: "deepseek-ai/DeepSeek-V3",
+    note: "聚合托管开源模型，ID 带厂商前缀" },
+  // ---- 国际 ----
+  { name: "OpenAI", base: "https://api.openai.com/v1", model: "gpt-4o", note: "" },
+  { name: "Google Gemini（OpenAI 兼容端点）", base: "https://generativelanguage.googleapis.com/v1beta/openai", model: "gemini-2.0-flash",
+    note: "走 /v1beta/openai 兼容层；gemini-1.5 / 2.0 系 ID 建议「获取列表」确认" },
+  { name: "Groq", base: "https://api.groq.com/openai/v1", model: "llama-3.3-70b-versatile", note: "" },
+  { name: "Mistral", base: "https://api.mistral.ai/v1", model: "mistral-large-latest", note: "" },
+  { name: "OpenRouter（聚合）", base: "https://openrouter.ai/api/v1", model: "deepseek/deepseek-chat",
+    note: "一个 key 调多家模型，ID 格式 厂商/模型" },
+  // ---- 本地 ----
+  { name: "Ollama（本地）", base: "http://127.0.0.1:11434/v1", model: "", note: "本地 Ollama，model_id 从「获取列表」选" },
+  { name: "LM Studio（本地）", base: "http://127.0.0.1:1234/v1", model: "", note: "LM Studio 内置服务器默认端口 1234" },
+  { name: "vLLM / llama.cpp（本地）", base: "http://127.0.0.1:8000/v1", model: "", note: "自部署服务，端口按实际改" },
+];
+
 // ---- 上下文策略配置（与 config.json 的 context 结构一致）----
 const CTX_KEY = "chat_context_config";
 let contextConfig = null; // {strategy, truncate:{...}, summary:{...}}
@@ -2786,6 +2830,8 @@ async function send() {
         // 逐工具本会话状态：服务端与 tools.*.enabled 做 AND 后决定本轮挂载。
         // 缺字段时服务端视为全开，兼容旧版前端 / 直接调 API。
         tool_states: getToolStates(),
+        // 语音对话模式（豆包式）：服务端强制关思考 + 工具收窄 + 简短口语化
+        voice_mode: _voice.auto || undefined,
         // MCP / Skills 各自的本会话独立开关：显式关掉时不挂对应工具（未设置 = 开）
         use_mcp: agentToolStates.mcp !== false,
         use_skills: agentToolStates.skills !== false,
@@ -2951,6 +2997,22 @@ function showTruncNote(bubble, text) {
     actions.appendChild(el("span", "trunc-note", text));
   }
 }
+
+// ===================== 语音对话模式（豆包式） =====================
+// 开关：ASR 断句后自动发送 + 回复自动朗读 + 服务端关思考/收窄工具
+function setVoiceAuto(on) {
+  _voice.auto = !!on;
+  const b = document.getElementById("voiceAutoBtn");
+  if (b) {
+    b.classList.toggle("on", _voice.auto);
+    b.title = _voice.auto
+      ? "语音对话模式：开（再点退出）"
+      : "语音对话模式：关（点一下开启：说一句话自动发送，回复自动朗读）";
+  }
+  toast(_voice.auto ? "🎧 语音对话模式已开启：说一句话自动发送，回复自动朗读" : "语音对话模式已关闭");
+}
+const _voiceAutoBtn = document.getElementById("voiceAutoBtn");
+if (_voiceAutoBtn) _voiceAutoBtn.addEventListener("click", () => setVoiceAuto(!_voice.auto));
 
 // ===================== SSE 消费（/api/chat 与 /api/chat/stream 共用） =====================
 // 回合与连接解耦后，/api/chat 的本连接只是第一个"观看者"；刷新后重连走
@@ -3157,6 +3219,7 @@ function handleChunk(obj, bubble, acc) {
     scrollToBottom();
   } else if (obj.type === "reasoning") {
     // Agent 工具轮中模型的内部思考：折叠块展示，并随 SSE 实时更新（按轮）
+    noteDelta(obj.content);  // 思考 token 也计入实时速度，纯思考阶段不再卡「等待首 token」
     const r = normalizeRound(obj.round);
     acc.roundReasoning = acc.roundReasoning || {};
     acc.roundReasoning[r] = (acc.roundReasoning[r] || "") + (obj.content || "");
@@ -3244,6 +3307,20 @@ function handleChunk(obj, bubble, acc) {
     }
   } else if (obj.type === "done") {
     acc.completed = true;
+    if (_voice.auto) {
+      // 语音对话模式：自动朗读本条回复 + 排空发送队列
+      try { speakBubble(document.createElement("button"), () => acc.text); } catch (e) {}
+      if (_voice.autoQueue.length) {
+        const _nxt = _voice.autoQueue.shift();
+        setTimeout(() => {
+          const _inp = document.getElementById("input");
+          if (_inp && !_voice.recording && tasks.size === 0 && !busy && !taskBusy && !planning) {
+            _inp.value = _nxt;
+            send();
+          } else { _voice.autoQueue.unshift(_nxt); }
+        }, 150);
+      }
+    }
     // 达到 max_tokens 上限被截断：在气泡操作区加一条可见提示（回答断在中途，
     // 不提示的话用户完全看不出内容不完整；发送“继续”走标准 chat 路径即可接续）
     if (obj.unfinished === true) {
@@ -3379,6 +3456,9 @@ function statusMetricsSuffix() {
   const speed = (p && typeof p.gen_tokens_per_second === "number")
     ? p.gen_tokens_per_second : lastSpeed;
   if (speed && isFinite(speed)) s += " · 输出 " + fmtSpeed(speed) + " tok/s";
+  // KVMem / llama-server 返回 prompt_per_second 时显示 prefill 速度，没有则不显示
+  if (p && typeof p.prefill_tokens_per_second === "number")
+    s += " · prefill " + fmtSpeed(p.prefill_tokens_per_second) + " tok/s";
   return s;
 }
 
@@ -3439,6 +3519,12 @@ function renderLiveStatus() {
   if (c && typeof c.hit_ratio === "number") {
     // 本轮 usage 一到达就去掉「上轮」，直接显示本轮实测命中率
     parts.push((live.hitReady ? "" : "上轮") + cacheSummary(c));
+  }
+  const lp = lastUsage && lastUsage.perf;
+  if (lp && typeof lp.prefill_tokens_per_second === "number") {
+    // 当前轮 prefill 已结束（usage 到达）时显示实测值；生成中为上一轮的值
+    parts.push((live.hitReady ? "" : "上轮") +
+      "prefill " + fmtSpeed(lp.prefill_tokens_per_second) + " tok/s");
   }
   typingEl.textContent = parts.join(" · ");
   typingEl.title = liveStatusTitle();
@@ -5353,19 +5439,72 @@ function setCfgStatus(text, ok) {
   s.className = "status" + (ok === true ? " ok" : ok === false ? " bad" : "");
 }
 async function loadModelConfig() {
+  // 生效来源：服务端 config.json 的 model 段（全局持久，换浏览器不丢）。
+  // localStorage 里的旧值仅在「与服务端不同」时做一次迁移（POST 回服务端），
+  // 迁移成功即清除；迁移失败则静默回落服务端值。
   const def = await getServerConfig();
   let saved = null;
   try { saved = JSON.parse(localStorage.getItem(CONFIG_KEY)); } catch (e) {}
-  const cfg = saved && saved.model_id
-    ? { model_id: saved.model_id, api_base: saved.api_base, api_key: saved.api_key }
-    : { model_id: def.model_id, api_base: def.api_base, api_key: def.api_key };
+  const cfg = { model_id: def.model_id, api_base: def.api_base, api_key: def.api_key };
+  if (saved && saved.model_id && saved.model_id !== (def.model_id || "")) {
+    try {
+      const r = await fetch("/api/config", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ model: { model_id: saved.model_id, api_base: saved.api_base, api_key: saved.api_key } }),
+      });
+      if (r.ok) {
+        const d = await r.json();
+        if (d.model_id) cfg.model_id = d.model_id;
+        if (d.api_base !== undefined) cfg.api_base = d.api_base;
+        if (d.api_key !== undefined) cfg.api_key = d.api_key;
+        localStorage.removeItem(CONFIG_KEY);
+      }
+    } catch (e) { /* 迁移失败：沿用服务端配置 */ }
+  } else if (saved) {
+    localStorage.removeItem(CONFIG_KEY); // 与服务端一致，直接清掉旧值
+  }
   modelConfig = cfg;
   document.getElementById("modelId").value = cfg.model_id || "";
   document.getElementById("apiBase").value = cfg.api_base || "";
   document.getElementById("apiKey").value = cfg.api_key || "";
   setCfgStatus("");
+  syncProviderSelect(cfg.api_base);
   // 已配置 api_base 时后台静默拉取模型列表，实现"打开就在下拉里可选"
   if ((cfg.api_base || "").trim()) fetchModelList(true);
+}
+
+// 初始化「服务商快捷选择」下拉
+function initProviderSelect() {
+  const sel = document.getElementById("providerSelect");
+  if (!sel) return;
+  sel.innerHTML = "";
+  const ph = document.createElement("option");
+  ph.value = ""; ph.textContent = "（自定义 / 手动填写）";
+  sel.appendChild(ph);
+  PROVIDER_PRESETS.forEach((p, i) => {
+    const op = document.createElement("option");
+    op.value = String(i); op.textContent = p.name;
+    sel.appendChild(op);
+  });
+  sel.addEventListener("change", () => {
+    const i = parseInt(sel.value, 10);
+    if (isNaN(i) || i < 0 || i >= PROVIDER_PRESETS.length) return;
+    const p = PROVIDER_PRESETS[i];
+    document.getElementById("apiBase").value = p.base;
+    document.getElementById("modelId").value = p.model;
+    saveModelConfig();
+    setCfgStatus(p.note
+      ? "✓ 已填入 " + p.name + "（" + p.base + "）· " + p.note
+      : "✓ 已填入 " + p.name + "（" + p.base + "），请补 api_key 后测试连接", true);
+    fetchModelList(true); // 拉该厂商真实模型列表，方便精确选 model_id
+  });
+}
+// 当前 api_base 命中预设时同步选中，未命中则显示"自定义"
+function syncProviderSelect(apiBase) {
+  const sel = document.getElementById("providerSelect");
+  if (!sel) return;
+  const idx = PROVIDER_PRESETS.findIndex(p => p.base === (apiBase || "").trim());
+  sel.value = idx >= 0 ? String(idx) : "";
 }
 
 // 一键设置模型：从 api_base 拉取服务端可用模型，填充下拉框
@@ -5426,20 +5565,57 @@ function readCfgInputs() {
     api_key: document.getElementById("apiKey").value.trim(),
   };
 }
-function saveModelConfig() {
+async function saveModelConfig() {
   modelConfig = readCfgInputs();
-  localStorage.setItem(CONFIG_KEY, JSON.stringify(modelConfig));
-  setCfgStatus("✓ 已保存（本浏览器生效）", true);
+  setCfgStatus("保存中…");
+  try {
+    const resp = await fetch("/api/config", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ model: modelConfig }),
+    });
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok || data.ok === false) {
+      setCfgStatus("✗ " + (data.error || "保存失败"), false);
+      return;
+    }
+    // 以服务端回显的生效值为准（model 段与默认字段合并后的完整配置）
+    if (data.model) {
+      modelConfig = { model_id: data.model.model_id, api_base: data.model.api_base, api_key: data.model.api_key };
+      document.getElementById("modelId").value = modelConfig.model_id;
+      document.getElementById("apiBase").value = modelConfig.api_base;
+      document.getElementById("apiKey").value = modelConfig.api_key;
+    }
+    localStorage.removeItem(CONFIG_KEY); // 不再存浏览器，服务端 config.json 为唯一事实源
+    _serverConfigCache = null;           // 失效缓存，下次 getServerConfig 重新拉取
+    const savedPath = String(data.config_path || "").replace(/\\/g, "/");
+    setCfgStatus("✓ 已写入 " + (savedPath.split("/").pop() || "config.json") + "（全局生效）", true);
+  } catch (e) {
+    setCfgStatus("✗ " + e.message, false);
+  }
 }
 async function resetModelConfig() {
   let def = {};
   try { def = await (await fetch("/api/config")).json(); } catch (e) {}
-  modelConfig = { model_id: def.model_id || "", api_base: def.api_base || "", api_key: def.api_key || "" };
-  localStorage.setItem(CONFIG_KEY, JSON.stringify(modelConfig));
+  const defaults = { model_id: def.model_id || "", api_base: def.api_base || "", api_key: def.api_key || "" };
+  // 默认值同样持久化到服务端 config.json（与其余设置行为一致）
+  try {
+    const resp = await fetch("/api/config", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ model: defaults }),
+    });
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok || data.ok === false) throw new Error(data.error || "保存失败");
+  } catch (e) {
+    setCfgStatus("✗ 恢复默认失败：" + e.message, false);
+    return;
+  }
+  modelConfig = defaults;
+  localStorage.removeItem(CONFIG_KEY);
+  _serverConfigCache = null;
   document.getElementById("modelId").value = modelConfig.model_id;
   document.getElementById("apiBase").value = modelConfig.api_base;
   document.getElementById("apiKey").value = modelConfig.api_key;
-  setCfgStatus("✓ 已恢复默认", true);
+  setCfgStatus("✓ 已恢复默认（已写入 config.json）", true);
   fetchModelList(true); // 刷新下拉，尽量选中默认模型
 }
 async function testModelConfig() {
@@ -5568,6 +5744,7 @@ function switchSettingsPane(paneId) {
   if (paneId === "cli" && typeof loadCli === "function") loadCli();
   if (paneId === "jobs" && typeof loadJobs === "function") loadJobs();
   if (paneId === "voice" && typeof loadVoice === "function") loadVoice();
+  if (paneId === "notify" && typeof loadNotify === "function") loadNotify();
   // Agent 工具不在这里自动重建卡片：切 tab 只清前端缓存意义有限（服务端内存
   // 配置才是真值），还会和异步重建竞争、冲掉未保存的编辑。统一走右上角
   // 「刷新配置」按钮：它会先让服务端从磁盘重载，再清缓存重建卡片。
@@ -5706,6 +5883,128 @@ function _voicePreview() {
     })
     .catch(e => _voiceStatus("✗ 试听失败：" + e.message, "bad"))
     .finally(() => { btn.disabled = false; });
+}
+
+// ---- 通知推送面板：多渠道（config.json 的 notify 段） ----
+// 渠道字段表 = 单一事实源：与后端 config._NOTIFY_CHANNEL_FIELD_SCHEMA /
+// notify._CHANNEL_SENDERS 同步登记。新增渠道时三处各加一段，前端卡片自动渲染。
+const NOTIFY_CHANNEL_FIELDS = {
+  feishu: [
+    ["enabled", "checkbox", "启用飞书推送"],
+    ["app_id", "text", "App ID"],
+    ["app_secret", "text", "App Secret"],
+    ["open_id", "text", "Open ID（收件人）"],
+    ["base_url", "text", "跳转地址（可空）"],
+  ],
+  // wechat 预留：实现后在 notify.py 登记 sender、config.py 加字段表，这里同步加
+  wechat: [
+    ["enabled", "checkbox", "启用微信推送（预留）"],
+    ["webhook", "text", "Webhook"],
+  ],
+};
+const NOTIFY_CHANNEL_NAMES = { feishu: "飞书", wechat: "微信" };
+const NOTIFY_EVENTS = [
+  ["push_chat_done", "回复完成时推送（默认关，需显式开启）"],
+  ["push_job_done", "定时任务完成时推送（默认开）"],
+  ["push_approval", "权限审批等待时推送（默认开）"],
+  ["push_restart", "服务重启开始 / 完成时推送（默认开）"],
+];
+let _notifyLoaded = false;
+
+function _notifyStatus(msg, cls) {
+  const el = document.getElementById("notifyStatus");
+  if (!el) return;
+  el.textContent = msg;
+  el.className = "status" + (cls ? " " + cls : "");
+}
+
+function _notifyCardHtml(title, bodyHtml) {
+  return '<div class="tool-cfg-card cfg-card"><div class="cfg-card-head">' +
+    title + '</div><div class="cfg-card-body">' + bodyHtml + '</div></div>';
+}
+
+async function loadNotify() {
+  if (_notifyLoaded) return;
+  const wrap = document.getElementById("grp-notify");
+  if (!wrap) return;
+  try {
+    const d = await (await fetch("/api/config", { cache: "no-store" })).json();
+    const n = d.notify || {};
+    const evs = n.events || {};
+    wrap.innerHTML = "";
+    for (const [ck, fields] of Object.entries(NOTIFY_CHANNEL_FIELDS)) {
+      const sub = n[ck] || {};
+      let body = "";
+      for (const [k, type, label] of fields) {
+        const val = sub[k];
+        if (type === "checkbox") {
+          body += '<label class="job-notify-row"><input type="checkbox" data-ch="' +
+            ck + '" data-k="' + k + '"' + (val ? " checked" : "") + '> ' + label + '</label>';
+        } else {
+          body += '<label>' + label +
+            '<input type="text" data-ch="' + ck + '" data-k="' + k +
+            '" value="' + String(val || "").replace(/"/g, "&quot;") +
+            '" spellcheck="false" placeholder="留空" /></label>';
+        }
+      }
+      wrap.insertAdjacentHTML("beforeend", _notifyCardHtml(NOTIFY_CHANNEL_NAMES[ck] || ck, body));
+    }
+    let evBody = "";
+    for (const [k, label] of NOTIFY_EVENTS) {
+      evBody += '<label class="job-notify-row"><input type="checkbox" data-ev="' +
+        k + '"' + (evs[k] ? " checked" : "") + '> ' + label + '</label>';
+    }
+    wrap.insertAdjacentHTML("beforeend", _notifyCardHtml("事件开关", evBody));
+    const row = document.createElement("div");
+    row.className = "row";
+    row.innerHTML = '<button class="btn primary" id="notifySave">保存</button>';
+    wrap.appendChild(row);
+    const st = document.createElement("div");
+    st.className = "status";
+    st.id = "notifyStatus";
+    wrap.appendChild(st);
+    const btn = document.getElementById("notifySave");
+    if (btn) btn.onclick = _notifySave;
+    _notifyLoaded = true;
+  } catch (e) {
+    _notifyStatus("✗ 加载失败：" + e.message, "bad");
+  }
+}
+
+async function _notifySave() {
+  const channels = {};
+  document.querySelectorAll("#grp-notify input[data-ch]").forEach(i => {
+    const ck = i.dataset.ch, k = i.dataset.k;
+    if (!channels[ck]) channels[ck] = {};
+    if (i.type === "checkbox") channels[ck][k] = i.checked;
+    else if (i.value.trim()) channels[ck][k] = i.value.trim();
+  });
+  for (const ck of Object.keys(channels))
+    if (!Object.keys(channels[ck]).length) delete channels[ck];
+  // 事件开关全量写回：未勾选的默认开事件（job_done/approval/restart）必须
+  // 显式写 false，否则后端沿用默认 true
+  const events = {};
+  for (const [k] of NOTIFY_EVENTS) events[k] = false;
+  document.querySelectorAll("#grp-notify input[data-ev]").forEach(i => {
+    if (i.checked) events[i.dataset.ev] = true;
+  });
+  try {
+    const r = await fetch("/api/config", {
+      method: "POST",
+      headers: { "Content-Type": "application" + "/json" },
+      body: JSON.stringify({ notify: { channels, events } }),
+    });
+    const d = await r.json();
+    if (!d.ok) {
+      _notifyStatus("✗ 保存失败：" + (d.error || r.status), "bad");
+      return;
+    }
+    _notifyStatus("✓ 已保存到 " + (d.config_path || "config.json") + "，热生效", "ok");
+    _notifyLoaded = false;
+    loadNotify();
+  } catch (e) {
+    _notifyStatus("✗ 保存失败：" + e.message, "bad");
+  }
 }
 
 document.querySelectorAll(".settings-tab").forEach(t => {
@@ -6707,6 +7006,7 @@ function handleTaskChunk(obj) {
     }
   } else if (obj.type === "reasoning") {
     // 子任务的内部思考：折叠块展示在该分栏列内（与父任务气泡相互独立）
+    noteDelta(obj.content);  // 子任务思考同样计入实时速度
     const col = taskCols[obj.task_index];
     if (col) {
       const r = normalizeRound(obj.round);
@@ -7451,7 +7751,8 @@ async function initApp() {
     if (data.system_prompt) SYSTEM_PROMPT = data.system_prompt;
   } catch (e) {}
   await loadContextConfig();
-  await loadModelConfig();
+  await initProviderSelect();
+  loadModelConfig();
   loadSampling();
   loadTaskConfirm();
   await loadAgentTools();
@@ -7570,21 +7871,8 @@ async function _jobsFetch(body) {
   return r.json();
 }
 
-// ---- 任务通知配置（飞书已实现；微信预留，扩展渠道时加一行即可） ----
-const JOB_NOTIFY_PROVIDERS = {
-  feishu: [
-    ["enabled", "checkbox", "启用飞书推送"],
-    ["app_id", "text", "App ID"],
-    ["app_secret", "text", "App Secret"],
-    ["open_id", "text", "Open ID"],
-    ["base_url", "text", "跳转地址（可空）"],
-  ],
-  // wechat 预留：实现后在前端表单与后端 notify.py 同步登记
-  wechat: [
-    ["enabled", "checkbox", "启用微信推送（预留）"],
-    ["webhook", "text", "Webhook"],
-  ],
-};
+// ---- 任务通知配置（字段表复用设置页的 NOTIFY_CHANNEL_FIELDS，单一事实源） ----
+const JOB_NOTIFY_PROVIDERS = NOTIFY_CHANNEL_FIELDS;
 
 function _jobNotifyValue(notify, k) {
   const sub = (notify && notify.feishu) || {};
@@ -8375,6 +8663,7 @@ const _voice = {
   startedAt: 0, hudTimer: null, level: 0,
   preRoll: [], seg: [], vad: null, noiseFrames: 0, noiseSum: 0,
   asrQueue: Promise.resolve(), pending: 0, done: 0, hadText: false,
+  auto: false, autoQueue: [],
   play: null, cache: new Map(), token: 0,
 };
 window.__voiceEnabled = false;
@@ -8403,6 +8692,8 @@ async function loadVoiceState(attempt) {
 function syncVoiceButtons() {
   const mic = document.getElementById("micBtn");
   if (mic) mic.style.display = window.__voiceEnabled ? "" : "none";
+  const va = document.getElementById("voiceAutoBtn");
+  if (va) va.style.display = window.__voiceEnabled ? "" : "none";
   const title = (_voice.loading && !_voice.ready)
     ? "语音模型加载中，首次朗读可能稍慢；再点一次停止"
     : "朗读这条回复（流式合成；再点一次停止）";
@@ -8571,7 +8862,18 @@ async function asrSegment(buffer) {
   if (d.text) {
     _voice.hadText = true;
     const input = document.getElementById("input");
-    if (input) {
+    if (_voice.auto && d.text.trim()) {
+      // 语音对话模式：直接发送（在途则排队），不留在输入框
+      const txt = d.text.trim();
+      if (tasks.size > 0 || busy || taskBusy || planning) {
+        _voice.autoQueue.push(txt);
+        toast("处理中，已排队：" + txt);
+      } else if (input) {
+        input.value = txt;
+        if (typeof autoGrow === "function") autoGrow(input);
+        send();
+      }
+    } else if (input) {
       const sep = input.value && /[A-Za-z0-9]$/.test(input.value)
         && /^[A-Za-z0-9]/.test(d.text) ? " " : "";
       input.value += sep + d.text;

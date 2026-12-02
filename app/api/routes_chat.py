@@ -867,7 +867,10 @@ def _handle_restart(self):
 
     base_dir = PROJECT_ROOT
     env = dict(os.environ)
-    env.setdefault("CHAT_HOST", HOST)
+    # 重启链上彻底丢弃 CHAT_HOST：本进程环境里可能带着历史污染值
+    # （旧代码 setdefault 固化过 127.0.0.1），一律由 restart_watchdog
+    # 按默认值（0.0.0.0）决定新实例监听地址。
+    env.pop("CHAT_HOST", None)
     env["CHAT_PORT"] = str(PORT)
     if CHAT_TOKEN:
         env["CHAT_TOKEN"] = CHAT_TOKEN

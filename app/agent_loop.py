@@ -1028,7 +1028,8 @@ def _accum_tool_call_frag(tc_frags: dict, tc: Any) -> None:
 def _stream_model_call(model, kwargs: dict, *,
                        sse: Callable[[dict], None],
                        stop_event=None,
-                       reasoning_budget: int | None = None) -> dict:
+                       reasoning_budget: int | None = None,
+                       force_disable_thinking: bool = False) -> dict:
     """
     流式调用模型：content 分片**实时**经 sse 以 delta 事件推送、
     reasoning_content 分片实时以 reasoning 事件推送（思考折叠块），
@@ -1065,6 +1066,7 @@ def _stream_model_call(model, kwargs: dict, *,
             model.client,
             kwargs | {"stream": True, "stream_options": {"include_usage": True}},
             reasoning_budget=reasoning_budget,
+            force_disable_thinking=force_disable_thinking,
         )
         for chunk in stream:
             if stop_event is not None and stop_event.is_set():
@@ -1273,6 +1275,7 @@ def run_agent_loop(
     task_index: int | None = None,
     trace_out: list[dict] | None = None,
     steering=None,
+    force_disable_thinking: bool = False,
     worker_sender: str | None = None,
     worker_bb=None,
 ) -> str:
@@ -1436,7 +1439,8 @@ def run_agent_loop(
         # 日志：登记本轮实际发出的 messages + 参数（面板"📤 发给模型"）
         call_entry = _log_llm_call(sse, request_id, loop_id, _round + 1, model, kwargs)
         sres = _stream_model_call(model, kwargs, sse=sse, stop_event=stop_event,
-                                  reasoning_budget=reasoning_budget)
+                                  reasoning_budget=reasoning_budget,
+                                  force_disable_thinking=force_disable_thinking)
         streamed = sres["pushed"]
         round_finish = ""  # 本轮 finish_reason（"length" = 被 max_tokens 截断）
 
@@ -2451,7 +2455,8 @@ def _summarize_after_max_rounds(
         "max_tokens": max_tokens,
     }
     sres = _stream_model_call(model, kwargs, sse=sse, stop_event=stop_event,
-                              reasoning_budget=reasoning_budget)
+                              reasoning_budget=reasoning_budget,
+                              force_disable_thinking=force_disable_thinking)
     if sres["error"] is not None:
         if sres["pushed"]:
             # 已推送部分内容：已显示的部分即为总结，另报一条中断提示

@@ -513,9 +513,66 @@ PERMISSIONS_CONFIG: dict[str, Any] = _deep_merge(
 STEERING_CONFIG: dict[str, Any] = _deep_merge(
     _DEFAULT_STEERING, _APP_CONFIG.get("steering", {}))
 
-# 飞书推送（企业自建应用机器人）：app/notify.py 使用；
-# enabled=false 或缺 app_id/open_id 时 notify 模块整体静默。
-NOTIFY_CONFIG: dict[str, Any] = dict(_APP_CONFIG.get("notify", {}) or {})
+# 通知推送（多渠道）：app/notify.py 使用。
+# 结构：{ "feishu": {...}, "wechat": {...}, "events": {push_chat_done: ...} }
+# 渠道字段白名单：前端可写入 config.json 的渠道字段（新渠道在 notify.py 登记
+# sender 后，在这里加一行字段表即可）。事件开关白名单见 _NOTIFY_EVENT_KEYS。
+_NOTIFY_CHANNEL_FIELD_SCHEMA: dict[str, dict[str, tuple[str, Any]]] = {
+    "feishu": {
+        "enabled": ("bool", None),
+        "app_id": ("str", None),
+        "app_secret": ("str", None),
+        "open_id": ("str", None),
+        "base_url": ("str", None),
+    },
+    # wechat 预留：实现后在 notify.py 登记 sender，这里同步加字段表
+    "wechat": {
+        "enabled": ("bool", None),
+        "webhook": ("str", None),
+    },
+}
+_NOTIFY_EVENT_KEYS = ("push_chat_done", "push_job_done", "push_approval",
+                      "push_restart")
+
+
+def normalize_notify_cfg(raw: Any) -> dict:
+    """把任意来源的 notify 段归一化成 {渠道: {字段}, "events": {...}}。
+
+    兼容旧版扁平结构（顶层直接 app_id/app_secret/open_id/base_url + 事件开关）：
+    自动收进 feishu 子段。任务级 / 工作空间级 / 全局三层共用同一函数，
+    保证结构一致、合并逻辑通用。
+    """
+    if not isinstance(raw, dict):
+        raw = {}
+    out: dict[str, Any] = {}
+    events: dict[str, bool] = {}
+    flat_feishu: dict[str, Any] = {}
+    for k, v in raw.items():
+        if k in _NOTIFY_EVENT_KEYS:
+            events[k] = bool(v)
+        elif k == "events":
+            if isinstance(v, dict):
+                for ek, ev in v.items():
+                    if ek in _NOTIFY_EVENT_KEYS:
+                        events[ek] = bool(ev)
+        elif k in _NOTIFY_CHANNEL_FIELD_SCHEMA:
+            sub = v if isinstance(v, dict) else {}
+            out[k] = {fk: fv for fk, fv in sub.items()
+                      if fk in _NOTIFY_CHANNEL_FIELD_SCHEMA[k]}
+        elif k in _NOTIFY_CHANNEL_FIELD_SCHEMA["feishu"]:
+            # 旧扁平结构：收进 feishu
+            flat_feishu[k] = v
+        # 未知键丢弃（白名单外的渠道 / 字段不进入内存配置）
+    if flat_feishu:
+        cur = dict(out.get("feishu") or {})
+        for k, v in flat_feishu.items():
+            cur.setdefault(k, v)
+        out["feishu"] = cur
+    out["events"] = events
+    return out
+
+
+NOTIFY_CONFIG: dict[str, Any] = normalize_notify_cfg(_APP_CONFIG.get("notify"))
 
 
 def reload_config() -> None:
@@ -546,7 +603,7 @@ def _reload_config_unlocked() -> None:
                                   _APP_CONFIG.get("permissions", {}))
     new_steering = _deep_merge(_DEFAULT_STEERING,
                                _APP_CONFIG.get("steering", {}))
-    new_notify = dict(_APP_CONFIG.get("notify", {}) or {})
+    new_notify = normalize_notify_cfg(_APP_CONFIG.get("notify"))
     DEFAULT_CONFIG.clear(); DEFAULT_CONFIG.update(new_model)
     CONTEXT_CONFIG.clear(); CONTEXT_CONFIG.update(new_context)
     TOOLS_CONFIG.clear(); TOOLS_CONFIG.update(new_tools)
@@ -632,6 +689,8 @@ _VOICE_DEFAULTS: dict[str, Any] = {
     "tts_chunk_chars": 120,     # 送进引擎的单个文本块长度（影响首句延迟）
     "tts_max_chars": 6000,      # 单次朗读文本硬上限（防滥用）
     "tts_cache_size": 24,       # 合成结果 LRU 条数，0 = 关闭
+    "mode": False,              # 语音对话（豆包式）：关思考+收窄工具+自动发送/朗读
+    "mode_tools": ["websearch", "webfetch"],  # 语音模式允许的工具白名单
 }
 
 
@@ -652,7 +711,63 @@ _VOICE_FIELD_SCHEMA: dict[str, tuple[str, tuple[int, int] | tuple[str, ...] | No
     "tts_edge_voice": ("str", None),
     "tts_sid": ("int", (1, 256)),
     "tts_speed": ("float", (0.5, 2.0)),
+    "mode": ("bool", None),
 }
+
+
+def get_notify_config() -> dict:
+    """返回当前通知配置（归一化后的副本：{渠道: {...}, "events": {...}}）。"""
+    return deepcopy(NOTIFY_CONFIG)
+
+
+def save_notify_config(partial: dict) -> tuple[bool, str]:
+    """保存全局通知配置（读-改-写-重载整段持锁）。
+
+    partial 结构同 get_notify_config：{渠道: {字段}, "events": {...}}；
+    渠道 / 字段 / 事件键均按白名单校验，未知项一律拒绝。
+    落盘为嵌套结构（旧扁平结构读时自动归一化，保存后统一写成嵌套）。
+    """
+    with _CONFIG_LOCK:
+        if not isinstance(partial, dict):
+            return False, "notify 配置必须是对象"
+        base = _read_raw_config()
+        if base is None:
+            return False, "生效配置解析失败，已保留原文件未修改（详见服务端日志）"
+        cur = normalize_notify_cfg(base.get("notify"))
+        channels = partial.get("channels")
+        if isinstance(channels, dict):
+            for ck, csub in channels.items():
+                schema = _NOTIFY_CHANNEL_FIELD_SCHEMA.get(ck)
+                if schema is None:
+                    return False, f"未知通知渠道：{ck}"
+                if not isinstance(csub, dict):
+                    return False, f"渠道 {ck} 配置必须是对象"
+                curc = dict(cur.get(ck) or {})
+                for fk, fv in csub.items():
+                    if fk not in schema:
+                        return False, f"渠道 {ck} 含未知字段：{fk}"
+                    coerced, err = _coerce_tool_field(schema[fk][0], fv, fk,
+                                                      schema[fk][1])
+                    if err:
+                        return False, err
+                    curc[fk] = coerced
+                cur[ck] = curc
+        evs = partial.get("events")
+        if isinstance(evs, dict):
+            for k, v in evs.items():
+                if k not in _NOTIFY_EVENT_KEYS:
+                    return False, f"未知事件开关：{k}"
+                coerced, err = _coerce_tool_field("bool", v, k, None)
+                if err:
+                    return False, err
+                cur["events"][k] = coerced
+        if not isinstance(channels, dict) and not isinstance(evs, dict):
+            return False, "notify 缺少 channels / events 对象"
+        base["notify"] = cur
+        if not _write_config_json(base):
+            return False, "写入 ~/.dsone/config.json 失败（请检查目录权限）"
+        reload_config()
+        return True, ""
 
 
 def save_voice_config(partial: dict) -> tuple[bool, str]:
@@ -959,6 +1074,41 @@ _PERMISSION_FS_FIELDS: tuple[str, ...] = (
 )
 _PERMISSION_FS_SCALARS: tuple[str, ...] = ("readMode",)
 _PERMISSION_OPAQUE_FIELDS: tuple[str, ...] = ("mode", "extra", "exempt", "audit")
+
+
+def save_model_config(partial: dict) -> tuple[bool, str]:
+    """保存模型配置（读-改-写-重载整段持锁，避免并发保存丢失更新）。
+
+    partial 形如 {"model_id": "...", "api_base": "http://...", "api_key": "***"}；
+    只接受这三个字段（disable_thinking / reasoning_budget_tokens 等高级项仍由
+    手改 config.json 管理，不进前端表单）。api_base 非空时必须是 http(s) 地址。
+    写入时保留 context / tools / prompts 等其它段落。
+    返回 (ok, error)：ok=False 时 error 为原因。
+    """
+    if not isinstance(partial, dict) or not partial:
+        return False, "model 配置必须是对象"
+    allowed = {"model_id", "api_base", "api_key"}
+    for k in partial:
+        if k not in allowed:
+            return False, f"model 配置含未知字段：{k}"
+    for k, v in partial.items():
+        if not isinstance(v, str):
+            return False, f"{k} 必须是字符串"
+    api_base = partial.get("api_base")
+    if api_base is not None and api_base.strip() and not api_base.strip().startswith(("http://", "https://")):
+        return False, "api_base 必须是 http:// 或 https:// 开头的地址"
+    with _CONFIG_LOCK:
+        base = _read_raw_config()
+        if base is None:
+            return False, "生效配置解析失败，已保留原文件未修改（详见服务端日志）"
+        model = dict(base.get("model") or {})
+        for k, v in partial.items():
+            model[k] = v.strip()
+        base["model"] = model
+        if not _write_config_json(base):
+            return False, "写入 ~/.dsone/config.json 失败（请检查目录权限）"
+        _reload_config_unlocked()
+        return True, ""
 
 
 def save_permissions_config(partial: dict) -> tuple[bool, str]:

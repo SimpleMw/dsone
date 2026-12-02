@@ -12,7 +12,7 @@ import time
 import uuid
 from datetime import datetime
 
-from ..config import CONTEXT_CONFIG, DEFAULT_CONFIG, NOTIFY_CONFIG, TOOLS_CONFIG, active_config_path, get_cache_profile_config, get_cli_config, get_mcp_config, get_permissions_config, get_prompts_config, get_skills_config, save_permissions_config, save_tools_config
+from ..config import CONTEXT_CONFIG, DEFAULT_CONFIG, NOTIFY_CONFIG, TOOLS_CONFIG, active_config_path, get_cache_profile_config, get_cli_config, get_mcp_config, get_permissions_config, get_prompts_config, get_skills_config, get_voice_config, save_permissions_config, save_tools_config
 from ..llm import UNFINISHED_ANSWER_PLACEHOLDER, call_llm, content_text, sanitize_messages, stream_llm
 from ..context_manager import append_runtime_context, apply_context_strategy, compute_identity
 from ..tools import bash_tool_schema, code_tool_schema, describe_cli_registry, describe_shell_env, memory_tool_schema, orchestrate_tool_schema, run_tasks_tool_schema, schedule_task_tool_schema, search_history_tool_schema, webfetch_tool_schema, websearch_tool_schema
@@ -22,6 +22,15 @@ from ..agent_loop import run_agent_loop
 from ..agent_loop import TASK_MAX_CONTINUE
 from .. import memory_prefetch as _mp
 from ..tools import _TOOL_ORDER
+
+# 语音模式（豆包式）L3 提示词：简短口语化、不输出代码/表格
+VOICE_MODE_PROMPT = (
+    "【语音模式】用户正在语音对话，请遵守：\n"
+    "1. 用简短口语化的中文回答，每次 1~3 句话，避免长段落、列表和分点；\n"
+    "2. 不要输出代码块、表格或 Markdown 格式；\n"
+    "3. 需要查证时直接调用工具，工具返回后用一句话简述结果；\n"
+    "4. 问题不适合语音（如需大段代码或详细文档）时，简短说明并提示用户切回文字模式。"
+)
 
 # 进行中的对话请求登记表：request_id -> threading.Event
 # 前端点“停止”时调用 /api/cancel 设置对应 Event，后端生成循环据此立即中断
@@ -530,6 +539,8 @@ def run_turn(h: "Handler", turn: dict) -> None:
     #   * MCP：工具数 <= inline_limit 时仍可全量直挂，超过则只挂 1 个元工具；
     #   * 两者的使用指南都不再追加到 system，改由工具 description 承载。
     want_agent = bool(payload.get("use_tools"))
+    # 语音模式（豆包式）：强制关思考 + 工具收窄到白名单 + 简短口语化提示
+    voice_mode = bool(payload.get("voice_mode"))
     # 前端「本会话启用」逐工具状态：旧实现只把 use_mcp / use_skills 传过来，
     # 内置工具的开关根本没到服务端，所以关掉某工具后模型照样拿得到它的
     # schema 并调用 —— 卡片上的开关只是个装饰。缺省（旧前端 / 新工具）视为开。
@@ -579,6 +590,10 @@ def run_turn(h: "Handler", turn: dict) -> None:
         else:
             # 按需发现：真正挂在 tools= 里的只有这一个固定 schema
             active_tool_names.append(mcp_client.DISCOVERY_TOOL_NAME)
+    if voice_mode:
+        # 语音模式：工具收窄到 config voice.mode_tools 白名单（identity 同步收窄）
+        _vt = set(get_voice_config().get("mode_tools") or [])
+        active_tool_names = [n for n in active_tool_names if n in _vt]
     # 具体技能名不再参与身份：清单不进 system，安装 / 启停技能不再破坏前缀缓存。
     identity = compute_identity(
         model_id=model_label,
@@ -889,6 +904,9 @@ def run_turn(h: "Handler", turn: dict) -> None:
     }
     # 执行侧二次校验用：模型若从历史里照抄已关闭的工具名，agent_loop
     # 会在真正分发前拦掉，而不是「schema 没挂但仍能执行」。
+    if voice_mode:
+        _vt = set(get_voice_config().get("mode_tools") or [])
+        effective_tools = {k: (v and k in _vt) for k, v in effective_tools.items()}
     bash_cfg["_tool_enabled"] = dict(effective_tools)
     agent_tools: list[dict] = [
         schema_by_name[name]() for name in _TOOL_ORDER
@@ -952,6 +970,8 @@ def run_turn(h: "Handler", turn: dict) -> None:
                         if n in guide_keys and effective_tools[n])
         if guide.strip():
             runtime_blocks.append(guide.strip())
+    if voice_mode:
+        runtime_blocks.append(VOICE_MODE_PROMPT)
     if runtime_blocks:
         managed = append_runtime_context(
             managed, "\n\n".join(runtime_blocks), title=_runtime_header())
@@ -1014,6 +1034,7 @@ def run_turn(h: "Handler", turn: dict) -> None:
                 result_meta=agent_meta,
                 trace_out=loop_trace,   # 本轮工具轨迹 → 写回存盘历史
                 steering=steer_box,     # 回合内引导：轮边界 append 到 work 末尾
+                force_disable_thinking=voice_mode,  # 语音模式强制关思考
             )
             if text:
                 assistant_parts.append(text)
@@ -1041,6 +1062,7 @@ def run_turn(h: "Handler", turn: dict) -> None:
                 max_tokens=chat_max_tokens,
                 stop_event=stop_event,
                 reasoning_budget=chat_reasoning_budget,
+                force_disable_thinking=voice_mode,
             )
             finish_reason: str | None = None
             chat_cache = None

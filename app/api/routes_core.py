@@ -22,7 +22,7 @@ import uuid
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs
-from ..config import CHAT_TOKEN, HOST, PORT, INDEX_HTML, STATIC_DIR, PROJECTS_ROOT, DEFAULT_CONFIG, CONTEXT_CONFIG, TOOLS_CONFIG, reload_config, save_tools_config, save_prompts_config, save_mcp_config, save_skills_config, save_permissions_config, get_tools_config, get_prompts_config, get_prompts_overridden, get_cache_profile_config, get_mcp_config, get_skills_config, get_permissions_config, get_steering_config, active_config_path, config_status, get_cli_config, save_cli_config, NOTIFY_CONFIG, get_voice_config, save_voice_config
+from ..config import CHAT_TOKEN, HOST, PORT, INDEX_HTML, STATIC_DIR, PROJECTS_ROOT, DEFAULT_CONFIG, CONTEXT_CONFIG, TOOLS_CONFIG, reload_config, save_tools_config, save_prompts_config, save_mcp_config, save_skills_config, save_permissions_config, get_tools_config, get_prompts_config, get_prompts_overridden, get_cache_profile_config, get_mcp_config, get_skills_config, get_permissions_config, get_steering_config, active_config_path, config_status, get_cli_config, save_cli_config, NOTIFY_CONFIG, get_voice_config, save_voice_config, get_notify_config, save_notify_config
 from .. import llm_log, cache_profile, file_diff
 from .. import restart_coordinator as restart_rc
 from .. import steering as steer_mod
@@ -142,6 +142,7 @@ def do_GET(self):
         bash_cfg = TOOLS_CONFIG.get("bash") or {}
         self._json(200, {**DEFAULT_CONFIG, "context": CONTEXT_CONFIG,
                          "tools": TOOLS_CONFIG, "voice": get_voice_config(),
+                         "notify": get_notify_config(),
                          "prompts": get_prompts_config(),
                          "prompts_overridden": get_prompts_overridden(),
                          "shell_paths": resolved_shell_paths(

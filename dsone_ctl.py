@@ -89,6 +89,9 @@ def _spawn_server(port: int, token: str, python: str):
     """服务没在跑时直接拉起；单实例锁由 main.py 自己抢。"""
     env = dict(os.environ)
     env["CHAT_PORT"] = str(port)
+    # 默认监听局域网（0.0.0.0），方便手机 / 其它设备访问；
+    # 可用环境变量 CHAT_HOST 覆盖回 127.0.0.1（空值视为未设置）。
+    env["CHAT_HOST"] = os.environ.get("CHAT_HOST") or "0.0.0.0"
     if token:
         env["CHAT_TOKEN"] = token
     env["CHAT_QUIET"] = "1"

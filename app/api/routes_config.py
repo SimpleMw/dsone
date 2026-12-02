@@ -22,7 +22,7 @@ import uuid
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs
-from ..config import CHAT_TOKEN, HOST, PORT, INDEX_HTML, STATIC_DIR, PROJECTS_ROOT, DEFAULT_CONFIG, CONTEXT_CONFIG, TOOLS_CONFIG, reload_config, save_tools_config, save_prompts_config, save_mcp_config, save_skills_config, save_permissions_config, get_tools_config, get_prompts_config, get_prompts_overridden, get_cache_profile_config, get_mcp_config, get_skills_config, get_permissions_config, get_steering_config, active_config_path, config_status, get_cli_config, save_cli_config, NOTIFY_CONFIG, get_voice_config, save_voice_config
+from ..config import CHAT_TOKEN, HOST, PORT, INDEX_HTML, STATIC_DIR, PROJECTS_ROOT, DEFAULT_CONFIG, CONTEXT_CONFIG, TOOLS_CONFIG, reload_config, save_tools_config, save_model_config, save_prompts_config, save_mcp_config, save_skills_config, save_permissions_config, get_tools_config, get_prompts_config, get_prompts_overridden, get_cache_profile_config, get_mcp_config, get_skills_config, get_permissions_config, get_steering_config, active_config_path, config_status, get_cli_config, save_cli_config, NOTIFY_CONFIG, get_voice_config, save_voice_config, get_notify_config, save_notify_config
 from .. import llm_log, cache_profile, file_diff
 from .. import restart_coordinator as restart_rc
 from .. import steering as steer_mod
@@ -110,9 +110,17 @@ def _handle_config_save(self):
     tools = payload.get("tools")
     prompts = payload.get("prompts")
     voice = payload.get("voice")
-    if tools is None and prompts is None and voice is None:
-        self._json_error(400, "缺少 tools / prompts / voice 对象")
+    model = payload.get("model")
+    notify = payload.get("notify")
+    if (tools is None and prompts is None and voice is None
+            and model is None and notify is None):
+        self._json_error(400, "缺少 tools / prompts / voice / model / notify 对象")
         return
+    if isinstance(model, dict):
+        ok, err = save_model_config(model)
+        if not ok:
+            self._json_error(400, err)
+            return
     if isinstance(tools, dict):
         ok, err = save_tools_config(tools)
         if not ok:
@@ -128,11 +136,18 @@ def _handle_config_save(self):
         if not ok:
             self._json_error(400, err)
             return
+    if isinstance(notify, dict):
+        ok, err = save_notify_config(notify)
+        if not ok:
+            self._json_error(400, err)
+            return
     # 返回写入后的最新配置，供前端刷新缓存；config_path 用于回显实际落盘位置
-    self._json(200, {"ok": True, "tools": get_tools_config(),
+    self._json(200, {"ok": True, "model": DEFAULT_CONFIG,
+                     "tools": get_tools_config(),
                      "prompts": get_prompts_config(),
                      "prompts_overridden": get_prompts_overridden(),
                      "voice": get_voice_config(),
+                     "notify": get_notify_config(),
                      **config_status()})
 
 
