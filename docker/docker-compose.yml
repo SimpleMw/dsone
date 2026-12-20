@@ -1,0 +1,26 @@
+services:
+  dsone:
+    build:
+      context: ..              # 项目根（app/ requirements.txt main.py 在这里）
+      dockerfile: docker/Dockerfile
+    image: dsone:latest
+    container_name: dsone
+    ports:
+      - "4466:4466"
+    environment:
+      - CHAT_HOST=0.0.0.0
+      - CHAT_PORT=4466
+      - CHAT_TOKEN=guest-016cd3dcc638b911
+      - HOME=/data
+    volumes:
+      - dsone-data:/data                                   # 配置/记忆/会话/工作空间
+      - ../models/voice:/app/models/voice:ro               # 743MB 语音模型，只读
+      - ./mcp_server.py:/app/mcp_server.py:ro
+    restart: unless-stopped
+    deploy:
+      resources:
+        limits:
+          cpus: "2"
+          memory: 2g
+volumes:
+  dsone-data:

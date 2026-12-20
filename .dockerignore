@@ -1,0 +1,14 @@
+# 构建上下文瘦身：只留 Dockerfile 需要的 app/ static/ main.py requirements.txt
+__pycache__/
+*.pyc
+.git/
+logs/
+output/
+tts_samples/
+tests/
+docs/
+scripts/
+restart-scripts-archived/
+models/
+*.log
+config.json
