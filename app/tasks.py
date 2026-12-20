@@ -5,42 +5,21 @@
 - context_manager 负责“历史太长时如何压缩 / 丢弃”再交给模型；
 - tasks 负责“请求太复杂时如何拆成多步”再交给模型，并逐步累积上下文执行。
 
-本模块只做第一步的“拆”：
-- plan_tasks：让大模型把用户需求拆成结构化任务清单（JSON 数组）。
+本模块只做“拆”：
+- normalize_agent_tasks：归一化 Agent（run_tasks 工具调用）给出的任务清单。
 
 任务除了 title / instruction，还带一个 **group（执行批次）**：
     同一 group 的任务互不依赖、可以同时进行（并行）；
     不同 group 必须按序号从小到大先后执行（后一批依赖前一批的产出）。
 这样前端就能把任务画成真正的流程图：串行是一条链，可并行是多分支再汇聚。
 
-执行循环（逐任务应用上下文策略、流式调用、累积上下文、落盘）放在 app/server.py
-的 /api/tasks 里，复用 apply_context_strategy 与 stream_llm，避免重复造轮子。
+执行循环（run_tasks 工具在 agent_loop 内按批次并行/串行执行子任务）。
 """
 from __future__ import annotations
 
 import json
 import re
-from typing import Any, Callable
-
-# 规划阶段使用的系统提示词：要求模型只输出一个任务 JSON 数组
-PLAN_SYSTEM_PROMPT = """你是一个任务规划助手。用户会给你一个复杂的请求（可能附带上下文对话）。
-请把这个请求拆解为若干**可被依次或并行执行**的子任务，使得执行完这些子任务即可完整满足原始需求。
-
-要求：
-- 任务数量适中（通常 2~8 个），粒度合理，不要拆得过碎也不要过粗。
-- 每个任务必须包含：
-  - "title"：简短的中文标题（不超过 20 字）；
-  - "instruction"：该步骤要执行的具体指令（面向执行模型，需自包含、清晰、可直接照做）；
-  - "group"：**执行批次序号**，整数，从 1 开始递增。含义：
-      · 相同 group 的任务 = 彼此没有依赖、可以同时进行的并行任务；
-      · 不同 group = 必须按序号从小到大先后执行（后一批依赖前一批的产出）；
-      · 如果所有步骤都必须严格依次执行，就给每个任务一个递增的不同 group（如 1、2、3…）。
-- 如果原始需求本身已足够简单、无需拆分，则只返回 1 个任务（instruction 即原需求本身，group=1）。
-- **只输出**一个 JSON 数组，不要任何额外解释、不要 Markdown 代码块围栏、不要前后缀。
-  格式示例：
-  [ {"title": "收集材料", "instruction": "...", "group": 1},
-    {"title": "整理数据", "instruction": "...", "group": 1},
-    {"title": "撰写报告", "instruction": "...", "group": 2} ]"""
+from typing import Any
 
 # 单任务 JSON 中可能用到的“标题 / 指令”候选键（做字段归一化，兼容不同模型输出风格）
 _TITLE_KEYS = ("title", "name", "任务", "步骤标题", "task", "step")
@@ -279,70 +258,6 @@ def resolve_task_groups(raw_items: list[Any]) -> list[int]:
     return groups
 
 
-def plan_tasks(
-    prompt: str,
-    config: dict[str, Any] | None = None,
-    call_llm: Callable | None = None,
-    conversation: list[dict] | None = None,
-    max_tasks: int = 8,
-) -> list[dict]:
-    """
-    把用户的复杂需求拆解为结构化任务清单。
-
-    参数:
-        prompt:       用户的原始需求文本（必填）。
-        config:       可选，覆盖默认模型配置（model_id / api_base / api_key）。
-        call_llm:     用于真正调用大模型的可调用对象（缺省从 app.llm 懒加载）。
-        conversation: 可选，已有的对话历史（非 system 消息），作为规划上下文，使计划更贴合语境。
-        max_tasks:    任务数量上限（默认 8），防止模型过度发散。
-    返回:
-        list[dict]，每项形如 {"title": str, "instruction": str, "group": int}。
-        已按 group 升序稳定排序（同组内保持模型给出的顺序），可直接按此顺序执行。
-        若模型未给出可用清单，则降级为单个任务（instruction 即原需求）。
-    """
-    if call_llm is None:
-        from .llm import call_llm as _call  # lazy import，避免循环依赖
-
-        call_llm = _call
-
-    conv = [m for m in (conversation or []) if isinstance(m, dict) and m.get("role") != "system"]
-    user_content = (
-        "请基于以上对话（如有），为下面的需求拆解执行任务：\n\n需求：\n" + prompt
-    )
-    messages: list[dict] = [{"role": "system", "content": PLAN_SYSTEM_PROMPT}]
-    if conv:
-        # 仅取最近若干轮作为上下文，避免把过长的历史塞进规划请求
-        messages += conv[-12:]
-    messages.append({"role": "user", "content": user_content})
-
-    # 任务规划 1024 预算同样禁不起 thinking：强制关闭，不跟随主对话开关
-    raw = call_llm(messages, config=config, temperature=0.3,
-                   max_tokens=1024, force_disable_thinking=True)
-    if not isinstance(raw, str):
-        raw = str(raw)
-
-    arr = _extract_json_array(raw)
-    pairs: list[tuple[Any, dict]] = []
-    if arr:
-        for it in arr:
-            t = _normalize_task(it)
-            if t:
-                pairs.append((it, t))
-    pairs = pairs[:max_tasks]
-
-    if not pairs:
-        # 降级：模型没给出可用的清单，直接把原需求当成一个任务执行
-        return [{"title": "直接执行", "instruction": prompt, "group": 1}]
-
-    groups = resolve_task_groups([raw_it for raw_it, _ in pairs])
-    tasks: list[dict] = []
-    for (_, t), g in zip(pairs, groups):
-        t["group"] = g
-        tasks.append(t)
-
-    # 稳定排序：按批次升序；同批次内保持模型给出的顺序
-    tasks.sort(key=lambda x: x["group"])
-    return tasks
 
 
 def normalize_agent_tasks(raw_items: Any, max_tasks: int = 6) -> list[dict]:
@@ -350,8 +265,8 @@ def normalize_agent_tasks(raw_items: Any, max_tasks: int = 6) -> list[dict]:
     把 Agent（run_tasks 工具调用）给出的原始任务清单归一化为
         [{"title": str, "instruction": str, "group": int}, ...]
 
-    与 plan_tasks 的区别：入参是工具调用参数（模型当场判断拆分），
-    不是重新规划一遍；这里只做字段归一化、数量裁剪与批次推导。
+    入参是工具调用参数（模型当场判断拆分）；这里只做字段归一化、
+    数量裁剪与批次推导。
     无效/为空时返回 []，由调用方决定降级（让 Agent 直接回答）。
 
     批次默认语义（与 run_tasks 工具描述一致）：

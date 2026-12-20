@@ -38,7 +38,6 @@ from ..llm import (stream_llm, _build_model, call_llm, sanitize_messages,
 from ..context_manager import (
     apply_context_strategy, append_runtime_context, compute_identity,
 )
-from ..tasks import plan_tasks
 from ..agent_loop import run_agent_loop
 from ..tools import (bash_tool_schema, code_tool_schema, orchestrate_tool_schema,
                     run_tasks_tool_schema, webfetch_tool_schema, websearch_tool_schema,
@@ -102,43 +101,6 @@ _restart_pending = srv._restart_pending
 _restart_exit = srv._restart_exit
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-def _handle_plan(self):
-    payload = self._read_json()
-    if "_parse_error" in payload:
-        self._json_error(400, f"JSON 解析失败：{payload['_parse_error']}")
-        return
-    prompt = (payload.get("prompt") or "").strip()
-    if not prompt:
-        self._json_error(400, "prompt 不能为空")
-        return
-    cfg = {}
-    if payload.get("model"):
-        cfg["model_id"] = payload["model"]
-    if payload.get("api_base"):
-        cfg["api_base"] = payload["api_base"]
-    if payload.get("api_key"):
-        cfg["api_key"] = payload["api_key"]
-    conversation = payload.get("messages") if isinstance(payload.get("messages"), list) else []
-    plan_id = "plan-" + uuid.uuid4().hex[:8]
-    try:
-        tasks = plan_tasks(prompt, config=cfg or None, conversation=conversation)
-        # 对话日志：任务规划也是一次模型调用（非流式，仅入内存缓冲，
-        # 面板刷新后可见——本条请求没有 SSE 流可推）
-        llm_log.log_event(
-            None, "request", request_id=plan_id, mode="plan",
-            model=cfg.get("model_id") or DEFAULT_CONFIG.get("model_id") or "",
-            tools=[], prompt=prompt)
-        llm_log.log_event(None, "llm_response", request_id=plan_id, round=1,
-                          round_id="", duration_ms=0,
-                          content=json.dumps(tasks, ensure_ascii=False, indent=2),
-                          finish_reason="stop",
-                          extra={"note": "任务规划（/api/plan，非流式单次调用）"})
-        self._json(200, {"ok": True, "tasks": tasks})
-    except Exception as e:  # noqa: BLE001
-        llm_log.log_event(None, "llm_response", request_id=plan_id, round=1,
-                          round_id="", duration_ms=0, error=str(e),
-                          extra={"note": "任务规划（/api/plan，非流式单次调用）"})
-        self._json(200, {"ok": False, "error": str(e)})
 
 
 def _handle_tasks(self):
@@ -305,7 +267,7 @@ def _handle_tasks(self):
 
     # 按 group（执行批次）分组：相同 group = 互不依赖、可并行；
     # 不同 group = 必须按序号先后执行（后一批依赖前一批产出）。
-    # （plan_tasks 已把“依赖关系”编码进 group，前端也据此画流程图）
+    # （run_tasks 已把“依赖关系”编码进 group，前端也据此画流程图）
     group_map: dict[int, list] = {}
     for idx, task in enumerate(tasks):
         g = 1

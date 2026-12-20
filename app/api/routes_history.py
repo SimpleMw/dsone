@@ -38,7 +38,6 @@ from ..llm import (stream_llm, _build_model, call_llm, sanitize_messages,
 from ..context_manager import (
     apply_context_strategy, append_runtime_context, compute_identity,
 )
-from ..tasks import plan_tasks
 from ..agent_loop import run_agent_loop
 from ..tools import (bash_tool_schema, code_tool_schema, orchestrate_tool_schema,
                     run_tasks_tool_schema, webfetch_tool_schema, websearch_tool_schema,

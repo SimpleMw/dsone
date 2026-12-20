@@ -82,7 +82,6 @@ from .llm import (stream_llm, _build_model, call_llm, sanitize_messages,
 from .context_manager import (
     apply_context_strategy, append_runtime_context, compute_identity,
 )
-from .tasks import plan_tasks
 from .agent_loop import run_agent_loop
 from .tools import (bash_tool_schema, code_tool_schema, orchestrate_tool_schema,
                     run_tasks_tool_schema, webfetch_tool_schema, websearch_tool_schema,
@@ -458,11 +457,6 @@ class Handler(BaseHTTPRequestHandler):
     def _handle_models(self):
         from .api import routes_workspace
         return routes_workspace._handle_models(self)
-
-    # ---------- 任务分解：规划（非流式，返回任务清单） ----------
-    def _handle_plan(self):
-        from .api import routes_chat
-        return routes_chat._handle_plan(self)
 
     # ---------- 任务分解：逐任务执行（SSE） ----------
 
