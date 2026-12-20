@@ -2830,7 +2830,8 @@ async function send() {
         // 逐工具本会话状态：服务端与 tools.*.enabled 做 AND 后决定本轮挂载。
         // 缺字段时服务端视为全开，兼容旧版前端 / 直接调 API。
         tool_states: getToolStates(),
-        // 语音对话模式（豆包式）：服务端强制关思考 + 工具收窄 + 简短口语化
+        // 语音对话模式（豆包式，仅 🎧 _voice.auto）：服务端强制关思考 + 工具收窄 + 简短口语化
+        // 独立开关（自动发送 / 自动朗读）不触发 voice_mode，Agent 模式完整保留
         voice_mode: _voice.auto || undefined,
         // MCP / Skills 各自的本会话独立开关：显式关掉时不挂对应工具（未设置 = 开）
         use_mcp: agentToolStates.mcp !== false,
@@ -2902,6 +2903,7 @@ async function send() {
       if (!acc.text) { const row = bubble.closest(".msg"); if (row) row.remove(); }
     }
   } finally {
+    flushLiveSpeech(acc);        // 正常 done 已收过尾；异常 / 中断路径在此兜底
     tasks.delete(reqId);
     acc._live = _isLive();
     // 流归属其它会话：只做本地清理，绝不把上一个会话的回复 / 指标带进新会话。
@@ -2998,21 +3000,79 @@ function showTruncNote(bubble, text) {
   }
 }
 
-// ===================== 语音对话模式（豆包式） =====================
-// 开关：ASR 断句后自动发送 + 回复自动朗读 + 服务端关思考/收窄工具
+// ===================== 语音：自动发送 / 自动朗读 / 语音对话模式 =====================
+// 2026-12-02 解耦：原「语音对话模式」一个开关捆绑三件事（自动发送 + 自动朗读 +
+// 服务端 voice_mode 降级：关思考/收窄工具）。拆成三个独立开关：
+//   · _voice.autoSend  输入区「⚡ 自动发送」：ASR 断句后直接发送，不发 voice_mode，
+//                      Agent 模式（工具/思考）完整保留；
+//   · _voice.autoRead  顶栏「🔊 自动朗读」：回复完成自动朗读（任何来源的回复都读）；
+//   · _voice.auto      原「🎧 语音对话模式」保留：三件事一起开（含 voice_mode 降级）。
+// 两个独立开关持久化到 localStorage（刷新后保留，默认关）；🎧 是本会话总模式，
+// 不落盘，开启时两个独立开关视为「生效中」一起高亮，退出后恢复各自偏好。
+// 注意：initVoiceAutoToggles() 必须在文件末尾 const _voice 定义之后调用；_voice 是
+// const，提前访问会触发暂时性死区（TDZ）报错，直接中断整个 app.js 的顶层执行。
+function _paintVoiceToggle(b, on) {
+  if (!b) return;
+  b.classList.toggle("on", on);
+  b.style.background = on ? "#1d4ed8" : "";
+  b.style.color = on ? "#fff" : "";
+}
+function _voicePref(k, on) {
+  try { localStorage.setItem("dsone_voice_" + k, on ? "1" : "0"); } catch (e) {}
+}
+function _readVoicePref(k) {
+  try { return localStorage.getItem("dsone_voice_" + k) === "1"; } catch (e) { return false; }
+}
+// 三个按钮统一绘制：🎧 开启时两个独立开关按「生效中」高亮，避免显示与实际行为矛盾。
+// 只读 _voice，不改 localStorage 里的独立偏好。
+function _paintVoiceToggles() {
+  const sendOn = _voice.auto || _voice.autoSend;
+  const readOn = _voice.auto || _voice.autoRead;
+  const sb = document.getElementById("voiceAutoSendBtn");
+  const rb = document.getElementById("voiceAutoReadBtn");
+  const va = document.getElementById("voiceAutoBtn");
+  _paintVoiceToggle(sb, sendOn);
+  _paintVoiceToggle(rb, readOn);
+  _paintVoiceToggle(va, _voice.auto);
+  if (sb) sb.title = sendOn
+    ? (_voice.auto ? "自动发送：开（🎧 语音对话模式生效中）" : "语音自动发送：开（再点关闭）")
+    : "语音自动发送：关（点一下开启：识别后直接发送；不降级 Agent 模式）";
+  if (rb) rb.title = readOn
+    ? (_voice.auto ? "回复自动朗读：开（🎧 语音对话模式生效中）" : "回复自动朗读：开（再点关闭）")
+    : "回复自动朗读：关（点一下开启：每条回复完成后自动朗读）";
+  if (va) va.title = _voice.auto
+    ? "语音对话模式：开（再点退出）"
+    : "语音对话模式：关（点一下开启：自动发送 + 自动朗读 + 轻量对话）";
+}
+function setVoiceAutoSend(on) {
+  _voice.autoSend = !!on;
+  _voicePref("auto_send", _voice.autoSend);
+  _paintVoiceToggles();
+  toast(_voice.autoSend ? "⚡ 语音自动发送已开启：识别后直接发送" : "语音自动发送已关闭");
+}
+function setVoiceAutoRead(on) {
+  _voice.autoRead = !!on;
+  _voicePref("auto_read", _voice.autoRead);
+  _paintVoiceToggles();
+  toast(_voice.autoRead ? "🔊 回复自动朗读已开启" : "回复自动朗读已关闭");
+}
 function setVoiceAuto(on) {
   _voice.auto = !!on;
-  const b = document.getElementById("voiceAutoBtn");
-  if (b) {
-    b.classList.toggle("on", _voice.auto);
-    b.title = _voice.auto
-      ? "语音对话模式：开（再点退出）"
-      : "语音对话模式：关（点一下开启：说一句话自动发送，回复自动朗读）";
-  }
-  toast(_voice.auto ? "🎧 语音对话模式已开启：说一句话自动发送，回复自动朗读" : "语音对话模式已关闭");
+  _paintVoiceToggles();
+  toast(_voice.auto ? "🎧 语音对话模式已开启：自动发送 + 自动朗读 + 轻量对话（关思考/收窄工具）" : "语音对话模式已关闭");
+}
+function initVoiceAutoToggles() {
+  _voice.autoSend = _readVoicePref("auto_send");
+  _voice.autoRead = _readVoicePref("auto_read");
+  const sb = document.getElementById("voiceAutoSendBtn");
+  if (sb) sb.addEventListener("click", () => setVoiceAutoSend(!_voice.autoSend));
+  const rb = document.getElementById("voiceAutoReadBtn");
+  if (rb) rb.addEventListener("click", () => setVoiceAutoRead(!_voice.autoRead));
+  _paintVoiceToggles();
 }
 const _voiceAutoBtn = document.getElementById("voiceAutoBtn");
 if (_voiceAutoBtn) _voiceAutoBtn.addEventListener("click", () => setVoiceAuto(!_voice.auto));
+// initVoiceAutoToggles() 的调用放在 const _voice 定义之后（本文件语音段），见上方说明。
 
 // ===================== SSE 消费（/api/chat 与 /api/chat/stream 共用） =====================
 // 回合与连接解耦后，/api/chat 的本连接只是第一个"观看者"；刷新后重连走
@@ -3136,6 +3196,7 @@ async function reconnectActiveTurn(sessId) {
       typingEl.textContent = "⚠️ 重连失败";
     }
   } finally {
+    flushLiveSpeech(acc);        // 重连流结束同样要收掉播放队列
     tasks.delete(rid);
     updateGlobalStatus();
     if (!acc.completed) finalizePendingToolCards(bubble);
@@ -3191,6 +3252,7 @@ function handleChunk(obj, bubble, acc) {
     setBubble(bubble, acc.text);
     if (acc.msg) acc.msg.content = acc.text;  // 同步到 messages 中的助手条目（供“带入上下文”开关绑定）
     scrollToBottom();
+    feedLiveSpeech(acc);          // 自动朗读：成句就立刻送合成，不等 done
   } else if (obj.type === "delta_retract") {
     // 流式期间模型边生成边按"答案"推送，但本轮实际发起了工具调用：
     // 这段文本是模型显式计划/结论，从答案气泡撤回到思考块的「计划」段
@@ -3217,6 +3279,7 @@ function handleChunk(obj, bubble, acc) {
       }
     }
     scrollToBottom();
+    abortLiveSpeech(acc);         // 撤回的正文不能继续念
   } else if (obj.type === "reasoning") {
     // Agent 工具轮中模型的内部思考：折叠块展示，并随 SSE 实时更新（按轮）
     noteDelta(obj.content);  // 思考 token 也计入实时速度，纯思考阶段不再卡「等待首 token」
@@ -3307,9 +3370,17 @@ function handleChunk(obj, bubble, acc) {
     }
   } else if (obj.type === "done") {
     acc.completed = true;
-    if (_voice.auto) {
-      // 语音对话模式：自动朗读本条回复 + 排空发送队列
-      try { speakBubble(document.createElement("button"), () => acc.text); } catch (e) {}
+    if (_voice.auto || _voice.autoRead) {
+      // 自动朗读（独立开关「🔊 自动朗读」或「🎧 语音对话模式」）：
+      // 起过增量朗读就冲刷末尾残句并收尾；没成句的短回复走整段兜底。
+      const S = acc.speech;
+      if (S && S.play) flushLiveSpeech(acc);
+      else if (!S || !S.disabled) {
+        try { speakBubble(document.createElement("button"), () => acc.text); } catch (e) {}
+      }
+    }
+    if (_voice.auto || _voice.autoSend) {
+      // 自动发送（独立开关「⚡ 自动发送」或「🎧 语音对话模式」）：排空发送队列
       if (_voice.autoQueue.length) {
         const _nxt = _voice.autoQueue.shift();
         setTimeout(() => {
@@ -5772,7 +5843,9 @@ const _VOICE_EDGE_OPTIONS = [
   ["zh-CN-YunxiNeural", "云希（男 · 阳光）"],
   ["zh-CN-YunjianNeural", "云健（男 · 沉稳）"],
   ["zh-CN-YunxiaNeural", "云夏（男 · 磁性）"],
-  ["zh-CN-XiaomoNeural", "晓墨（女 · 温柔）"],
+  ["zh-CN-YunyangNeural", "云扬（男 · 新闻播报）"],
+  ["zh-CN-liaoning-XiaobeiNeural", "晓北（女 · 东北口音）"],
+  ["zh-CN-shaanxi-XiaoniNeural", "晓妮（女 · 陕西口音）"],
 ];
 let _voiceLoaded = false;
 
@@ -8654,6 +8727,39 @@ function formatVoiceClock(sec) {
   return String(Math.floor(s / 60)).padStart(2, "0")
     + ":" + String(s % 60).padStart(2, "0");
 }
+
+// 增量朗读切句：把流式追加的文本切成可以立刻送去合成的短块。
+// 第一块尽量短（早出声），后续把短句合并到约 20 字，减少请求数与句间空隙；
+// 没有标点且超过 60 字时在靠后的逗号 / 顿号处硬切。
+// 返回 { chunks, rest }：rest 是还没成句或太短的尾部，留给下一次 delta。
+function splitSpeechChunks(buf, first) {
+  const MAX = 60;
+  const MIN = first ? 6 : 20;
+  const STOPS = "。！？!?；;…\n";
+  const SOFT = "，,、：: ";
+  const src = String(buf == null ? "" : buf);
+  const chunks = [];
+  let pos = 0, carry = "";
+  while (pos < src.length) {
+    const limit = Math.min(src.length, pos + MAX);
+    let end = -1;
+    for (let i = pos; i < limit; i++) {
+      if (STOPS.indexOf(src[i]) >= 0) { end = i + 1; break; }
+    }
+    if (end < 0 && limit === pos + MAX) {
+      let cut = -1;
+      for (let j = limit - 1; j > pos + Math.floor(MAX / 2); j--) {
+        if (SOFT.indexOf(src[j]) >= 0) { cut = j + 1; break; }
+      }
+      end = cut > 0 ? cut : limit;
+    }
+    if (end < 0) break;
+    carry += src.slice(pos, end);
+    pos = end;
+    if (carry.trim().length >= MIN) { chunks.push(carry.trim()); carry = ""; }
+  }
+  return { chunks: chunks, rest: carry + src.slice(pos) };
+}
 // ---------- 语音纯函数结束 ----------
 
 const _voice = {
@@ -8663,9 +8769,12 @@ const _voice = {
   startedAt: 0, hudTimer: null, level: 0,
   preRoll: [], seg: [], vad: null, noiseFrames: 0, noiseSum: 0,
   asrQueue: Promise.resolve(), pending: 0, done: 0, hadText: false,
-  auto: false, autoQueue: [],
+  auto: false, autoQueue: [], autoSend: false, autoRead: false,
   play: null, cache: new Map(), token: 0,
 };
+// 三个语音开关的初始化必须等 _voice 初始化完成（const 的 TDZ，见上方开关区注释）。
+// app.js 在 body 末尾加载，此处 DOM 已就绪；loadVoiceState() 随后按 voice.enabled 控制显隐。
+initVoiceAutoToggles();
 window.__voiceEnabled = false;
 
 async function loadVoiceState(attempt) {
@@ -8694,6 +8803,10 @@ function syncVoiceButtons() {
   if (mic) mic.style.display = window.__voiceEnabled ? "" : "none";
   const va = document.getElementById("voiceAutoBtn");
   if (va) va.style.display = window.__voiceEnabled ? "" : "none";
+  const vs = document.getElementById("voiceAutoSendBtn");
+  if (vs) vs.style.display = window.__voiceEnabled ? "" : "none";
+  const vr = document.getElementById("voiceAutoReadBtn");
+  if (vr) vr.style.display = window.__voiceEnabled ? "" : "none";
   const title = (_voice.loading && !_voice.ready)
     ? "语音模型加载中，首次朗读可能稍慢；再点一次停止"
     : "朗读这条回复（流式合成；再点一次停止）";
@@ -8862,8 +8975,8 @@ async function asrSegment(buffer) {
   if (d.text) {
     _voice.hadText = true;
     const input = document.getElementById("input");
-    if (_voice.auto && d.text.trim()) {
-      // 语音对话模式：直接发送（在途则排队），不留在输入框
+    if ((_voice.auto || _voice.autoSend) && d.text.trim()) {
+      // 自动发送（独立开关或语音对话模式）：直接发送（在途则排队），不留在输入框
       const txt = d.text.trim();
       if (tasks.size > 0 || busy || taskBusy || planning) {
         _voice.autoQueue.push(txt);
@@ -8947,6 +9060,7 @@ function stopSpeech() {
   const play = _voice.play;
   if (!play) return;
   play.done = true;
+  _wakeLiveSpeech(play);   // 唤醒增量朗读的帧队列 / 句子泵，别留悬挂 Promise
   if (play.timer) clearTimeout(play.timer);
   try { play.abort && play.abort.abort(); } catch (e) {}
   (play.sources || []).forEach((s) => { try { s.stop(); } catch (e) {} });
@@ -8958,6 +9072,7 @@ function stopSpeech() {
 function finishSpeech(play) {
   if (!play || play.done) return;
   play.done = true;
+  _wakeLiveSpeech(play);
   if (play.timer) clearTimeout(play.timer);
   try { play.ctx && play.ctx.close(); } catch (e) {}
   _resetSpeechButton(play.btn);
@@ -9012,7 +9127,8 @@ async function playSpeechFrames(play, frames) {
   }
   if (play.done || _voice.play !== play) return;
   if (!count) throw new Error("没有可播放的音频");
-  if (play.frames.length) {
+  // 增量朗读按句请求、文本随生成变化，整段缓存 key 不成立，不能污染本地 LRU
+  if (play.frames.length && play.key && !play.live) {
     _voice.cache.set(play.key, play.frames.slice());
     while (_voice.cache.size > 12) {
       _voice.cache.delete(_voice.cache.keys().next().value);
@@ -9088,4 +9204,158 @@ async function speakBubble(btn, getTextFn) {
     toast("朗读失败：" + (e && e.message ? e.message : e));
     finishSpeech(play);
   }
+}
+
+// --------------------------- 增量朗读：边生成边合成边播 ---------------------------
+// 🔊 自动朗读 / 🎧 语音对话模式 打开时，delta 按句切块，每块立刻 POST
+// /api/tts?stream=1；音频帧进同一个 play 的 Web Audio 时间轴，首句到即出声。
+// 一个 play 贯穿整轮（单个 AudioContext，句间不留缝）；句子请求串行发送，
+// 与服务端 _TTS_LOCK 保护的单引擎实例对齐，不做无意义的并发。
+function _wakeLiveSpeech(play) {
+  const L = play && play.live;
+  if (!L) return;
+  if (L.waitFrame) { const f = L.waitFrame; L.waitFrame = null; f(); }
+  if (L.waitSentence) { const f = L.waitSentence; L.waitSentence = null; f(); }
+}
+
+function _liveSpeechFrames(play) {
+  const L = play.live;
+  return (async function* () {
+    for (;;) {
+      if (play.done || _voice.play !== play) return;
+      if (L.frames.length) { yield L.frames.shift(); continue; }
+      if (L.ended) return;
+      await new Promise((res) => { L.waitFrame = res; });
+    }
+  })();
+}
+
+async function _fetchLiveSentence(play, text) {
+  const body = cleanSpeechText(text);
+  if (!body) return;
+  const r = await fetch("/api/tts", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ text: body, sid: _voice.sid,
+                           speed: _voice.speed, stream: 1 }),
+    signal: play.abort.signal,
+  });
+  if (!r.ok) throw new Error("HTTP " + r.status);
+  const ctype = r.headers.get("Content-Type") || "";
+  if (r.body && ctype.indexOf("octet-stream") >= 0) {
+    for await (const f of streamVoiceFrames(r.body)) {
+      if (play.done || _voice.play !== play) return;
+      play.live.frames.push(f);
+      _wakeLiveSpeech(play);
+    }
+  } else {
+    // 旧服务端忽略 stream 时返回整段 WAV
+    const ab = await r.arrayBuffer();
+    if (play.done || _voice.play !== play) return;
+    play.live.frames.push(new Uint8Array(ab));
+    _wakeLiveSpeech(play);
+  }
+}
+
+async function _liveSpeechPump(play) {
+  const L = play.live;
+  let failed = 0;
+  for (;;) {
+    if (play.done || _voice.play !== play) return;
+    if (L.sentences.length) {
+      const s = L.sentences.shift();
+      try { await _fetchLiveSentence(play, s); }
+      catch (e) { if (!play.abort.signal.aborted) failed++; }
+      continue;
+    }
+    if (L.flushed) break;
+    await new Promise((res) => { L.waitSentence = res; });
+  }
+  L.ended = true;                 // 所有帧都已入队，播放队列可以正常收尾
+  _wakeLiveSpeech(play);
+  if (failed && !play.done) toast("朗读：" + failed + " 句合成失败已跳过");
+}
+
+function _startLiveSpeech(S) {
+  if (_voice.play && !_voice.play.done) {
+    if (_voice.play.live) stopSpeech();   // 上一条自动朗读：让位给最新回复
+    else { S.disabled = true; return; }   // 用户手动点的朗读：不抢声音
+  }
+  const play = {
+    btn: document.createElement("button"), key: null, token: ++_voice.token,
+    abort: new AbortController(), ctx: null, sources: [], frames: [],
+    timer: null, done: false,
+    live: { frames: [], sentences: [], waitFrame: null, waitSentence: null,
+            flushed: false, ended: false },
+  };
+  _voice.play = play;
+  S.play = play;
+  play.btn.title = "正在朗读（边生成边播，点一下停止）";
+  playSpeechFrames(play, _liveSpeechFrames(play)).catch((e) => {
+    if (!play.done && _voice.play === play) {
+      toast("朗读失败：" + (e && e.message ? e.message : e));
+      finishSpeech(play);
+    }
+  });
+  _liveSpeechPump(play).catch(() => {
+    play.live.ended = true;
+    _wakeLiveSpeech(play);
+  });
+}
+
+function feedLiveSpeech(acc) {
+  if (!(_voice.auto || _voice.autoRead)) return;
+  let S = acc.speech;
+  if (!S) {
+    S = acc.speech = { sentLen: 0, buf: "", first: true, play: null,
+                       disabled: false, flushed: false };
+  }
+  if (S.disabled || S.flushed) return;
+  // 以 acc.text（而非本次 delta）为准：切走会话期间累积的正文，切回后
+  // 第一个 delta 会自动把差额补进队列，不会漏读。
+  if (S.sentLen > acc.text.length) S.sentLen = acc.text.length;
+  const added = acc.text.slice(S.sentLen);
+  if (!added) return;
+  S.sentLen = acc.text.length;
+  S.buf += added;
+  const cut = splitSpeechChunks(S.buf, S.first);
+  S.buf = cut.rest;
+  if (!cut.chunks.length) return;
+  if (!S.play) _startLiveSpeech(S);
+  if (!S.play || S.play.done) return;
+  for (const c of cut.chunks) S.play.live.sentences.push(c);
+  S.first = false;
+  _wakeLiveSpeech(S.play);
+}
+
+function abortLiveSpeech(acc) {
+  // delta_retract：工具轮里被撤回的「答案」不该继续念。停掉当前朗读，
+  // 撤回后的前缀视为已处理，后续最终答案从新长度起算，不重读旧内容。
+  const S = acc.speech;
+  if (!S) return;
+  if (S.play && _voice.play === S.play && !S.play.done) stopSpeech();
+  acc.speech = { sentLen: acc.text.length, buf: "", first: true, play: null,
+                 disabled: false, flushed: false };
+}
+
+function flushLiveSpeech(acc) {
+  const S = acc.speech;
+  if (!S || !S.play || S.flushed) return;
+  S.flushed = true;
+  if (S.sentLen < acc.text.length) {
+    S.buf += acc.text.slice(S.sentLen);
+    S.sentLen = acc.text.length;
+    const cut = splitSpeechChunks(S.buf, S.first);
+    S.buf = cut.rest;
+    for (const c of cut.chunks) {
+      if (S.play.done) break;
+      S.play.live.sentences.push(c);
+    }
+  }
+  if (cleanSpeechText(S.buf).trim() && !S.play.done) {
+    S.play.live.sentences.push(S.buf);   // 末尾没有标点的残句也要读
+  }
+  S.buf = "";
+  S.play.live.flushed = true;
+  _wakeLiveSpeech(S.play);
 }

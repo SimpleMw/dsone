@@ -235,7 +235,8 @@ def _persist_context_event(folder: str, message_id: str, event: dict,
 def _session_url(ws: str, session_id: str) -> str:
     """飞书「打开会话」按钮的直达链接：base_url/?ws=<工作空间>&sid=<会话id>。
     前端 initApp 解析这两个 query 参数自动选中对应会话。"""
-    base = str(NOTIFY_CONFIG.get("base_url") or "").rstrip("/")
+    sub = (NOTIFY_CONFIG or {}).get("feishu") or {}
+    base = str(sub.get("base_url") or "").rstrip("/")
     if not base or not session_id:
         return ""
     from urllib.parse import quote

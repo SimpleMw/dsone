@@ -2192,12 +2192,12 @@ def memory_tool_schema() -> dict:
             "description": (
                 "跨会话长期记忆：读写 ~/.dsone/memory/ 下的主题笔记（markdown）。"
                 "list 返回主题索引（topic+tags+描述）用于路由；append 记稳定偏好/项目约定；"
-                "回答涉及偏好或历史约定前先 search。"),
+                "回答涉及偏好或历史约定前先 search；纠正过时记忆用 delete（删旧行），不要只追加更正行。"),
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "action": {"type": "string", "enum": ["read", "append", "search", "list", "tree"],
-                                "description": "操作类型"},
+                    "action": {"type": "string", "enum": ["read", "append", "delete", "search", "list", "tree"],
+                                "description": "操作类型；delete：删除 topic 内匹配 text 子串的行（纠正过时记忆用）"},
                     "topic": {"type": "string",
                               "description": "主题名（kebab-case，如 user-prefs / dsone-project）；read/append 必填"},
                     "text": {"type": "string",
@@ -2380,7 +2380,8 @@ def _memory_search_hits(query: str, limit: int, cfg: dict) -> list:
         for line in content.splitlines():
             if not line.strip():
                 continue
-            if tree_lines is not None and (topic, line.strip()) not in tree_lines:
+            # 树只是派生层：磁盘上存在的行不因树缺行被丢（防新行被闸门拦掉）
+            if False and tree_lines is not None and (topic, line.strip()) not in tree_lines:
                 continue
             if query.lower() in line.lower() or (tree_lines is None and topic in index_topics):
                 key = (topic, line.strip()[:300])
@@ -2449,14 +2450,26 @@ def run_memory(args: dict, cfg: dict) -> dict:
             etype = ""
         prefix = f"[{etype}] " if etype else ""
         lines = []
+        eol = "\n"
         if os.path.exists(p):
-            with io.open(p, "r", encoding="utf-8") as f:
-                lines = [l for l in f.read().splitlines() if l.strip()]
+            raw = io.open(p, "r", encoding="utf-8", newline="").read()
+            if "\r\n" in raw:
+                eol = "\r\n"
+            lines = [l for l in raw.splitlines() if l.strip()]
         lines.append(f"[{stamp}] {prefix}{text[:1000]}")
+        dropped = lines[:-200]  # 截断丢弃的旧行：同步清向量，防残留
         tmp = p + ".tmp"
-        with io.open(tmp, "w", encoding="utf-8") as f:
-            f.write("\n".join(lines[-200:]) + "\n")
+        with io.open(tmp, "w", encoding="utf-8", newline="") as f:
+            f.write(eol.join(lines[-200:]) + eol)
         os.replace(tmp, p)
+        if dropped:
+            try:
+                from .vectorstore import VectorStore
+                vs = VectorStore()
+                for l in dropped:
+                    vs.delete(_memory_entry_id(topic, l))
+            except Exception:
+                pass
         # 向量层：新行 embed 入库（未就绪则跳过，不报错）
         try:
             from . import embedding
@@ -2497,6 +2510,36 @@ def run_memory(args: dict, cfg: dict) -> dict:
         hits = _memory_search_hits(query, limit, cfg)
         return {"ok": True, "query": query, "count": len(hits),
                 "hits": hits, "reranked": bool(cfg.get("rerank_enabled"))}
+
+    if action == "delete":
+        topic = str(args.get("topic") or "").strip()
+        text = str(args.get("text") or "").strip()
+        if not topic or not text:
+            return {"ok": False, "error": "delete 需要 topic 和 text（text 为行内子串，命中即删）"}
+        p = os.path.join(d, topic + ".md")
+        if not os.path.exists(p):
+            return {"ok": False, "error": "topic 不存在: " + topic}
+        lines = [l for l in io.open(p, encoding="utf-8").read().splitlines() if l.strip()]
+        kept, removed = [], []
+        for l in lines:
+            if text.lower() in l.lower():
+                removed.append(l)
+            else:
+                kept.append(l)
+        io.open(p, "w", encoding="utf-8").write("\n".join(kept) + "\n")
+        # 同步清向量库，防过时行残留被检索捞回
+        vdeleted = 0
+        try:
+            from .vectorstore import get_store
+            vs = get_store()
+            for l in removed:
+                vs.delete(_memory_entry_id(topic, l))
+            vdeleted = len(removed)
+        except Exception:
+            pass
+        _generate_index()
+        return {"ok": True, "removed": len(removed), "vec_deleted": vdeleted,
+                "lines": [l[:120] for l in removed]}
 
     return {"ok": False, "error": "未知 action: " + action}
 

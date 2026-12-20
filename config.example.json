@@ -189,8 +189,10 @@
     "vad_min_speech": 0.15,
     "tts_threads": 4,
     "tts_sid": 47,
+    "tts_engine": "matcha",
+    "tts_edge_voice": "zh-CN-XiaoxiaoNeural",
     "tts_speed": 1.0,
-    "tts_chunk_chars": 120,
+    "tts_chunk_chars": 40,
     "tts_max_chars": 6000,
     "tts_cache_size": 24
   }

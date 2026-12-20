@@ -157,7 +157,7 @@ def _handle_tts(self):
         self.wfile.write(wav)
         return
 
-    gen = voice_mod.tts_stream(text, sid=sid, speed=speed)
+    gen = voice_mod.tts_stream(text, sid=sid, speed=speed, incremental=True)
     # 先取第一帧再发响应头：模型缺失 / 空文本这类错误还能正常回 500 JSON，
     # 不用让前端去解析半截音频流。
     try:

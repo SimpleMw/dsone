@@ -14,8 +14,11 @@ import json
 import os
 import struct
 import sys
+import tempfile
+import types
 import wave
 from pathlib import Path
+from unittest import mock
 
 import numpy as np
 
@@ -103,17 +106,170 @@ check("config：新增键都在默认值里",
 check("音色：默认中文女声 zf_xiaoxiao",
       cfg.get("tts_sid") == 47 and voice.default_sid() == 47
       and voice.voice_name(47) == "zf_xiaoxiao", cfg.get("tts_sid"))
-check("音色：中文女声候选 sid / 名称对应",
-      [(v["sid"], v["name"]) for v in voice.voice_choices()] == [
-          (47, "zf_xiaoxiao"), (46, "zf_xiaoni"),
-          (45, "zf_xiaobei"), (48, "zf_xiaoyi")], voice.voice_choices())
+_kok_cfg = dict(cfg)
+_kok_cfg["tts_engine"] = "kokoro"
+with mock.patch.object(voice, "get_voice_config", lambda: dict(_kok_cfg)):
+    check("音色：中文候选 8 个（4 女 + 4 男）sid / 名称对应",
+          [(v["sid"], v["name"]) for v in voice.voice_choices()] == [
+              (47, "zf_xiaoxiao"), (46, "zf_xiaoni"),
+              (45, "zf_xiaobei"), (48, "zf_xiaoyi"),
+              (49, "zm_yunjian"), (50, "zm_yunxi"),
+              (51, "zm_yunxia"), (52, "zm_yunyang")], voice.voice_choices())
+    check("音色：候选 sid 全部在 VOICE_NAMES 有效范围内",
+          all(0 <= v["sid"] < len(voice.VOICE_NAMES)
+              and voice.voice_name(v["sid"]) == v["name"]
+              for v in voice.voice_choices()))
+    check("status：暴露当前音色与候选表",
+          voice.status().get("tts_sid") == 47
+          and voice.status().get("tts_voice") == "zf_xiaoxiao"
+          and len(voice.status().get("tts_voices", [])) == 8)
 check("音色：sid 边界与非法值回退",
       voice.voice_name(53) == "em_santa"
       and voice.voice_name(99) == "unknown"
       and voice.voice_name("x") == "unknown")
-check("status：暴露当前音色与候选表",
-      st.get("tts_sid") == 47 and st.get("tts_voice") == "zf_xiaoxiao"
-      and len(st.get("tts_voices", [])) == 4, st)
+_index_now = (ROOT / "static" / "index.html").read_text(encoding="utf-8")
+_app_js_now = (ROOT / "static" / "app.js").read_text(encoding="utf-8")
+check("设置面板：Kokoro 下拉含 4 男声、无越界 55、48 拼写正确",
+      all(f'value="{s}"' in _index_now for s in (45, 46, 47, 48, 49, 50, 51, 52))
+      and 'value="55"' not in _index_now
+      and "48 — zf_xiaoyi 晓伊" in _index_now
+      and "48 — zf_xiaoxia " not in _index_now)
+check("设置面板：edge 下拉只列实测存在的音色",
+      "zh-CN-YunyangNeural" in _index_now
+      and "zh-CN-XiaomoNeural" not in _index_now
+      and "zh-CN-XiaomoNeural" not in _app_js_now)
+
+# ---------------- 4b. 多本地引擎（纯逻辑，不加载模型） ----------------
+def _engine_cfg(engine):
+    c = dict(cfg)
+    c["tts_engine"] = engine
+    return mock.patch.object(voice, "get_voice_config", lambda: dict(c))
+
+
+for _e in ("auto", "edge", "kokoro", "matcha", "melo"):
+    with _engine_cfg(_e):
+        check(f"引擎：{_e} 被正确识别", voice._tts_engine() == _e)
+with _engine_cfg("not-exist"):
+    check("引擎：未知值回退 auto", voice._tts_engine() == "auto")
+
+for _e, _name in (("matcha", "matcha-zh-en"), ("melo", "melo-zh-en")):
+    with _engine_cfg(_e):
+        _choices = voice.voice_choices()
+        check(f"{_e}：单音色候选 sid=0", len(_choices) == 1
+              and _choices[0]["sid"] == 0 and _choices[0]["name"] == _name,
+              _choices)
+        check(f"{_e}：忽略配置里的 Kokoro sid",
+              voice._effective_sid(47) == 0
+              and voice._effective_sid(None) == 0
+              and voice._local_model() == _e)
+with _engine_cfg("auto"):
+    check("auto 在线失败回退仍用 Kokoro",
+          voice._local_model() == "kokoro"
+          and voice._effective_sid(None) == 47)
+
+check("数字归一化：日期不再被读成 121 月",
+      voice.normalize_local_digits("今天是 2026 年 12 月 3 日")
+      == "今天是 二零二六年 十二月 三日",
+      voice.normalize_local_digits("今天是 2026 年 12 月 3 日"))
+check("数字归一化：订单号逐位、小数、百分比",
+      voice.normalize_local_digits("订单 12345，耗时 1.5 秒，接通率 98%")
+      == "订单 一二三四五，耗时 一点五 秒，接通率 百分之九十八",
+      voice.normalize_local_digits("订单 12345，耗时 1.5 秒，接通率 98%"))
+check("数字归一化：英文单词与标点不变",
+      voice.normalize_local_digits("let's go together, API v2")
+      == "let's go together, API v二",
+      voice.normalize_local_digits("let's go together, API v2"))
+
+_vsrc = (ROOT / "app" / "voice.py").read_text(encoding="utf-8")
+_cfgsrc = (ROOT / "app" / "config.py").read_text(encoding="utf-8")
+check("配置：voice 字段白名单已放开 matcha / melo",
+      '("auto", "edge", "kokoro", "matcha", "melo")' in _cfgsrc)
+check("Matcha：挂英文 IPA 词表修 OOV（标贝版不能这样补）",
+      "MATCHA_EN_LEXICON" in _vsrc and "def _matcha_en_lexicon" in _vsrc)
+check("Matcha：英文词表支持 Kokoro 目录回退，status 暴露自检字段",
+      "KOKORO_DIRNAME" in _vsrc.split("def _matcha_en_lexicon")[1]
+      .split("def _build_matcha_tts")[0]
+      and '"tts_en_lexicon"' in _vsrc)
+check("Matcha / Melo：中文数字归一化只对本地新引擎生效",
+      'if _local_model() != "kokoro":' in _vsrc)
+check("引擎切换：配置热生效会重建单例、采样率随引擎",
+      "_tts_model_key" in _vsrc and "_tts_sr = int(engine.sample_rate" in _vsrc)
+check("设置面板：新增 matcha / melo 下拉",
+      'value="matcha"' in _index_now and 'value="melo"' in _index_now)
+_md = ROOT / "models" / "voice"
+check("模型部署：Matcha 声码器 / 英文词表（两处任一）/ Melo 主模型就位",
+      (_md / voice.MATCHA_DIRNAME / voice.MATCHA_VOCODER).is_file()
+      and bool(voice._matcha_en_lexicon())
+      and (_md / voice.MELO_DIRNAME / "model.onnx").is_file())
+
+# ---------------- 4c. Matcha zh-en 修复版：定稿默认 + 词表自愈 ----------------
+from app import config as app_config  # noqa: E402
+
+check("定稿：项目默认 tts_engine=matcha / tts_chunk_chars=40",
+      app_config._VOICE_DEFAULTS["tts_engine"] == "matcha"
+      and app_config._VOICE_DEFAULTS["tts_chunk_chars"] == 40)
+_ex_cfg = json.loads((ROOT / "config.example.json").read_text(encoding="utf-8"))
+check("定稿：config.example.json 同步为 matcha / 40",
+      _ex_cfg["voice"]["tts_engine"] == "matcha"
+      and _ex_cfg["voice"]["tts_chunk_chars"] == 40)
+
+
+def _fake_sherpa(made):
+    """只提供 _build_matcha_tts 用到的构造器，不加载任何 ONNX。"""
+    def _matcha_cfg():
+        o = types.SimpleNamespace()
+        made.append(o)
+        return o
+    return types.SimpleNamespace(
+        OfflineTtsMatchaModelConfig=_matcha_cfg,
+        OfflineTtsModelConfig=lambda: types.SimpleNamespace(),
+        OfflineTtsConfig=lambda: types.SimpleNamespace(),
+        OfflineTts=lambda cfg: types.SimpleNamespace(cfg=cfg, sample_rate=16000),
+    )
+
+
+def _build_with_layout(en_in_matcha, en_in_kokoro):
+    with tempfile.TemporaryDirectory() as td:
+        md = Path(td) / voice.MATCHA_DIRNAME
+        kd = Path(td) / voice.KOKORO_DIRNAME
+        md.mkdir(); kd.mkdir()
+        for n in ("model-steps-3.onnx", voice.MATCHA_VOCODER,
+                  "tokens.txt", "lexicon.txt"):
+            (md / n).touch()
+        if en_in_matcha:
+            (md / voice.MATCHA_EN_LEXICON).touch()
+        if en_in_kokoro:
+            (kd / voice.MATCHA_EN_LEXICON).touch()
+        made = []
+        with mock.patch.object(voice, "_voice_dir", lambda: td):
+            engine = voice._build_matcha_tts(_fake_sherpa(made))
+            en_path = voice._matcha_en_lexicon()
+        return made[0].lexicon, en_path, engine.sample_rate
+
+
+_lex, _en, _sr = _build_with_layout(False, True)
+check("词表自愈：Matcha 目录缺英文词表时回退 Kokoro 同名文件",
+      _lex.count(",") == 1 and voice.MATCHA_DIRNAME in _lex
+      and voice.KOKORO_DIRNAME in _lex
+      and voice.MATCHA_EN_LEXICON in _en and _sr == 16000, _lex)
+_lex, _, _ = _build_with_layout(True, True)
+check("词表自愈：Matcha 目录自带英文词表时优先用本地",
+      voice.MATCHA_DIRNAME in _lex.split(",")[1], _lex)
+_lex, _en, _ = _build_with_layout(False, False)
+check("词表自愈：两处都缺时只挂中文词表且不编造路径",
+      _lex.endswith("lexicon.txt") and "," not in _lex and _en == "",
+      (_lex, _en))
+
+with _engine_cfg("matcha"):
+    with mock.patch.object(voice, "_matcha_en_lexicon", lambda: ""):
+        check("status：词表缺失时 tts_en_lexicon=false",
+              voice.status()["tts_en_lexicon"] is False)
+    with mock.patch.object(voice, "_matcha_en_lexicon", lambda: "some/path"):
+        check("status：词表就位时 tts_en_lexicon=true",
+              voice.status()["tts_en_lexicon"] is True)
+with _engine_cfg("kokoro"):
+    check("status：非 Matcha 引擎不报英文词表可用",
+          voice.status()["tts_en_lexicon"] is False)
 
 # ---------------- 5. 静态接线断言 ----------------
 server = server_code()
@@ -200,6 +356,97 @@ else:
         first = next(gen)
         gen.close()   # 模拟用户点停止：不得抛异常、不得卡死
         check("TTS：中途停止可安全关闭生成器", first[:4] == b"RIFF")
+
+# ---------------- edge 块级流式（离线模拟，不联网、不依赖模型） ----------------
+# 用假的 edge_tts / miniaudio 复现「MP3 包边下边解码」：验证多帧、PCM 连续、
+# 非 audio 消息跳过、取消静默收尾，以及 HTTP stream=1 的接线。
+import inspect  # noqa: E402
+import queue as _queue  # noqa: E402
+import threading as _threading  # noqa: E402
+import types  # noqa: E402
+from unittest import mock  # noqa: E402
+
+_PACK = 720          # 每个假 MP3 包字节数
+_SAMPLES = 1440      # 每包解码出的 int16 样本数（0.06s @ 24kHz）
+
+
+class _FakeCommunicate:
+    last_rate = None
+
+    def __init__(self, text, voice, rate=None):
+        _FakeCommunicate.last_rate = rate
+
+    async def stream(self):
+        for i in range(20):
+            yield {"type": "audio", "data": bytes([i & 0xFF]) * _PACK}
+        yield {"type": "WordBoundary", "text": "x"}   # 非音频消息必须跳过
+
+    async def save(self, path):
+        with open(path, "wb") as f:
+            f.write(b"\x00" * _PACK)
+
+
+def _fake_decode(data, output_format=None, nchannels=1, sample_rate=24000):
+    return types.SimpleNamespace(samples=b"\x00" * (len(data) // _PACK * _SAMPLES * 2))
+
+
+_fake_edge = types.ModuleType("edge_tts")
+_fake_edge.Communicate = _FakeCommunicate
+_fake_mini = types.ModuleType("miniaudio")
+_fake_mini.SampleFormat = types.SimpleNamespace(SIGNED16=1)
+_fake_mini.decode = _fake_decode
+_fake_mini.decode_file = lambda path, **kw: _fake_decode(b"\x00" * _PACK)
+_fake_modules = {"edge_tts": _fake_edge, "miniaudio": _fake_mini}
+
+with mock.patch.dict(sys.modules, _fake_modules):
+    _q = _queue.Queue()
+    _ev = _threading.Event()
+    n_frames = voice._edge_stream_to_queue("测试文本。", "zh-CN-XiaoyiNeural",
+                                           1.3, _q, _ev)
+    frames = []
+    while not _q.empty():
+        frames.append(_q.get_nowait())
+    check("edge 增量：20 个 MP3 包切成 3 帧（8/8/4）",
+          n_frames == 3 and len(frames) == 3, f"n={n_frames}, len={len(frames)}")
+    check("edge 增量：语速映射 rate=+30%", _FakeCommunicate.last_rate == "+30%",
+          _FakeCommunicate.last_rate)
+    check("edge 增量：每帧都是 24kHz 单声道完整 WAV",
+          all(f[:4] == b"RIFF" and f[8:12] == b"WAVE"
+              and struct.unpack("<I", f[24:28])[0] == 24000
+              and struct.unpack("<H", f[22:24])[0] == 1 for f in frames))
+    total_samples = sum((len(f) - 44) // 2 for f in frames)
+    check("edge 增量：PCM 连续无重复无丢失",
+          total_samples == 20 * _SAMPLES, total_samples)
+
+    _q2, _ev2 = _queue.Queue(), _threading.Event()
+    _ev2.set()   # 用户点停止：不得抛异常、不得产出半截帧
+    try:
+        n2 = voice._edge_stream_to_queue("测试文本。", "zh-CN-XiaoyiNeural",
+                                         1.0, _q2, _ev2)
+        check("edge 增量：取消时静默收尾", n2 == 0 and _q2.empty(), n2)
+    except Exception as e:  # noqa: BLE001
+        check("edge 增量：取消时静默收尾", False, repr(e))
+
+    _cfg = dict(voice.get_voice_config())
+    _cfg.update(tts_engine="edge", tts_chunk_chars=40,
+                tts_edge_voice="zh-CN-XiaoyiNeural")
+    with mock.patch.object(voice, "get_voice_config", lambda: dict(_cfg)):
+        voice._tts_cache.clear()
+        inc = list(voice.tts_stream("这是一句用于验证增量帧的文本。",
+                                    incremental=True))
+        check("edge 增量：stream=1 路径产出多帧 WAV",
+              len(inc) == 3 and all(f[:4] == b"RIFF" for f in inc), len(inc))
+        voice._tts_cache.clear()
+        old = list(voice.tts_stream("这是一句用于验证增量帧的文本。"))
+        check("edge 整块：非流式路径仍是一块一帧", len(old) == 1, len(old))
+        voice._tts_cache.clear()
+
+check("edge 增量：tts_stream 默认 incremental=False（不改旧调用）",
+      inspect.signature(voice.tts_stream).parameters["incremental"].default is False)
+check("edge 增量：HTTP stream=1 已开启增量",
+      "incremental=True" in (ROOT / "app" / "api" / "routes_voice.py").read_text(encoding="utf-8"))
+check("edge 增量：缓存 key 区分增量与整块",
+      "bool(incremental)" in (ROOT / "app" / "voice.py").read_text(encoding="utf-8"))
 
 print(f"\n结果：PASS {PASS} / FAIL {FAIL} / SKIP {SKIP}")
 sys.exit(1 if FAIL else 0)

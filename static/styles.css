@@ -100,6 +100,12 @@ body {
 .btn.primary:hover { background: #3f6cf0; }
 .btn.danger { color: var(--err); border-color: rgba(220,38,38,.45); background: #fff; }
 .btn.danger:hover { background: rgba(220,38,38,.08); border-color: var(--err); }
+/* 语音开关按钮（自动发送 / 自动朗读 / 语音对话模式）开启态高亮（JS 另有内联兜底） */
+.btn.on, .send.on {
+  background: #1d4ed8;
+  color: #fff;
+  border-color: #1d4ed8;
+}
 .hint { font-size: 11px; color: var(--muted); margin: 0; line-height: 1.5; }
 .status { font-size: 12px; }
 .status.ok { color: var(--ok); }

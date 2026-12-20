@@ -20,7 +20,7 @@ const sandbox = { TextDecoder, Uint8Array, Int16Array, Float32Array,
 vm.createContext(sandbox);
 vm.runInContext(src.slice(a, b) + "\nthis.__api = { cleanSpeechText,"
   + " downsampleTo16k, voiceRms, voiceVadStep, parseVoiceFrames,"
-  + " formatVoiceClock, MIC_SR, VOICE_ERR_MAGIC };", sandbox);
+  + " formatVoiceClock, splitSpeechChunks, MIC_SR, VOICE_ERR_MAGIC };", sandbox);
 const api = sandbox.__api;
 
 let fail = 0;
@@ -124,12 +124,30 @@ check("时钟：0 秒", api.formatVoiceClock(0), "00:00");
 check("时钟：65 秒", api.formatVoiceClock(65), "01:05");
 check("时钟：3599 秒", api.formatVoiceClock(3599), "59:59");
 
+// ---------------- 增量朗读切句（2026-12-02） ----------------
+check("增量切句：首块成句即发，尾片留在 rest",
+  api.splitSpeechChunks("第一句话已经说完。第二句还没完", true),
+  { chunks: ["第一句话已经说完。"], rest: "第二句还没完" });
+check("增量切句：后续短句合并到约 20 字再发",
+  api.splitSpeechChunks("好的。明白。现在开始说明这个问题的来龙去脉，请稍等。", false),
+  { chunks: ["好的。明白。现在开始说明这个问题的来龙去脉，请稍等。"], rest: "" });
+check("增量切句：无标点长串按 60 字硬切，余量留 rest",
+  (() => { const r = api.splitSpeechChunks("啊".repeat(75), false);
+           return [r.chunks.length, r.chunks[0].length, r.rest.length]; })(),
+  [1, 60, 15]);
+check("增量切句：空输入安全", api.splitSpeechChunks("", true),
+  { chunks: [], rest: "" });
+
 // ---------------- 接线断言 ----------------
 const read = (f) => fs.readFileSync(path.join(ROOT, f), "utf8");
 const html = read("static/index.html");
 const css = read("static/styles.css");
 const worklet = read("static/voice-worklet.js");
 const server = read("app/server.py");
+// 路由拆分（2026-11 结构治理）后：/api/voice 的 elif 在 routes_core.py，
+// tts_stream / 错误帧在 routes_voice.py，_VOICE_ERR_MAGIC 常量仍在 server.py。
+const routesCore = read("app/api/routes_core.py");
+const routesVoice = read("app/api/routes_voice.py");
 ok("接线：AudioWorklet 经 /voice-worklet.js 加载且 0 增益静音",
   src.indexOf('addModule("/voice-worklet.js")') >= 0
   && src.indexOf("mute.gain.value = 0") >= 0);
@@ -150,12 +168,154 @@ ok("接线：HUD 三件套齐全",
 ok("接线：worklet 注册名与 addModule 一致",
   worklet.indexOf('registerProcessor("dsone-pcm16"') >= 0
   && src.indexOf('"dsone-pcm16"') >= 0);
-ok("接线：服务端 elif 修复 + 流式分支",
-  server.indexOf('elif p.path == "/api/voice":') >= 0
-  && server.indexOf("voice_mod.tts_stream") >= 0
+ok("接线：/api/voice 走 elif + tts_stream 流式分支 + 错误帧 magic（路由已拆到 app/api/）",
+  routesCore.indexOf('elif p.path == "/api/voice":') >= 0
+  && routesVoice.indexOf("voice_mod.tts_stream") >= 0
+  && routesVoice.indexOf("_VOICE_ERR_MAGIC") >= 0
   && server.indexOf("_VOICE_ERR_MAGIC") >= 0);
 ok("接线：旧的一次性整段朗读已移除",
   src.indexOf("new Audio(url)") < 0 && src.indexOf("_voice.playing") < 0);
+ok("接线：合成引擎下拉含 5 个后端（含 matcha / melo）",
+  ["auto", "edge", "kokoro", "matcha", "melo"].every(
+    (e) => html.indexOf(`value="${e}"`) >= 0)
+  && html.indexOf("matcha / melo 为单音色") >= 0);
 
-console.log("\n结果：" + (fail ? "FAIL " + fail : "全部通过"));
-process.exit(fail ? 1 : 0);
+// ---------------- 语音三开关解耦（2026-12-02） ----------------
+// 原「🎧 语音对话模式」捆绑自动发送 + 自动朗读 + voice_mode 降级，现拆成三个独立开关。
+const iTop = html.indexOf('class="topbar"');
+const iRead = html.indexOf('id="voiceAutoReadBtn"');
+const iComposer = html.indexOf('class="composer"');
+ok("接线：三个语音开关按钮齐全，🔊 自动朗读在顶栏右上角",
+  html.indexOf('id="voiceAutoSendBtn"') >= 0
+  && html.indexOf('id="voiceAutoBtn"') >= 0
+  && iTop >= 0 && iRead > iTop && iRead < iComposer
+  && html.indexOf('id="clearBtn"') < iRead);
+ok("接线：独立开关不触发 voice_mode 降级（Agent 模式完整保留）",
+  src.indexOf("voice_mode: _voice.auto || undefined") >= 0
+  && src.indexOf("voice_mode: _voice.autoSend") < 0
+  && src.indexOf("voice_mode: _voice.autoRead") < 0);
+ok("接线：done 分别按 autoRead / autoSend 解耦朗读与排队",
+  src.indexOf("if (_voice.auto || _voice.autoRead)") >= 0
+  && src.indexOf("if (_voice.auto || _voice.autoSend)") >= 0
+  && src.indexOf("if ((_voice.auto || _voice.autoSend) && d.text.trim())") >= 0);
+ok("接线：两个独立开关持久化到 localStorage",
+  src.indexOf('_voicePref("auto_send", _voice.autoSend)') >= 0
+  && src.indexOf('_voicePref("auto_read", _voice.autoRead)') >= 0
+  && src.indexOf('_readVoicePref("auto_read")') >= 0
+  && src.indexOf('localStorage.setItem("dsone_voice_"') >= 0);
+ok("接线：🎧 与独立开关统一绘制 + 新按钮纳入显隐",
+  src.indexOf("function _paintVoiceToggles()") >= 0
+  && src.indexOf('getElementById("voiceAutoSendBtn")') >= 0
+  && src.indexOf('getElementById("voiceAutoReadBtn")') >= 0);
+// TDZ 回归防线：_voice 是 const，initVoiceAutoToggles() 提前调用会抛
+// ReferenceError 并中断整个 app.js 顶层执行（页面直接失效）。
+const voiceInitCalls = src.match(/^[ \t]*initVoiceAutoToggles\(\);[ \t]*$/gm) || [];
+const iVoiceDef = src.indexOf("const _voice = {");
+const iVoiceInit = src.search(/^[ \t]*initVoiceAutoToggles\(\);[ \t]*$/m);
+ok("接线：initVoiceAutoToggles() 只在 const _voice 之后调用一次（防 TDZ 中断整个 app.js）",
+  iVoiceDef >= 0 && voiceInitCalls.length === 1 && iVoiceInit > iVoiceDef);
+ok("接线：开启态 .on 高亮样式存在且位于窄屏 media 之前",
+  css.indexOf(".btn.on, .send.on") >= 0
+  && css.indexOf(".btn.on, .send.on") < css.lastIndexOf("@media"));
+
+// ---------------- 增量朗读接线（2026-12-02） ----------------
+ok("接线：delta 送增量 / done 冲刷 / retract 撤回 / 两条 finally 兜底",
+  src.indexOf("feedLiveSpeech(acc);") >= 0
+  && src.indexOf("abortLiveSpeech(acc);") >= 0
+  && src.indexOf("if (S && S.play) flushLiveSpeech(acc);") >= 0
+  && (src.match(/flushLiveSpeech\(acc\);/g) || []).length >= 3);
+ok("接线：撤回后前缀视为已处理，不重读旧内容",
+  src.indexOf("function abortLiveSpeech(acc)") >= 0
+  && src.indexOf("sentLen: acc.text.length, buf: \"\", first: true") >= 0);
+ok("接线：单播放会话帧队列 + 句子串行泵 + 停止唤醒 + 不污染整段缓存",
+  src.indexOf("function _liveSpeechFrames(play)") >= 0
+  && src.indexOf("function _liveSpeechPump(play)") >= 0
+  && src.indexOf("await _fetchLiveSentence(play, s)") >= 0
+  && src.indexOf("play.live.frames.push(f)") >= 0
+  && src.indexOf("if (play.frames.length && play.key && !play.live)") >= 0
+  && (src.match(/_wakeLiveSpeech\(play\)/g) || []).length >= 4);
+ok("接线：手动点朗读仍走原整段流式路径",
+  src.indexOf("async function speakBubble(btn, getTextFn)") >= 0
+  && src.indexOf("streamVoiceFrames(r.body)") >= 0);
+
+(async () => {
+  // -------- 增量朗读流水线模拟：不发真实请求，验证帧队列 / 句子泵不死锁 --------
+  const liveSrc = src.slice(src.indexOf("// --------------------------- 增量朗读"));
+  const requests = [], played = [];
+  const liveBox = {
+    _voice: { auto: true, autoRead: false, play: null, cache: new Map(),
+              token: 0, sid: 47, speed: 1.3 },
+    cleanSpeechText: api.cleanSpeechText,
+    splitSpeechChunks: api.splitSpeechChunks,
+    toast: () => {},
+    document: { createElement: () => ({ title: "" }) },
+    AbortController, Promise, Math, String, Number, JSON, Uint8Array,
+    console, setTimeout,
+    streamVoiceFrames: async function* (body) {
+      for (const f of body.frames) yield f;
+    },
+    fetch: async (url, opt) => {
+      const text = JSON.parse(opt.body).text;
+      requests.push(text);
+      return { ok: true, headers: { get: () => "application/octet-stream" },
+               body: { frames: ["f:" + text.slice(0, 4)] } };
+    },
+    playSpeechFrames: async (play, frames) => {
+      for await (const f of frames) played.push(f);
+      liveBox.finishSpeech(play);
+    },
+    finishSpeech: (play) => {
+      if (play.done) return;
+      play.done = true;
+      liveBox.__live._wakeLiveSpeech(play);
+      if (liveBox._voice.play === play) liveBox._voice.play = null;
+    },
+    stopSpeech: () => {
+      const play = liveBox._voice.play;
+      if (!play) return;
+      play.done = true;
+      liveBox.__live._wakeLiveSpeech(play);
+      if (liveBox._voice.play === play) liveBox._voice.play = null;
+    },
+  };
+  vm.createContext(liveBox);
+  vm.runInContext(liveSrc + "\n;this.__live = { feedLiveSpeech, flushLiveSpeech,"
+    + " abortLiveSpeech, _wakeLiveSpeech };", liveBox);
+  const L = liveBox.__live;
+
+  const acc = { text: "" };
+  acc.text += "第一句话已经说完。";           L.feedLiveSpeech(acc);
+  acc.text += "第二句话也说完，内容稍微长一点了。"; L.feedLiveSpeech(acc);
+  acc.text += "末尾没有标点";                 L.feedLiveSpeech(acc);
+  L.flushLiveSpeech(acc);
+  await new Promise((r) => setTimeout(r, 120));
+  ok("增量流水线：首块立刻送合成，不等 done",
+    requests.length > 0 && requests[0] === "第一句话已经说完。");
+  ok("增量流水线：正文不丢，含末尾无标点残句",
+    requests.join("").indexOf("第二句话") >= 0
+    && requests.join("").indexOf("末尾没有标点") >= 0);
+  check("增量流水线：每句产出的帧都被播放且顺序不乱",
+    played, requests.map((t) => "f:" + t.slice(0, 4)));
+  ok("增量流水线：flush 后队列正常收尾，无悬挂",
+    liveBox._voice.play === null);
+
+  // delta_retract：撤回正文不再新增请求，后续最终答案从新前缀起算
+  const acc2 = { text: "" };
+  acc2.text += "这是工具轮被撤回的答案。";
+  L.feedLiveSpeech(acc2);
+  acc2.text = acc2.text.replace("这是工具轮被撤回的答案。", "");
+  L.abortLiveSpeech(acc2);
+  requests.length = 0;
+  acc2.text += "真正的最终答案第一句。";
+  L.feedLiveSpeech(acc2);
+  L.flushLiveSpeech(acc2);
+  await new Promise((r) => setTimeout(r, 120));
+  ok("增量流水线：retract 后不重读被撤正文",
+    requests.join("").indexOf("被撤回") < 0
+    && requests.join("").indexOf("最终答案") >= 0);
+  ok("增量流水线：retract 后新一轮正常收尾",
+    liveBox._voice.play === null);
+
+  console.log("\n结果：" + (fail ? "FAIL " + fail : "全部通过"));
+  process.exit(fail ? 1 : 0);
+})();
