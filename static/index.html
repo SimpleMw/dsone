@@ -67,6 +67,8 @@
       <button class="btn" id="clearBtn" title="归档当前对话为 context-history-时间戳 并新建对话">清空</button>
       <!-- 🔊 自动朗读：放顶栏最右侧（页面右上角），默认隐藏，语音启用后由 syncVoiceButtons 显示 -->
       <button class="btn" id="voiceAutoReadBtn" title="回复自动朗读：关（点一下开启：每条回复完成后自动朗读）" style="display:none">🔊 自动朗读</button>
+      <!-- 🎧 语音对话模式：放顶栏（会话上方），默认隐藏，语音启用后由 syncVoiceButtons 显示 -->
+      <button class="btn" id="voiceAutoBtn" title="语音对话模式：关（点一下开启：自动发送 + 自动朗读 + 轻量对话）" style="display:none">🎧</button>
     </div>
 
     <div class="log-wrap">
@@ -93,7 +95,6 @@
       <button class="send attach" id="attachBtn" title="添加图片（最多 4 张，随消息一起发给模型；也可直接粘贴或拖拽图片到输入框）">📎</button>
       <button class="send attach" id="micBtn" title="语音输入：点一下开始录音，再点一下停止并识别（结果填入输入框）" style="display:none">🎤</button>
       <button class="send attach" id="voiceAutoSendBtn" title="语音自动发送：关（点一下开启：识别后直接发送；不降级 Agent 模式）" style="display:none">⚡ 自动发送</button>
-      <button class="send attach" id="voiceAutoBtn" title="语音对话模式：关（点一下开启：自动发送 + 自动朗读 + 轻量对话）" style="display:none">🎧</button>
       <input type="file" id="attachInput" accept="image/*" multiple style="display:none">
       <button class="send" id="sendBtn">发送</button>
       <button class="send task" id="planBtn" title="把当前输入拆成多个子任务并依次执行">🔧 拆分执行</button>

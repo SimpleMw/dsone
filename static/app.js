@@ -1310,9 +1310,9 @@ function buildMcpServerCard(s, i) {
     else _cfgOpenCards.mcp.delete(key);
   });
   testBtn.addEventListener("click", (e) => { e.stopPropagation(); testMcpServer(i, status, testBtn); });
-  delBtn.addEventListener("click", (e) => {
+  delBtn.addEventListener("click", async (e) => {
     e.stopPropagation();
-    if (!confirm("移除服务器「" + (s.name || "未命名") + "」？保存配置后才会真正写入 config.json。")) return;
+    if (!(await uiConfirm("移除服务器「" + (s.name || "未命名") + "」？保存配置后才会真正写入 config.json。", { title: "移除服务器", danger: true }))) return;
     collectMcpDraft();
     mcpDraft.servers.splice(i, 1);
     renderMcpPane();
@@ -1727,8 +1727,8 @@ function renderCliPane() {
   const addBtn = el("button", "btn", "＋ 添加 CLI");
   addBtn.type = "button";
   addBtn.style.marginTop = "10px";
-  addBtn.addEventListener("click", () => {
-    const name = prompt("CLI 名称（作为 config.json 的键，如 conda）：");
+  addBtn.addEventListener("click", async () => {
+    const name = await uiPrompt("CLI 名称（作为 config.json 的键，如 conda）：");
     if (!name || !name.trim()) return;
     const key = name.trim();
     if (cliDraft.items[key]) { toast("名称已存在：" + key); return; }
@@ -1778,9 +1778,9 @@ function buildCliItemCard(name, item) {
   card.appendChild(body);
 
   head.addEventListener("click", () => card.classList.toggle("expanded"));
-  delBtn.addEventListener("click", (e) => {
+  delBtn.addEventListener("click", async (e) => {
     e.stopPropagation();
-    if (!confirm("删除 CLI 登记「" + name + "」？（只改 config.json，不删技能文件）")) return;
+    if (!(await uiConfirm("删除 CLI 登记「" + name + "」？（只改 config.json，不删技能文件）", { title: "删除 CLI 登记", danger: true }))) return;
     delete cliDraft.items[name];
     renderCliPane();
   });
@@ -2024,15 +2024,15 @@ function buildSkillCard(s, i) {
     e.stopPropagation();
     const data = await skillsPost("/api/skills/toggle",
                                   { target: s.scope, name: s.name, enabled: !s.enabled });
-    if (data.ok === false) { toast("✗ " + (data.error || "切换失败")); return; }
+    if (data.ok === false) { toast("✗ " + (data.error || "切换失败"), "err"); return; }
     applySkillsState(data);
     toast((s.enabled ? "已禁用 " : "已启用 ") + s.name);
   });
   delBtn.addEventListener("click", async e => {
     e.stopPropagation();
-    if (!confirm("移除技能「" + s.name + "」？\n旧文件会移进技能目录的 _trash 回收区，可人工恢复。")) return;
+    if (!(await uiConfirm("移除技能「" + s.name + "」？\n旧文件会移进技能目录的 _trash 回收区，可人工恢复。", { title: "移除技能", danger: true }))) return;
     const data = await skillsPost("/api/skills/delete", { target: s.scope, name: s.name });
-    if (data.ok === false) { toast("✗ " + (data.error || "移除失败")); return; }
+    if (data.ok === false) { toast("✗ " + (data.error || "移除失败"), "err"); return; }
     applySkillsState(data);
     toast("已移除技能：" + s.name + "（可在 _trash 恢复）");
   });
@@ -2642,6 +2642,9 @@ function appendRow(role, content, msgObj, getTextFn) {
   col.appendChild(bubble);
   const actions = el("div", "actions");
   if (role === "assistant") {
+    const copyBtn = el("button", "mini", "⧉ 复制");
+    copyBtn.title = "复制这条回复全文";
+    copyBtn.addEventListener("click", () => copyText(getTextFn ? getTextFn() : bubble.textContent));
     const saveBtn = el("button", "mini", "⤓ 保存");
     // 朗读按钮恒创建：/api/voice 是异步的，若按加载状态决定是否 appendChild，
     // 先渲染的历史消息会永远没有按钮。显隐交给 syncVoiceButtons() 统一收口。
@@ -2654,6 +2657,7 @@ function appendRow(role, content, msgObj, getTextFn) {
       const c = getTextFn ? getTextFn() : bubble.textContent;
       saveProduct(c, "产物_" + tsName() + ".md");
     });
+    actions.appendChild(copyBtn);
     actions.appendChild(saveBtn);
   }
   actions.appendChild(includeToggle(msgObj));
@@ -2674,11 +2678,88 @@ function appendRow(role, content, msgObj, getTextFn) {
 function addMessage(role, text, msgObj) {
   return appendRow(role, text, msgObj, null);
 }
-function toast(msg) {
+// toast(msg) 默认普通样式；toast(msg, "ok"|"err"|"warn") 分级着色。
+// 错误类停留更久（5s）且可点击关闭，避免报错一闪而来不及看。
+function toast(msg, level) {
   toastEl.textContent = msg;
+  toastEl.classList.remove("toast-ok", "toast-err", "toast-warn");
+  if (level) toastEl.classList.add("toast-" + level);
   toastEl.classList.add("show");
+  toastEl.onclick = level === "err"
+    ? () => { clearTimeout(toast._t); toastEl.classList.remove("show"); }
+    : null;
   clearTimeout(toast._t);
-  toast._t = setTimeout(() => toastEl.classList.remove("show"), 2600);
+  toast._t = setTimeout(() => toastEl.classList.remove("show"), level === "err" ? 5000 : 2600);
+}
+
+// 复制文本到剪贴板：优先 navigator.clipboard，非安全上下文退回 execCommand。
+async function copyText(text) {
+  try {
+    await navigator.clipboard.writeText(text);
+    toast("已复制到剪贴板", "ok");
+  } catch (e) {
+    const ta = document.createElement("textarea");
+    ta.value = text;
+    ta.style.position = "fixed"; ta.style.opacity = "0";
+    document.body.appendChild(ta);
+    ta.select();
+    try { document.execCommand("copy"); toast("已复制到剪贴板", "ok"); }
+    catch (e2) { toast("复制失败：" + e2.message, "err"); }
+    ta.remove();
+  }
+}
+
+// ---- 自定义确认 / 输入弹窗（替代原生 confirm / prompt / alert）----
+// confirm 解析 true/false；prompt 解析字符串，取消（Esc/点遮罩/取消键）解析 null。
+function _buildDialog(opts) {
+  const title = opts.title || "提示";
+  const danger = !!opts.danger;
+  const hasInput = opts.input !== null && opts.input !== undefined;
+  return new Promise((resolve) => {
+    const mask = el("div", "dlg-mask");
+    const box = el("div", "dlg" + (danger ? " danger" : ""));
+    box.appendChild(el("div", "dlg-title", title));
+    box.appendChild(el("div", "dlg-msg", opts.message || ""));
+    let inp = null;
+    if (hasInput) {
+      inp = document.createElement("input");
+      inp.type = "text";
+      inp.className = "dlg-input";
+      inp.value = opts.input;
+      box.appendChild(inp);
+    }
+    const row = el("div", "dlg-row");
+    const cancelBtn = el("button", "btn", "取消");
+    const okBtn = el("button", "btn " + (danger ? "danger" : "primary"), "确定");
+    row.appendChild(cancelBtn); row.appendChild(okBtn);
+    box.appendChild(row);
+    mask.appendChild(box);
+    document.body.appendChild(mask);
+    const close = (v) => {
+      document.removeEventListener("keydown", onKey, true);
+      mask.remove();
+      resolve(v);
+    };
+    const onKey = (ev) => {
+      if (ev.key === "Escape") { ev.stopPropagation(); ev.preventDefault(); close(hasInput ? null : false); }
+      else if (ev.key === "Enter") { ev.preventDefault(); close(hasInput ? inp.value : true); }
+    };
+    document.addEventListener("keydown", onKey, true);
+    cancelBtn.addEventListener("click", () => close(hasInput ? null : false));
+    okBtn.addEventListener("click", () => close(hasInput ? inp.value : true));
+    mask.addEventListener("click", (ev) => { if (ev.target === mask) close(hasInput ? null : false); });
+    (inp || okBtn).focus();
+    if (inp) inp.select();
+  });
+}
+function uiConfirm(message, opts) {
+  return _buildDialog(Object.assign({ message }, opts || {}));
+}
+function uiPrompt(message, value, opts) {
+  return _buildDialog(Object.assign({ message, input: value == null ? "" : String(value) }, opts || {}));
+}
+function alertError(message, title) {
+  return _buildDialog({ title: title || "出错了", message });
 }
 
 // ===================== 发送 / 流式接收 =====================
@@ -2736,7 +2817,7 @@ async function sendSteering(text, target) {
     }
     toast("引导已排队，将在下一步生效");
   } catch (e) {
-    toast("引导发送失败：" + e.message);
+    toast("引导发送失败：" + e.message, "err");
   }
 }
 
@@ -2754,7 +2835,8 @@ async function send() {
     if (tasks.size > 0) {
       await sendSteering(text, Array.from(tasks.values()).pop());
     } else {
-      toast("上一条对话正在执行，请等待完成或点击该气泡的“停止”后再发送");
+      // 任务执行 / 规划中：输入不丢弃，保留在输入框里，空闲后再发送即可。
+      toast("上一条正在执行，内容已保留，完成后再点发送即可", "warn");
     }
     return;
   }
@@ -3607,8 +3689,11 @@ function renderLiveStatus() {
 function syncSendBtn() {
   if (!sendBtn) return;
   const locked = tasks.size > 0 || taskBusy;
-  sendBtn.disabled = locked;
-  sendBtn.title = locked ? "上一条对话正在执行，请等待完成或点击该气泡的“停止”" : "";
+  // 忙时不禁用发送按钮：Agent 回合点击会走补充引导（steer），任务/规划回合
+  // 点击则保留输入并提示等待。禁用只会让用户误以为输入被丢弃。
+  sendBtn.disabled = false;
+  sendBtn.classList.toggle("send-pending", locked);
+  sendBtn.title = locked ? "上一条对话正在执行：Agent 回合可点补充引导；任务执行中请等完成后再发送" : "";
   if (steerBtn) {
     // 补充按钮：仅在有在途 Agent 回合时出现（chat 模式无轮边界，服务端不注册邮箱）
     steerBtn.style.display = tasks.size > 0 ? "inline-block" : "none";
@@ -5204,7 +5289,7 @@ async function refreshTree() {
 
 // ➕ 新建工作空间：输入文件夹地址，留空用默认 ~/.dsone
 async function newProject() {
-  const root = prompt("工作空间文件夹地址（留空则使用默认 ~/.dsone）：", "");
+  const root = await uiPrompt("工作空间文件夹地址（留空则使用默认 ~/.dsone）：", "");
   if (root === null) return;
   try {
     const body = root.trim() ? { root: root.trim() } : {};
@@ -5218,7 +5303,7 @@ async function newProject() {
     localStorage.setItem(WS_COLLAPSE_KEY, JSON.stringify([...wsCollapsed]));
     renderTree();
     toast("已打开工作空间：" + (data.name || ""));
-  } catch (e) { toast("新建工作空间失败：" + e.message); }
+  } catch (e) { toast("新建工作空间失败：" + e.message, "err"); }
 }
 
 // 设置面板里指定文件夹地址打开：不存在则创建，并在其中初始化 .dsone/
@@ -5377,7 +5462,7 @@ async function newSession(wsPath) {
 async function renameSession(wsPath, sid) {
   const ws = treeData.find((x) => x.path === wsPath);
   const s = ws ? (ws.sessions || []).find((x) => x.id === sid) : null;
-  const name = prompt("重命名会话：", s ? s.name : "");
+  const name = await uiPrompt("重命名会话：", s ? s.name : "");
   if (name === null) return;
   await (await fetch("/api/session/rename", {
     method: "POST", headers: { "Content-Type": "application/json" },
@@ -5392,7 +5477,7 @@ async function renameSession(wsPath, sid) {
 }
 
 async function deleteSession(wsPath, sid) {
-  if (!confirm("删除该会话（含其全部消息与产物文件）？此操作不可恢复。")) return;
+  if (!(await uiConfirm("删除该会话（含其全部消息与产物文件）？此操作不可恢复。", { title: "删除会话", danger: true }))) return;
   await (await fetch("/api/session/delete", {
     method: "POST", headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ project: wsPath, id: sid }),
@@ -5448,7 +5533,7 @@ async function deleteProject() {
   const msg = external
     ? "将只删除该工作空间的 .dsone 数据目录（含全部会话），文件夹内其它文件会保留。" + where + "\n\n确认删除？"
     : "这是默认工作空间（~/.dsone），将清空其中全部会话，此操作不可恢复。" + where + "\n\n确认清空？";
-  if (!confirm(msg)) return;
+  if (!(await uiConfirm(msg, { title: "删除工作空间", danger: true }))) return;
   await (await fetch("/api/project/delete", {
     method: "POST", headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ path: p.path }),
@@ -5472,16 +5557,16 @@ function openProjectConfig(wsPath) {
 // ===================== 保存 / 导出 =====================
 async function saveProduct(content, defaultName) {
   if (!currentProject) { toast("尚未选择工作空间"); return; }
-  const fn = prompt("保存到当前工作空间，文件名：", defaultName);
+  const fn = await uiPrompt("保存到当前工作空间，文件名：", defaultName);
   if (!fn) return;
   try {
     const data = await (await fetch("/api/save_product", {
       method: "POST", headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ workspace: currentProject.path, filename: fn, content }),
     })).json();
-    if (data.error) { alert(data.error); return; }
+    if (data.error) { await alertError(data.error); return; }
     toast("已保存：" + data.path);
-  } catch (e) { alert("保存失败：" + e.message); }
+  } catch (e) { await alertError("保存失败：" + e.message); }
 }
 async function exportConversation() {
   if (!currentProject) { toast("尚未选择工作空间"); return; }
@@ -6327,7 +6412,7 @@ window.addEventListener("pagehide", _flushPendingAssistant);
 // “清空上下文”：将全部历史标记为“不带入下次上下文”（保留显示与存档）
 async function clearContextFlags() {
   if (busy) return;
-  if (!confirm("将全部历史对话标记为“不带入下次上下文”（仍保留显示与存档）。继续？")) return;
+  if (!(await uiConfirm("将全部历史对话标记为“不带入下次上下文”（仍保留显示与存档）。继续？"))) return;
   for (const m of messages) {
     if (m.role !== "system") m.include_in_context = false;
   }
@@ -6341,7 +6426,7 @@ async function clearContextFlags() {
 // “清空”（会话窗清空按钮）：归档当前上下文为 context-history-时间戳，并新建对话
 async function clearConversation() {
   if (busy) return;
-  if (!confirm("将当前对话归档为新文件（context-history-时间戳）并新建对话。继续？")) return;
+  if (!(await uiConfirm("将当前对话归档为新文件（context-history-时间戳）并新建对话。继续？"))) return;
   abortActiveStreams();   // 归档即新会话，旧流不得继续写页面或落盘
   if (currentProject) {
     try {
@@ -6371,7 +6456,7 @@ function setTaskStatus(t) {
 }
 
 // ---------- 任务执行状态：两条路径共用的单一数据源 ----------
-// 手动拆分（planTasks → /api/tasks）与 Agent 自动拆分（run_tasks → /api/chat）
+// Agent 自动拆分（run_tasks → /api/chat）
 // 的事件最终都汇入 handleTaskChunk 消费 task_start / task_done / error——
 // 用这一份统计派生任务抽屉的状态行，避免两条路径各写一套收尾文案、
 // 互相覆盖或漏更新（实测漏更新：agent 路径曾永远停在"执行中…"，
@@ -6420,72 +6505,10 @@ function toggleTaskDrawer() { document.getElementById("taskDrawer").classList.to
 // 按开关调整抽屉形态：
 //   confirmBefore=true  → 显示勾选/执行操作条（用户先在面板里选任务）
 //   confirmBefore=false → 隐藏操作条（全自动，面板仅展示任务链与完成状态）
-function applyTaskModeUI(confirmBefore) {
-  const actions = document.getElementById("taskActions");
-  if (actions) actions.hidden = !confirmBefore;
+function applyTaskModeUI() {
   const mode = document.getElementById("taskMode");
   // 具体是串行还是含并行批次，由 renderTaskList 根据 group 分布实时标注
   if (mode) mode.textContent = "待规划";
-}
-
-// 第一步：把当前输入拆成多个子任务（调用 /api/plan）
-//   - 开关“执行前确认”开启：弹面板，用户勾选后再执行（默认）；
-//   - 开关关闭：拆分后直接自动执行全部任务，不弹面板。
-async function planTasks() {
-  const text = inputEl.value.trim();
-  if (!text || busy || taskBusy || planning) return;
-  planning = true;
-  inputEl.value = "";
-  autoGrow();
-  const confirmBefore = document.getElementById("taskConfirm").checked;
-
-  // 抽屉立即展示：顶部原始需求 + 规划中占位，并按模式调整 UI
-  // 拆分执行不传图片给规划（规划基于文字需求），清掉待发图并在需求回显里留标记
-  if (pendingImages.length) {
-    text = text + "\n（附带 " + pendingImages.length + " 张图片，规划基于文字需求）";
-    pendingImages = [];
-    renderImagePreviews();
-  }
-  document.getElementById("taskReq").textContent = text;
-  document.getElementById("taskList").innerHTML = '<div class="task-desc">规划中…</div>';
-  showTaskDrawer();
-  applyTaskModeUI(confirmBefore);
-  setTaskStatus("正在规划任务…");
-
-  try {
-    const data = await (await fetch("/api/plan", {
-      method: "POST", headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        prompt: text, messages,
-        model: modelConfig ? modelConfig.model_id : undefined,
-        api_base: modelConfig ? modelConfig.api_base : undefined,
-        api_key: modelConfig ? modelConfig.api_key : undefined,
-      }),
-    })).json();
-
-    if (data.error || !data.ok) {
-      alert(data.error || "规划失败");
-      hideTaskDrawer();
-      return;
-    }
-
-    if (confirmBefore) {
-      renderTaskList(data.tasks || [], true);
-      setTaskStatus("共 " + (data.tasks || []).length + " 个任务，选择后执行");
-    } else {
-      // 全自动：无任务则提示并收起，否则渲染任务链后直接执行全部
-      if (!(data.tasks || []).length) {
-        hideTaskDrawer(); toast("未规划出可执行的任务"); return;
-      }
-      renderTaskList(data.tasks, false);
-      await executeTasks(data.tasks, text);
-    }
-  } catch (e) {
-    alert("规划失败：" + e.message);
-    hideTaskDrawer();
-  } finally {
-    planning = false;
-  }
 }
 
 // 渲染任务链：任务卡之间用“↓ 串行”连接器表示依次执行；每张卡右上角为完成状态徽标。
@@ -6570,25 +6593,6 @@ function setTaskActionsEnabled(enabled) {
   });
 }
 
-// 第二步（面板模式）：从勾选的任务构建执行清单，交给 executeTasks
-async function runSelectedTasks() {
-  if (taskBusy || busy) { toast("任务正在执行中，请等待完成或点击“停止”中断"); return; }
-  const cbs = [...document.querySelectorAll("#taskList input[type=checkbox]")];
-  const sel = cbs.filter(c => c.checked);
-  if (!sel.length) { toast("请至少选择一个任务"); return; }
-
-  const execTasks = [];
-  taskCards = {};
-  sel.forEach((cb, k) => {
-    const i = Number(cb.dataset.idx);
-    execTasks.push(currentPlanTasks[i]);
-    taskCards[k] = cb.closest(".task-card");
-  });
-  const promptText = document.getElementById("taskReq").textContent;
-  await executeTasks(execTasks, promptText);
-}
-
-// 真正的执行循环（SSE 流式）：runSelectedTasks（面板勾选）与 planTasks（全自动）共用
 async function executeTasks(execTasks, promptText) {
   if (taskBusy || busy) { toast("任务正在执行中，请等待完成或点击“停止”中断"); return; }
   if (!execTasks || !execTasks.length) { toast("没有可执行的任务"); return; }
@@ -7670,16 +7674,9 @@ document.getElementById("sidebarClose").addEventListener("click", closeSidebar);
 document.getElementById("mask").addEventListener("click", closeSidebar);
 
 // 任务分解执行面板
-document.getElementById("planBtn").addEventListener("click", planTasks);
 document.getElementById("taskToggleBtn").addEventListener("click", toggleTaskDrawer);
 document.getElementById("taskClose").addEventListener("click", hideTaskDrawer);
-document.getElementById("taskAll").addEventListener("click", () => {
-  document.querySelectorAll("#taskList input[type=checkbox]").forEach(c => { c.checked = true; });
-});
-document.getElementById("taskNone").addEventListener("click", () => {
-  document.querySelectorAll("#taskList input[type=checkbox]").forEach(c => { c.checked = false; });
-});
-document.getElementById("taskRun").addEventListener("click", runSelectedTasks);
+
 
 // 对话日志面板（实际与大模型的交互时间轴）
 document.getElementById("logToggleBtn").addEventListener("click", toggleLogDrawer);
