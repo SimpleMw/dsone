@@ -1,8 +1,9 @@
 # 临时测试：run_subtasks 的 task_done 带 truncated 标记（子任务续写后仍截断）
 import sys
+import os
 import threading
 
-sys.path.insert(0, "F:/project/dsone")
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from app import agent_loop
 
 events = []

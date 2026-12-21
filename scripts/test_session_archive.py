@@ -20,7 +20,7 @@ import os
 import sys
 import tempfile
 
-sys.path.insert(0, r"F:/project/dsone")
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from app import config as C          # noqa: E402
 from app import server as S          # noqa: E402
 from app import tools as T           # noqa: E402

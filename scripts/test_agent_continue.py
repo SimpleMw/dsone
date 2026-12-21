@@ -1,8 +1,9 @@
 # 临时测试：agent loop 最终答案截断自动续写逻辑（假模型，无需真实推理）
+import os
 import sys
 import threading
 
-sys.path.insert(0, "F:/project/dsone")
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from app import agent_loop, llm_log
 
 

@@ -1,9 +1,10 @@
 # 单元测试：run_tasks 防重跑 + need_summary 按需汇总 + 子任务上下文瘦身
 # （假模型，不依赖真实推理）
+import os
 import json
 import sys
 
-sys.path.insert(0, "F:/project/dsone")
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from app import agent_loop, llm_log
 
 

@@ -17,7 +17,7 @@ import shutil
 import sys
 import tempfile
 
-sys.path.insert(0, r"F:/project/dsone")
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from app import workspace, prompt, config  # noqa: E402
 
 # 用临时目录隔离，不污染真实 ~/.dsone
