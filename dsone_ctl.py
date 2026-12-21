@@ -20,6 +20,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import subprocess
 import sys
 import time
@@ -33,8 +34,89 @@ if BASE_DIR not in sys.path:
 from app import restart_coordinator as rc  # noqa: E402
 
 DEFAULT_PORT = int(os.environ.get("CHAT_PORT", "4466"))
-DEFAULT_TOKEN = os.environ.get("CHAT_TOKEN", "")
 DEFAULT_PYTHON = os.environ.get("DSONE_PYTHON", sys.executable)
+
+# ---------------------------------------------------------------------------
+# CHAT_TOKEN 自动解析（从启动 bat 中读取）
+#
+# 【为什么必须从 bat 解析】
+#   本项目的 CHAT_TOKEN 目前由用户手动维护在桌面启动脚本里
+#   （形如 set "CHAT_TOKEN=xxx" 的一行），这是用户日常轮换/修改 token
+#   的唯一入口。环境变量 CHAT_TOKEN 只在「通过该 bat 启动」的进程树里
+#   存在；dsone_ctl.py 作为独立控制脚本运行时（终端直接调用、计划任务
+#   调用等）环境里通常没有这个变量，若拿不到 token 所有 API 请求都会
+#   401。因此这里退而求其次：直接读取 bat 文件本身，把 token 解析出来，
+#   保证控制脚本与服务端始终使用同一份 token（单一事实来源 = 那个 bat）。
+#
+# 【安全边界】
+#   - 只读：本逻辑仅以只读方式打开本机文件，不写入、不修改 bat；
+#   - 不出机器：token 只在本地进程内使用（放进对本机 127.0.0.1 服务
+#     的请求头），不打印、不落日志、不上传；
+#   - 失败静默：文件不存在 / 读不动 / 没有 token 行时一律返回空串，
+#     由上层按「未配置 token」处理，不抛异常中断控制流程；
+#   - 风险须知：能读到桌面文件的进程理论上也能读到 token，这是「token
+#     写在 bat 里」这一现状的固有代价，并非本逻辑引入的新暴露面。
+#
+# 【长期计划】
+#   token 最终应挪入 config.json（已在 .gitignore 中，不会入库），
+#   由服务端与 dsone_ctl 共同从配置读取，届时删除本段 bat 解析逻辑。
+#   在那之前，本函数是控制脚本能拿到 token 的唯一可靠途径。
+# ---------------------------------------------------------------------------
+
+# bat 启动脚本候选路径，按优先级排列：桌面常用名 > 仓库内 > 桌面旧名。
+# 找到第一个含 CHAT_TOKEN 的文件即停止，避免读到过期副本。
+_BAT_CANDIDATES = (
+    os.path.expanduser("~/Desktop/start-dsone.bat"),
+    os.path.join(BASE_DIR, "start-dsone.bat"),
+    os.path.expanduser("~/Desktop/dsone-快速重启.bat"),
+)
+
+# 匹配 bat 中的 set 行：兼容带引号 / 不带引号两种写法，
+# 捕获到行尾或引号为止的 token 值。
+_TOKEN_RE = re.compile(r'CHAT_TOKEN\s*=\s*"?([^"\r\n]+)"?')
+
+
+def _token_from_bat(path: str) -> str:
+    """从 bat 的 set "CHAT_TOKEN=..." 行提取 token；读不到返回空串。
+
+    逐行扫描而非整读：bat 可能很大且编码混杂，errors="ignore" 容忍
+    非 UTF-8 字节（如 GBK 中文注释），避免解码崩溃。任何 OSError
+    （文件被占用、权限不足等）都静默降级为空串——token 拿不到只是
+    后续请求会 401，不应让控制脚本在启动阶段直接崩掉。
+    """
+    try:
+        with open(path, "r", encoding="utf-8", errors="ignore") as f:
+            for line in f:
+                m = _TOKEN_RE.search(line)
+                if m:
+                    return m.group(1).strip()
+    except OSError:
+        pass
+    return ""
+
+
+def _resolve_token(explicit: str = "") -> str:
+    """token 优先级：显式参数 > 环境变量 > 桌面/仓库 bat。
+
+    显式参数留给未来 CLI 传参用；环境变量优先于 bat，因为「由 bat
+    启动的进程」环境里已有正确的 token，没必要再读文件；bat 解析
+    只作为独立运行时的兜底。全部落空返回空串，由调用方决定报错方式。
+    """
+    if explicit:
+        return explicit
+    tok = os.environ.get("CHAT_TOKEN", "")
+    if tok:
+        return tok
+    for path in _BAT_CANDIDATES:
+        if os.path.isfile(path):
+            tok = _token_from_bat(path)
+            if tok:
+                return tok
+    return ""
+
+
+# 模块加载时解析一次即可：控制脚本生命周期内 token 不会变。
+DEFAULT_TOKEN = _resolve_token()
 
 
 def _headers(token: str) -> dict:
