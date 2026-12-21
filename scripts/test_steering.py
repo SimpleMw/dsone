@@ -279,7 +279,8 @@ loop_trace: list[dict] = []
 loop_box = S.SteeringMailbox("loop-aid")
 
 
-def fake_stream(model, kwargs, *, sse, stop_event=None, reasoning_budget=None):
+def fake_stream(model, kwargs, *, sse, stop_event=None, reasoning_budget=None,
+                force_disable_thinking=False):
     # 记录「真正发给模型」的 messages 快照（后续 work 会继续 append）
     calls.append([dict(m) for m in kwargs["messages"]])
     if len(calls) == 1:

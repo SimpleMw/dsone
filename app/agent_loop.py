@@ -2068,9 +2068,11 @@ def run_agent_loop(
             extra={"summary": True,
                    "note": "收尾调用：另附一条“请基于已执行步骤输出总结”的用户消息"})
         sum_started = time.monotonic()
+        # 内部辅助调用：收尾总结走小预算，禁不起 thinking（与摘要分叉同策略）
         summary = _summarize_after_max_rounds(
             model, work, temperature=temperature, max_tokens=max_tokens,
             reasoning_budget=reasoning_budget,
+            force_disable_thinking=True,
             sse=sse, stop_event=stop_event,
         )
         _log_llm_response(sse, sum_call, request_id, loop_id, active_budget + 1,
@@ -2430,6 +2432,7 @@ def _summarize_after_max_rounds(
     temperature: float | None,
     max_tokens: int | None,
     reasoning_budget: int | None = None,
+    force_disable_thinking: bool = False,
     sse: Callable[[dict], None],
     stop_event=None,
 ) -> str:

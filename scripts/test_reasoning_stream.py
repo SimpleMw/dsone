@@ -280,8 +280,9 @@ def test_wiring():
           '"type": "reasoning", "task_index": idx' in srv)
     check("摘要两处强制关 thinking",
           srv.count("force_disable_thinking=True") >= 2)
-    check("任务规划强制关 thinking",
-          "force_disable_thinking=True" in src("app/tasks.py"))
+    check("摘要分叉强制关 thinking（api 拆分后在 routes_chat/turn）",
+          "force_disable_thinking=True" in src("app/api/routes_chat.py")
+          and "force_disable_thinking=True" in src("app/api/turn.py"))
     check("sub_sse 同时认两种思考事件",
           'ty in ("reasoning", "delta_retract")' in al)
     # 按轮分组后两种事件合并进同一分支，统一写 reasoning_delta + rounds 快照
