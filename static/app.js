@@ -80,7 +80,6 @@ const steerBtn = document.getElementById("steerBtn");
 const typingEl = document.getElementById("typing");
 const toastEl = document.getElementById("toast");
 let messages = [{ id: SYSTEM_MSG_ID, role: "system", content: SYSTEM_PROMPT, include_in_context: true }];
-let busy = false;        // 仅任务分解执行（executeTasks）使用，作为流程锁，不影响对话并发
 let lastUsage = null;    // 最近一次 token 用量（对话/任务共用显示）
 
 // ---- 流式实时指标（输出速度 / 缓存命中率）----
@@ -92,8 +91,8 @@ let liveTimer = null;    // 定时刷新：模型停顿时速度也要跟着降�
 const LIVE_TICK_MS = 250;
 const LIVE_CJK = /[\u3040-\u30FF\u3400-\u4DBF\u4E00-\u9FFF\uF900-\uFAFF\uAC00-\uD7AF]/g;
 
-let controller = null;   // executeTasks 使用的 AbortController
-let currentReqId = null; // executeTasks 使用的请求 ID
+let controller = null;   // 当前请求的 AbortController
+let currentReqId = null; // 当前请求 ID
 const tasks = new Map(); // reqId -> { controller, acc, bubble }：支持同会话并行多个对话任务
 
 // 会话代次：切换 / 新建 / 清空会话时递增并中断在途流。
@@ -135,8 +134,7 @@ let currentProject = null;  // {path, name, external, ...}
 let currentSession = null;   // {id, name}
 let treeData = [];           // [{path, name, external, sessions:[...]}]
 
-// ---- 任务分解执行（拆分成任务执行）----
-let currentPlanTasks = [];   // 规划得到的任务清单 [{title, instruction}]
+// ---- 任务分解执行（run_tasks 自动拆分）----
 let taskBubbles = {};        // 执行序号 -> 该任务的助手气泡
 let taskAcc = {};            // 执行序号 -> 该任务已累积的文本
 let taskCards = {};          // 执行序号 -> 面板中的任务卡片（用于更新状态）
@@ -151,8 +149,7 @@ let currentExecTasks = [];   // 本次执行的任务清单（前端自己的分
 // 旧版把容器 append 到会话流顶层再挪动父行，导致明细区跑到 run_tasks 卡片上面；
 // 直接 append 分栏块到父气泡之下则会出现“汇总在上、明细在下”的倒序（另一个历史 bug）。
 let taskGroupHolder = null;
-let taskBusy = false;        // 是否正在执行任务
-let planning = false;        // 是否正在规划任务（防止重复触发；不能用 taskBusy，否则 executeTasks 会自检退出）
+let taskBusy = false;        // 是否正在执行子任务（run_tasks 自动拆分路径）
 let agentSplitReqId = null;   // 本次拆分的请求 id（tasks_plan 下发）：分栏列「停止」按钮单任务取消用
 // 多 Agent 编排（orchestrate）黑板面板状态：
 // orchPanel = 面板 DOM（未创建为 null）；orchTidByIndex = task_index → 黑板任务 id
@@ -221,7 +218,7 @@ const CTX_KEY = "chat_context_config";
 let contextConfig = null; // {strategy, truncate:{...}, summary:{...}}
 
 // ---- 采样参数（思考预算 / 正文预算 / temperature）----
-// 注意：必须随每次请求发送（见 send / executeTasks）。本地持久化仅用于跨刷新保留，
+// 注意：必须随每次请求发送（见 send）。本地持久化仅用于跨刷新保留，
 // 不覆盖「页面即时输入」——页面输入始终优先（readBudget 以页面值为准）。
 // 留空 = 不发送（null），由模型 / 服务端配置自适应；仅 temperature 有页面默认值。
 const SAMPLING_KEY = "dsone_sampling";
@@ -2317,7 +2314,7 @@ logEl.addEventListener("scroll", () => {
     updateJumpButtons();
     // 时间轴跟随：让视口顶部那条消息对应的点滚到时间轴顶部
     if (!turnRailEl) return;
-    const rows = logEl.querySelectorAll(":scope > .msg, :scope > .tasks-holder > .msg.tasks-group");
+    const rows = logEl.querySelectorAll(":scope > .msg[data-mid], :scope > .msg.task-single, :scope > .tasks-holder > .msg.tasks-group");
     if (!rows.length) return;
     const logTop = logEl.getBoundingClientRect().top;
     let idx = 0;
@@ -2634,6 +2631,7 @@ function includeToggle(msgObj) {
 // 渲染一行消息（user / assistant），绑定到 messages 数组中的 msgObj，便于勾选实时同步
 function appendRow(role, content, msgObj, getTextFn) {
   const wrap = el("div", "msg " + role);
+  if (msgObj && msgObj.id != null) wrap.dataset.mid = String(msgObj.id); // 增量渲染按消息 id 对账
   wrap.appendChild(el("div", "avatar", role === "user" ? "我" : "AI"));
   const col = el("div", "col");
   const bubble = document.createElement("div");
@@ -2828,7 +2826,7 @@ async function send() {
   // 但两条流会基于同一份历史各自生成、各自 finally 落盘：user 消息与工具
   // 轨迹交错、前缀缓存分叉，且后完成的会把对方的顺序打乱。run_tasks 的
   // 并行子任务是在**单条请求内部**跑的，不受这里影响。
-  if (tasks.size > 0 || busy || taskBusy || planning) {
+  if (tasks.size > 0 || taskBusy) {
     // 回合内引导：有在途 /api/chat 时，输入不再被丢弃，也不新建请求
     // （服务端同会话互斥会 409，且新建请求会让历史分叉、打废 KV 前缀）。
     // 走独立 POST /api/steer 投进当前回合的邮箱，Agent 在轮边界注入。
@@ -3023,7 +3021,7 @@ async function send() {
       agentSplitReqId = null;
       Object.values(taskStopBtns).forEach(b => { if (b) b.remove(); });
       taskStopBtns = {};
-      // 状态行收尾（与手动 /api/tasks 路径同一份统计）：全部完成 → "✓ N 个完成"；
+      // 状态行收尾（taskRunSummary 统计）：全部完成 → "✓ N 个完成"；
       // 被用户中断 → "⏸ 已中断（x/y）"。统计为空（异常路径）时不动状态行。
       const s = taskRunSummary(acc.stopped === true);
       if (s) setTaskStatus(s);
@@ -3048,12 +3046,6 @@ function finalizePendingToolCards(bubble) {
     if (sb) sb.remove();
     if (card.dataset) delete card.dataset.stopping;
   }
-}
-
-function setBusyUI(isBusy) {
-  // 仅任务分解执行（executeTasks）使用：对话任务改用每气泡的“停止”按钮，
-  // 因此不再隐藏发送按钮，保证对话可随时并行发送。
-  stopBtn.style.display = isBusy ? "inline-block" : "none";
 }
 
 function stopGeneration() {
@@ -3467,7 +3459,7 @@ function handleChunk(obj, bubble, acc) {
         const _nxt = _voice.autoQueue.shift();
         setTimeout(() => {
           const _inp = document.getElementById("input");
-          if (_inp && !_voice.recording && tasks.size === 0 && !busy && !taskBusy && !planning) {
+          if (_inp && !_voice.recording && tasks.size === 0 && !taskBusy) {
             _inp.value = _nxt;
             send();
           } else { _voice.autoQueue.unshift(_nxt); }
@@ -4225,8 +4217,9 @@ function showApprovalIn(root, obj) {
   for (const c of root.querySelectorAll(".tool-card")) {
     if (c.dataset.call === (obj.call_id || "")) { card = c; break; }
   }
-  // 事件乱序（tool_call 还没渲染）时退化为独立提示块，绝不能让用户看不到按钮
-  const host = card || root;
+  // 事件乱序（tool_call 还没渲染）时退化为独立提示块，绝不能让用户看不到按钮。
+  // 挂到消息行（.msg）而非 .col：行级重建（懒展开/切会话）后按 data-mid 找回行即可重挂。
+  const host = (card && card.closest(".msg")) || root;
   let box = host.querySelector(".approval-box");
   if (box && box.dataset.token === obj.token) return;
   if (box) box.remove();
@@ -4899,8 +4892,83 @@ function addAssistantMessage(text, getTextFn, msgObj) {
   return appendRow("assistant", text, msgObj, getTextFn);
 }
 
+// 增量渲染：同一会话切回时不整表重建——已渲染且 id 序列一致的消息保留 DOM，
+// 只回放轨迹变化；会话切换（id 对不上）才全量重建并滚到底。
+// 懒渲染：历史只渲染底部 LAZY_TAIL 条，更早的折叠成「加载更早」条，点一下展开
+// 50 条（长会话首屏 DOM 规模可控，滚动/时间轴逻辑不受影响）。
+const LAZY_TAIL = 50;
+let lazyExpanded = false;
+
 function renderMessages(list, traceByMsg) {
+  list = list || [];
+  const vis = list.filter((m) => !(m && String(m.id || "").indexOf(":steer:") >= 0));
+  const domRows = logEl.querySelectorAll(":scope > .msg[data-mid]");
+  const domIds = Array.from(domRows).map((r) => r.dataset.mid);
+  const sameSession = domIds.length > 0 && domIds[0] === String(vis[0] ? vis[0].id : "");
+  if (sameSession && domIds.length === vis.length &&
+      domIds.every((id, i) => id === String(vis[i].id))) {
+    // 同会话且消息序列一致（如切走又切回）：保留 DOM，只回放轨迹变化
+    if (!lazyExpanded) collapseLazyTail(list, traceByMsg);
+    for (let i = 0; i < vis.length; i++) {
+      const m = vis[i];
+      if (m && m.role === "assistant") {
+        const trace = traceByMsg && (traceByMsg[m.id] || traceByMsg[String(m.id)]);
+        if (trace) renderAgentTrace(domRows[i].querySelector(":scope > .col"), trace);
+      }
+    }
+    syncContextFlags(vis);
+    scrollToBottom();
+    if (typeof rebuildTurnRail === "function") rebuildTurnRail();
+    return;
+  }
+  lazyExpanded = false;
   logEl.innerHTML = "";
+  renderMessagesFull(list, traceByMsg);
+}
+
+function syncContextFlags(vis) {
+  for (let i = 0; i < vis.length; i++) {
+    const m = vis[i];
+    const row = logEl.querySelectorAll(":scope > .msg[data-mid]")[i];
+    if (row && m) row.classList.toggle("excluded", m.include_in_context === false);
+  }
+}
+
+function collapseLazyTail(list, traceByMsg) {
+  const rows = Array.from(logEl.querySelectorAll(":scope > .msg[data-mid]"));
+  if (rows.length <= LAZY_TAIL) return;
+  const vis = list.filter((m) => !(m && String(m.id || "").indexOf(":steer:") >= 0));
+  const keep = rows.slice(rows.length - LAZY_TAIL);
+  const dropped = rows.slice(0, rows.length - LAZY_TAIL);
+  // 移除前先量高：remove() 之后 offsetHeight 归零，展开时就拿不到补偿值
+  const droppedHeight = dropped.reduce((s, r) => s + r.offsetHeight, 0);
+  const bar = el("div", "lazy-bar");
+  const btn = el("button", "mini", "⌃ 加载更早的 " + dropped.length + " 条消息");
+  btn.type = "button";
+  btn.addEventListener("click", () => {
+    lazyExpanded = true;
+    // 展开后 keep[0] 上方多了 droppedHeight、少了 barHeight，
+    // scrollTop 补偿这个差值，视口内容才不动（点击时 bar 仍在文档里）
+    const anchor = logEl.scrollTop + droppedHeight - bar.offsetHeight;
+    for (const r of dropped) {
+      const m = vis.find((x) => String(x.id) === r.dataset.mid);
+      const trace = m && m.role === "assistant" && traceByMsg
+        ? (traceByMsg[m.id] || traceByMsg[String(m.id)]) : null;
+      logEl.insertBefore(r, keep[0]);
+      if (trace) renderAgentTrace(r.querySelector(":scope > .col"), trace);
+      if (m && m.role === "assistant") restoreOrchPanelsInCol(r.querySelector(":scope > .col"), trace);
+    }
+    bar.remove();
+    logEl.scrollTop = anchor;
+    if (typeof rebuildTurnRail === "function") rebuildTurnRail();
+    updateJumpButtons();
+  });
+  bar.appendChild(btn);
+  for (const r of dropped) r.remove();
+  logEl.insertBefore(bar, keep[0]);
+}
+
+function renderMessagesFull(list, traceByMsg) {
   // 并行任务（带 _group）按组归并到同一个分栏块；其余消息按常规单行渲染。
   let pendingGroup = null;     // 当前正在累积的 group 编号
   let pendingCols = [];        // [{ user, assistant }]
@@ -5009,6 +5077,8 @@ function renderMessages(list, traceByMsg) {
     }
   }
   flushGroup();
+  // 长会话首屏只渲染底部 LAZY_TAIL 条（历史回放路径专用；实时流式追加不受影响）
+  if (!lazyExpanded) collapseLazyTail(list, traceByMsg);
   scrollToBottom();
   // 重放 / 切会话 / 清空后统一重建时间轴
   if (typeof rebuildTurnRail === "function") rebuildTurnRail();
@@ -5420,13 +5490,14 @@ async function selectSession(wsPath, sid) {
     const newBubble = addAssistantMessage(acc.text, () => acc.msg.content, acc.msg);
     entry.bubble = newBubble;
     const col = newBubble.parentElement;
+    const row = newBubble.closest(".msg");
     if (acc.msg.id && traceByMsg && traceByMsg[acc.msg.id]) {
       renderAgentTrace(col, traceByMsg[acc.msg.id]);
       restoreOrchPanelsInCol(col, traceByMsg[acc.msg.id]);
     }
     // 切走再切回：挂起审批框同样丢失（reconnectActiveTurn 因 tasks 非空会跳过），
-    // 这里补画一次，token 去重保证不会与流事件重复
-    renderPendingApprovals(sess.id, col);
+    // 这里补画一次，token 去重保证不会与流事件重复（挂到行级，懒渲染重建后仍可找回）
+    renderPendingApprovals(sess.id, row || col);
     if (acc.roundReasoning) {
       for (const [rk, rt] of Object.entries(acc.roundReasoning)) {
         updateReasoningBoxIn(col, rt, Number(rk),
@@ -6411,7 +6482,6 @@ window.addEventListener("pagehide", _flushPendingAssistant);
 
 // “清空上下文”：将全部历史标记为“不带入下次上下文”（保留显示与存档）
 async function clearContextFlags() {
-  if (busy) return;
   if (!(await uiConfirm("将全部历史对话标记为“不带入下次上下文”（仍保留显示与存档）。继续？"))) return;
   for (const m of messages) {
     if (m.role !== "system") m.include_in_context = false;
@@ -6425,7 +6495,6 @@ async function clearContextFlags() {
 
 // “清空”（会话窗清空按钮）：归档当前上下文为 context-history-时间戳，并新建对话
 async function clearConversation() {
-  if (busy) return;
   if (!(await uiConfirm("将当前对话归档为新文件（context-history-时间戳）并新建对话。继续？"))) return;
   abortActiveStreams();   // 归档即新会话，旧流不得继续写页面或落盘
   if (currentProject) {
@@ -6512,16 +6581,10 @@ function applyTaskModeUI() {
 }
 
 // 渲染任务链：任务卡之间用“↓ 串行”连接器表示依次执行；每张卡右上角为完成状态徽标。
-// confirmMode=true 时提供勾选框（供用户在执行前选择要跑哪些任务）。
 // 构建单个任务节点卡（右上角为完成状态徽标）
-function buildTaskCard(t, i, confirmMode) {
-  const card = el("div", "task-card" + (confirmMode ? "" : " nocb"));
+function buildTaskCard(t, i) {
+  const card = el("div", "task-card nocb");
   const hr = el("div", "task-head-row");
-  if (confirmMode) {
-    const cb = document.createElement("input");
-    cb.type = "checkbox"; cb.checked = true; cb.dataset.idx = String(i);
-    hr.appendChild(cb);
-  }
   hr.appendChild(el("span", "task-title", (i + 1) + ". " + (t.title || "")));
   hr.appendChild(el("span", "task-status", "待执行"));
   card.appendChild(hr);
@@ -6539,8 +6602,7 @@ function updateModeLabel(lanes) {
 
 // 渲染成流程图：按 group（执行批次）分层，
 // 单任务批次 = 串行链（上下箭头相连）；多任务批次 = 并行分支（左右并排，之后汇聚继续）。
-function renderTaskList(tasks, confirmMode) {
-  currentPlanTasks = tasks;
+function renderTaskList(tasks) {
   const list = document.getElementById("taskList");
   list.innerHTML = "";
   taskCards = {}; // 按“整体任务清单索引”建立映射，供状态更新定位节点
@@ -6570,7 +6632,7 @@ function renderTaskList(tasks, confirmMode) {
 
     const row = el("div", "lane-nodes");
     lane.items.forEach(({ t, i }) => {
-      const card = buildTaskCard(t, i, confirmMode);
+      const card = buildTaskCard(t, i);
       row.appendChild(card);
       taskCards[i] = card; // 全自动模式下后端下发整体任务索引，可直接命中节点
     });
@@ -6579,114 +6641,6 @@ function renderTaskList(tasks, confirmMode) {
   });
 
   updateModeLabel(lanes);
-}
-
-// 执行期间禁用面板内的「选择 / 执行」控件，避免重复触发或中途改动执行集。
-// 注意：禁用的是表单控件本身，不影响已渲染任务项的状态展示与实时刷新。
-function setTaskActionsEnabled(enabled) {
-  ["taskRun", "taskAll", "taskNone", "planBtn"].forEach(id => {
-    const b = document.getElementById(id);
-    if (b) b.disabled = !enabled;
-  });
-  document.querySelectorAll("#taskList input[type=checkbox]").forEach(c => {
-    c.disabled = !enabled;
-  });
-}
-
-async function executeTasks(execTasks, promptText) {
-  if (taskBusy || busy) { toast("任务正在执行中，请等待完成或点击“停止”中断"); return; }
-  if (!execTasks || !execTasks.length) { toast("没有可执行的任务"); return; }
-  const priorMessages = messages.slice(); // 快照：已有对话（不含本次需求），发给后端作为执行上下文
-
-  taskBusy = true; busy = true; setBusyUI(true);
-  setTaskActionsEnabled(false); // 执行中：禁止再勾选 / 再点执行
-  taskBubbles = {}; taskAcc = {}; taskGroupBlocks = {}; taskCols = {};
-  taskGroupHolder = null;   // 手动 /api/tasks 路径没有父气泡，分栏块按普通顺序直接进会话流
-  currentExecTasks = Array.isArray(execTasks) ? execTasks : [];
-  controller = new AbortController();
-  currentReqId = (crypto.randomUUID && crypto.randomUUID()) || String(Date.now());
-  resetLive();          // /api/tasks 拆分执行同样走实时指标
-  renderLiveStatus();   // taskBusy 已置 true：显示「等待首 token」+ 上轮命中率
-  resetTaskRunStats(currentExecTasks.length);
-  setTaskStatus("任务执行中…");
-
-  // 本地把原始需求渲染成一条 user 消息（后端也会将其作为首个 user 轮次）
-  const promptMsg = { id: newId(), role: "user", content: promptText, include_in_context: true };
-  messages.push(promptMsg);
-  addMessage("user", promptText, promptMsg);
-
-  try {
-    const resp = await fetch("/api/tasks", {
-      method: "POST",
-      headers: { "Content-Type": "application/json", "X-Request-Id": currentReqId },
-      body: JSON.stringify({
-        prompt: promptText,
-        tasks: execTasks,
-        messages: priorMessages, // 不含本次需求的已有对话快照
-        workspace: currentProject ? currentProject.path : null,
-        project: currentProject ? currentProject.path : null,
-        session: currentSession ? currentSession.id : null,
-        // 双预算：留空 = null 不发送（模型自适应）；两项都填时服务端换算总预算 = 思考 + 正文。
-        // temperature 的 0 是合法「确定性」设定，不能用 || 吞掉（见 readNum）。
-        thinking_budget: readBudget("thinkingBudget"),
-        content_budget: readBudget("contentBudget"),
-        temperature: readNum("temperature", 0.7),
-        model: modelConfig ? modelConfig.model_id : undefined,
-        api_base: modelConfig ? modelConfig.api_base : undefined,
-        api_key: modelConfig ? modelConfig.api_key : undefined,
-        context_config: contextConfig || undefined,
-      }),
-      signal: controller.signal,
-    });
-    if (!resp.ok) throw new Error("HTTP " + resp.status);
-    const reader = resp.body.getReader();
-    const decoder = new TextDecoder();
-    let buf = "";
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      buf += decoder.decode(value, { stream: true });
-      let idx;
-      while ((idx = buf.indexOf("\n\n")) !== -1) {
-        const block = buf.slice(0, idx);
-        buf = buf.slice(idx + 2);
-        handleTaskBlock(block);
-      }
-    }
-    if (buf.trim()) handleTaskBlock(buf);
-  } catch (e) {
-    if (e.name === "AbortError") {
-      typingEl.textContent = "⏸ 已停止"; setTaskStatus("⏸ 已停止");
-    } else {
-      typingEl.textContent = "⚠️ 出错"; setTaskStatus("⚠️ " + e.message);
-    }
-  } finally {
-    taskBusy = false; busy = false; setBusyUI(false);
-    finishLiveIfIdle();          // 冻结本轮平均输出速度，停掉刷新定时器
-    setTaskActionsEnabled(true); // 恢复勾选 / 执行按钮可用
-    // 无论正常结束还是被中断，移除所有残留的任务专属停止按钮
-    Object.values(taskStopBtns).forEach(b => { if (b) b.remove(); });
-    taskStopBtns = {};
-    // 任务结果已通过引用写入 messages，统一持久化一次
-    await persistContext();
-    if (!/停止|出错/.test(typingEl.textContent)) {
-      typingEl.textContent = "✓ 任务完成" + statusMetricsSuffix();
-      typingEl.title = liveStatusTitle();
-      setTaskStatus(taskRunSummary() || "✓ 任务完成");
-    } else {
-      // 中断 / 出错：用统计给出“完成了几个 / 共几个”，比单一文案信息量大
-      setTaskStatus(taskRunSummary(true));
-    }
-    scrollToBottom();
-  }
-}
-
-function handleTaskBlock(block) {
-  const line = block.split("\n").find(l => l.startsWith("data:"));
-  if (!line) return;
-  let obj;
-  try { obj = JSON.parse(line.slice(5).trim()); } catch { return; }
-  handleTaskChunk(obj);
 }
 
 // 构造一个“并行任务分栏列”：标题 + 状态 + 用户指令 + AI 回答 + 操作（保存 / 带入上下文）。
@@ -6803,7 +6757,7 @@ function handleTasksPlan(obj, bubble) {
     group: (typeof t.group === "number" && t.group > 0) ? t.group : 1,
   }));
   if (!tasks.length) return;
-  // 与 executeTasks 相同的地基（只是触发方由“用户点拆分执行”变为“Agent 自主判断”）
+  // 初始化分栏执行环境（Agent 自主判断拆分，无手动触发入口）
   currentExecTasks = tasks;
   taskBubbles = {}; taskAcc = {}; taskGroupBlocks = {}; taskCols = {};
   document.getElementById("taskReq").textContent = obj.prompt || "";
@@ -6811,11 +6765,11 @@ function handleTasksPlan(obj, bubble) {
   // 后者末尾的 updateModeLabel 会用真实的并行/串行批次覆盖徽标。若顺序反了
   // （历史 bug），徽标会永远停在"待规划"。
   applyTaskModeUI(false);
-  renderTaskList(tasks, false);  // 抽屉任务链（无勾选框：Agent 已决定执行全部）
+  renderTaskList(tasks);  // 抽屉任务链（Agent 已决定执行全部）
   showTaskDrawer();
   resetTaskRunStats(tasks.length);
   setTaskStatus("Agent 已拆分 " + tasks.length + " 个子任务，执行中…");
-  taskBusy = true;               // 阻止手动「拆分执行」重复触发
+  taskBusy = true;               // 标记子任务执行中
   agentSplitReqId = obj.request_id || null;  // 分栏列单任务停止用
 
   // —— 会话流里的顺序定位（在这一刻一次性定死，后续不再移动）——
@@ -7635,7 +7589,7 @@ inputEl.addEventListener("input", syncSendBtn);
 setupImageAttach();
 document.getElementById("clearBtn").addEventListener("click", clearConversation);
 document.getElementById("clearCtxBtn").addEventListener("click", clearContextFlags);
-document.getElementById("projNew").addEventListener("click", () => { if (!busy) newProject(); });
+document.getElementById("projNew").addEventListener("click", () => newProject());
 document.getElementById("sessSearch").addEventListener("input", renderTree);
 document.getElementById("projSave").addEventListener("click", saveProjectConfig);
 document.getElementById("wsOpen").addEventListener("click", openWorkspaceRoot);
@@ -7643,7 +7597,7 @@ document.getElementById("wsRootInput").addEventListener("keydown", (e) => {
   if (e.key === "Enter") openWorkspaceRoot();
 });
 document.getElementById("projDelete").addEventListener("click", deleteProject);
-document.getElementById("exportBtn").addEventListener("click", () => { if (!busy) exportConversation(); });
+document.getElementById("exportBtn").addEventListener("click", () => exportConversation());
 
 document.getElementById("cfgSave").addEventListener("click", saveModelConfig);
 document.getElementById("cfgReset").addEventListener("click", resetModelConfig);
@@ -8975,7 +8929,7 @@ async function asrSegment(buffer) {
     if ((_voice.auto || _voice.autoSend) && d.text.trim()) {
       // 自动发送（独立开关或语音对话模式）：直接发送（在途则排队），不留在输入框
       const txt = d.text.trim();
-      if (tasks.size > 0 || busy || taskBusy || planning) {
+      if (tasks.size > 0 || taskBusy) {
         _voice.autoQueue.push(txt);
         toast("处理中，已排队：" + txt);
       } else if (input) {

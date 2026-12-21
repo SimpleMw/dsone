@@ -252,7 +252,7 @@ _DEFAULT_TOOLS: dict[str, Any] = {
     },
     # 任务拆分（run_tasks）：让 Agent 自己判断需求能否拆成多个子任务并执行。
     # 本身不执行任何命令（是否跑命令由子任务里的 bash 决定），默认开启；
-    # 关闭后 Agent 不再具备自动拆分能力（前端「拆分执行」按钮仍可手动用）。
+    # 关闭后 Agent 不再具备自动拆分能力。
     "run_tasks": {
         "enabled": True,               # 是否允许 Agent 调用 run_tasks 自动拆分执行
         "max_tasks": 6,                # 单次拆分的子任务数量上限（防止过度发散）

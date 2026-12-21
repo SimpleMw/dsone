@@ -97,7 +97,6 @@
       <button class="send attach" id="voiceAutoSendBtn" title="语音自动发送：关（点一下开启：识别后直接发送；不降级 Agent 模式）" style="display:none">⚡ 自动发送</button>
       <input type="file" id="attachInput" accept="image/*" multiple style="display:none">
       <button class="send" id="sendBtn">发送</button>
-      <button class="send task" id="planBtn" title="把当前输入拆成多个子任务并依次执行">🔧 拆分执行</button>
       <button class="send steer" id="steerBtn" style="display:none" title="补充：不打断当前生成，下一步生效（仅 Agent 模式）">✎ 补充</button>
       <button class="send stop" id="stopBtn" style="display:none">停止</button>
     </div>
@@ -116,11 +115,6 @@
     <div class="task-req" id="taskReq"></div>
   </div>
   <div class="task-list" id="taskList"></div>
-  <div class="task-actions" id="taskActions">
-    <button class="btn" id="taskAll">全选</button>
-    <button class="btn" id="taskNone">全不选</button>
-    <button class="btn primary" id="taskRun">▶ 执行选中</button>
-  </div>
   <div class="status" id="taskStatus"></div>
 </aside>
 
@@ -527,6 +521,9 @@
   </div>
 </div>
 
+<!-- 经典脚本入口：app.js 仍是经典脚本（scripts/ 测试按文本抽取、内部 IIFE）。
+     不走 ES module——模块入口要求服务端以 JS MIME 提供 .mjs，旧服务进程
+     （.mjs MIME 是后加的）会按 octet-stream 返回导致浏览器拒载、整页脚本瘫痪。 -->
 <script src="app.js"></script>
 </body>
 </html>
