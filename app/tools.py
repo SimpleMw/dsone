@@ -35,6 +35,7 @@ websearch / webfetch 另有本模块内的接口兜底配置。
 """
 from __future__ import annotations
 
+import hashlib
 import io
 import json
 import os
@@ -2218,7 +2219,6 @@ def memory_tool_schema() -> dict:
 def _memory_entry_id(topic: str, line: str) -> str:
     """记忆行稳定 ID：sha1(topic + 行内容)[:12]。行格式含时间戳前缀，
     用完整行（含时间戳）保证唯一；内容零迁移，存量数据按行现算。"""
-    import hashlib
     return hashlib.sha1((topic + "\n" + line).encode("utf-8")).hexdigest()[:12]
 
 
@@ -2226,7 +2226,6 @@ def _memory_live_line_ids():
     """扫描 memory 目录全部 md，返回现存行的 entry_id 集合（与向量库 id 同算法）。
     用于向量检索过滤孤儿条目；任何异常 → 返回 None（不过滤，保险丝）。"""
     try:
-        import hashlib
         d = _memory_dir()
         ids = set()
         for f in sorted(os.listdir(d)):

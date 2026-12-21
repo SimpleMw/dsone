@@ -15,12 +15,15 @@ from __future__ import annotations
 
 import io
 import json
+import logging
 import os
 from datetime import datetime
 
 import numpy as np
 
 from .memory_consolidate import _memory_dir  # 复用 P1 的记忆目录
+
+log = logging.getLogger("dsone.memory")
 
 TREE_FILE = ".tree.json"
 TREE_VERSION = 1
@@ -164,7 +167,8 @@ def _summarize(lines: list) -> str:
         t = (text or "").strip().strip("\u300c\u300d\"'")
         if t:
             return t[:40]
-    except Exception:
+    except Exception as e:
+        log.debug("记忆树主题 LLM 归纳失败（退化为正文拼接）: %r", e)
         pass
     return _fallback_summary(lines)
 
@@ -291,14 +295,16 @@ def build_tree(use_llm: bool = True) -> dict:
                     if nd["kind"] == "root":
                         continue
                     nd["summary_vec"] = embedding.embed([nd["summary"]])[0].tolist()
-        except Exception:
+        except Exception as e:
+            log.debug("记忆树构建摘要向量失败（树将缺少向量、路由不可用）: %r", e)
             pass
         tree = {"version": TREE_VERSION,
                 "generated_at": datetime.now().isoformat(timespec="seconds"),
                 "entry_ids": all_entry_ids, "nodes": nodes}
         _save_tree(tree)
         return tree
-    except Exception:
+    except Exception as e:
+        log.debug("记忆树构建失败（回退到已有树）: %r", e)
         return load_tree(force_rebuild=False)
 
 
@@ -359,7 +365,8 @@ def route(query: str, threshold: float = ROUTE_THRESHOLD):
             for line in nd.get("branch_lines") or []:
                 lines.add((nd["topic"], line))
         return {"ids": ids, "lines": lines} if (ids or lines) else None
-    except Exception:
+    except Exception as e:
+        log.debug("记忆树路由失败（降级为不走树路由）: %r", e)
         return None
 
 

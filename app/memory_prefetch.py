@@ -16,7 +16,10 @@
 from __future__ import annotations
 
 import hashlib
+import logging
 import re
+
+log = logging.getLogger("dsone.memory")
 
 BLOCK_MARKER = "【相关长期记忆】"
 
@@ -83,7 +86,8 @@ def build_memory_block(query: str, cfg: dict, messages: list) -> dict | None:
             "include_in_context": True,
             "_memory_block": {"digest": digest, "anchor": anchor_id},
         }
-    except Exception:
+    except Exception as e:
+        log.debug("记忆预检索注入失败（降级为不注入）: %r", e)
         return None
 
 
