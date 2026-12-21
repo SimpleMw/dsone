@@ -2222,6 +2222,29 @@ def _memory_entry_id(topic: str, line: str) -> str:
     return hashlib.sha1((topic + "\n" + line).encode("utf-8")).hexdigest()[:12]
 
 
+def _memory_live_line_ids():
+    """扫描 memory 目录全部 md，返回现存行的 entry_id 集合（与向量库 id 同算法）。
+    用于向量检索过滤孤儿条目；任何异常 → 返回 None（不过滤，保险丝）。"""
+    try:
+        import hashlib
+        d = _memory_dir()
+        ids = set()
+        for f in sorted(os.listdir(d)):
+            if not f.endswith(".md"):
+                continue
+            topic = f[:-3]
+            if not _memory_topic_ok(topic) or topic in _MEMORY_RESERVED:
+                continue
+            with io.open(os.path.join(d, f), encoding="utf-8") as fh:
+                for line in fh.read().splitlines():
+                    if line.strip():
+                        ids.add(hashlib.sha1(
+                            (topic + "\n" + line).encode("utf-8")).hexdigest()[:12])
+        return ids
+    except Exception:
+        return None
+
+
 def _memory_vector_search(query: str, limit: int):
     """向量路检索：query embed → VectorStore.search → 反查 topic+行。
     模型未就绪 / 库为空 / 任何异常 → 返回 []，静默降级。"""
@@ -2234,9 +2257,14 @@ def _memory_vector_search(query: str, limit: int):
         store = vectorstore.get_store()
         if store.count() == 0:
             return []
-        results = store.search(qv, top_k=10)
+        results = store.search(qv, top_k=max(10, limit * 3))
+        # md 现存行集合：向量库可能残留已删行（历史脏数据），检索时按 md 过滤，
+        # 防止过时记忆被预检索捞回（2026-12-21 F 盘路径事故根因之一）
+        live = _memory_live_line_ids()
         out = []
         for entry_id, score in results:
+            if live is not None and entry_id not in live:
+                continue
             row = store.get(entry_id)
             if not row:
                 continue
