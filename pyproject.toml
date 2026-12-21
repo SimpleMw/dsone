@@ -1,0 +1,31 @@
+# dsone 最小工程化配置：只声明元信息与 lint 规则，不引入构建/打包行为。
+# 依赖清单与 requirements.txt 保持同步（那边带版本钉死，这边只列名字）。
+
+[project]
+name = "dsone"
+version = "0.1.0"
+description = "本地个人 AI 助手：FastAPI 风格自研 HTTP 服务 + 工具调用 Agent 循环"
+requires-python = ">=3.10"
+dependencies = [
+    # LLM 调用封装（app/llm.py，版本兼容逻辑见 requirements.txt 注释）
+    "smolagents",
+    "openai",
+    # 本地 ONNX embedding（app/embedding.py 惰性导入）
+    "onnxruntime",
+    # 向量计算（app/vectorstore.py / memory_tree.py / voice.py）
+    "numpy",
+    # 在线 TTS + MP3 解码（app/voice.py 惰性导入）
+    "edge-tts",
+    "miniaudio",
+]
+
+[tool.ruff]
+line-length = 120
+target-version = "py310"
+
+[tool.ruff.lint]
+# 只开基础规则：语法错误 + pyflakes + 未使用导入/变量（F 系列）
+select = ["E", "F"]
+ignore = [
+    "E501",  # 行宽由 formatter/人工把握，避免存量代码大面积报警
+]
