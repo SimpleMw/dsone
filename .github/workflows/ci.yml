@@ -1,0 +1,85 @@
+# dsone 最小 CI：只做「不依赖本机环境」的语法级 + 纯单测验证。
+# 说明：
+# - unit 组（tests/groups.json）39 个脚本里大量标注 needs: model / network /
+#   config-write / service（要本地模型、真实服务或写 ~/.dsone/config.json），
+#   在 GitHub runner 上跑不了，故 CI 不跑完整 unit 组，改为：
+#   1) compileall 全量语法检查（app/ scripts/ tests/ main.py）；
+#   2) 逐个跑「无外部依赖」的纯单测脚本（LLM 均为桩/monkeypatch，
+#      不联网、不起服务、不写真实配置），清单见 ci.yml 内 ci_unit 注释。
+# - node --check 只做语法校验不执行代码，对 .mjs 同样有效；
+#   经典脚本（app.js / voice-worklet.js）若含顶层 import 会误报，
+#   故对 .js 用 --input-type=module 兜底重试（语法检查场景下可接受）。
+name: ci
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: 安装依赖
+        run: |
+          python -m pip install --upgrade pip
+          pip install pytest
+          if [ -f requirements.txt ]; then pip install -r requirements.txt; fi
+
+      - name: Python 语法检查（全量 compileall）
+        run: python -m compileall -q app scripts tests main.py
+
+      # ci_unit：从 unit 组人工筛出的「零外部依赖」脚本（2026-12 时点 22 个）。
+      # 筛选标准：不联网、不起服务、不写 ~/.dsone、LLM 调用全部为桩。
+      # unit 组新增脚本时，若满足上述标准请同步加进来。
+      - name: 纯单测（unit 组中无外部依赖的子集）
+        run: |
+          set -e
+          for f in \
+            scripts/test_agent_continue.py \
+            scripts/test_context_events.py \
+            scripts/test_file_diff.py \
+            scripts/test_final_round.py \
+            scripts/test_history_lookup.py \
+            scripts/test_memory_guard.py \
+            scripts/test_memory_tree.py \
+            scripts/test_orchestrate.py \
+            scripts/test_projects_api.py \
+            scripts/test_reasoning_rounds.py \
+            scripts/test_reasoning_stream.py \
+            scripts/test_restart_ctl.py \
+            scripts/test_rt_summary.py \
+            scripts/test_run_tasks_advanced.py \
+            scripts/test_run_tasks_stub.py \
+            scripts/test_session_archive.py \
+            scripts/test_subtask_truncated.py \
+            scripts/test_tool_call_json_safety.py \
+            scripts/test_tool_history.py \
+            scripts/test_unified_shell.py \
+            scripts/test_worker_sender.py \
+            tests/test_memory_consolidate.py \
+          ; do
+            echo ">>> $f"
+            PYTHONIOENCODING=utf-8 python "$f"
+          done
+
+      # 被排除的 unit 脚本及原因：
+      # - test_prompt_no_split.py：写死 http://127.0.0.1:4466，需本地服务
+      # - 其余 needs: model/network/config-write/service 的 16 个：依赖本机模型或用户配置
+
+      - name: 前端语法检查（node --check）
+        run: |
+          shopt -s nullglob
+          for f in static/*.js static/ui/*.mjs; do
+            echo ">>> $f"
+            if ! node --check "$f" 2>/dev/null; then
+              # .mjs / 含顶层 import 的经典脚本：按 ES module 再试一次
+              node --input-type=module --check < "$f"
+            fi
+          done
