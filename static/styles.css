@@ -352,6 +352,9 @@ body {
   word-break: break-word; font-size: 14px; max-width: 100%;
 }
 .msg.user { justify-content: flex-end; }
+/* 授权卡片按 .msg 挂载：用户消息行是右对齐 flex，需占满整行并左对齐，
+   否则会被挤到右侧窄条里 */
+.msg .approval-box { flex: 1 1 100%; align-self: flex-start; }
 .msg.user .bubble { background: var(--user); color: #fff; border-bottom-right-radius: 4px; }
 .msg.assistant .bubble { background: var(--assistant); border: 1px solid var(--border);
   border-bottom-left-radius: 4px; }
