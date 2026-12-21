@@ -4220,10 +4220,26 @@ function showApprovalIn(root, obj) {
   // 事件乱序（tool_call 还没渲染）时退化为独立提示块，绝不能让用户看不到按钮。
   // 挂到消息行（.msg）而非 .col：行级重建（懒展开/切会话）后按 data-mid 找回行即可重挂。
   const host = (card && card.closest(".msg")) || root;
-  let box = host.querySelector(".approval-box");
-  if (box && box.dataset.token === obj.token) return;
-  if (box) box.remove();
-  box = el("div", "approval-box");
+  // 去重要看两个范围：同一 token 的框可能上次挂在 .msg 行、这次补画 host 是 .col
+  // （或反之，事件流与 renderPendingApprovals 补画同时到达）。只在 host 内查会漏掉
+  // 另一个范围的旧框，导致同一审批画出两个授权块。
+  const msgRow = host.closest ? host.closest(".msg") : null;
+  const dupScopes = msgRow && msgRow !== host ? [host, msgRow] : [host];
+  let existing = null;
+  const dupSeen = new Set();
+  for (const scope of dupScopes) {
+    for (const b of scope.querySelectorAll(".approval-box")) {
+      if (dupSeen.has(b)) continue;
+      dupSeen.add(b);
+      if (b.dataset.token === obj.token) { existing = b; break; }
+    }
+    if (existing) break;
+  }
+  if (existing) return;
+  // 清掉 host 内其它 token 的旧框（沿用原行为：一个 host 只留一个审批框）
+  const stale = host.querySelector(".approval-box");
+  if (stale) stale.remove();
+  const box = el("div", "approval-box");
   box.dataset.token = obj.token || "";
   // 兼容旧服务端没有 ask_reasons 的 payload：退回按 violations 猜一次。
   let reasons = (obj.ask_reasons || []).filter(r => APPROVAL_REASONS[r]);
@@ -4302,27 +4318,43 @@ function showApprovalIn(root, obj) {
 
 function resolveApprovalIn(root, obj) {
   if (!root) return;
-  root.querySelectorAll(".approval-box").forEach(b => {
-    if (b.dataset.token !== (obj.token || "")) return;
-    const remembered = String(obj.remembered || "");
-    if (remembered) {
-      // 留一小会儿让用户看见「到底记住了什么」，这是排查「为什么还弹窗」的关键。
-      const hint = b.querySelector(".approval-hint");
-      if (hint) hint.textContent = remembered;
-      b.classList.add("approval-remembered");
-      setTimeout(() => b.remove(), 6000);
-    } else {
-      b.remove();
+  // showApprovalIn 找到 tool-card 时把框挂到 card.closest(".msg") 行，找不到时
+  // 才挂到 root（.col）。而调用方传进来的 root 恒为 bubble.parentElement（.col）
+  // 或子任务分栏列——从 .col 往下 querySelectorAll 根本看不到挂在父级 .msg 上的框，
+  // 于是用户点了「允许 / 拒绝」后框残留、工具卡片的「等待授权…」也不更新。
+  // 两个范围都查：root 自身（覆盖挂 .col 的旧路径）+ root 所在的 .msg 行（新路径）。
+  const msgRow = root.closest ? root.closest(".msg") : null;
+  const scopes = msgRow && msgRow !== root ? [root, msgRow] : [root];
+  const seen = new Set();
+  for (const scope of scopes) {
+    for (const b of scope.querySelectorAll(".approval-box")) {
+      if (seen.has(b) || b.dataset.token !== (obj.token || "")) continue;
+      seen.add(b);
+      const remembered = String(obj.remembered || "");
+      if (remembered) {
+        // 留一小会儿让用户看见「到底记住了什么」，这是排查「为什么还弹窗」的关键。
+        const hint = b.querySelector(".approval-hint");
+        if (hint) hint.textContent = remembered;
+        b.classList.add("approval-remembered");
+        setTimeout(() => b.remove(), 6000);
+      } else {
+        b.remove();
+      }
     }
-  });
-  for (const c of root.querySelectorAll(".tool-card")) {
-    if (c.dataset.call !== (obj.call_id || "")) continue;
-    const st = c.querySelector(".tool-state");
-    if (st && st.classList.contains("waiting")) {
-      st.textContent = obj.action === "deny" ? "已拒绝" : "执行中…";
-      st.className = "tool-state " + (obj.action === "deny" ? "failed" : "running");
+  }
+  for (const scope of scopes) {
+    let hit = false;
+    for (const c of scope.querySelectorAll(".tool-card")) {
+      if (c.dataset.call !== (obj.call_id || "")) continue;
+      const st = c.querySelector(".tool-state");
+      if (st && st.classList.contains("waiting")) {
+        st.textContent = obj.action === "deny" ? "已拒绝" : "执行中…";
+        st.className = "tool-state " + (obj.action === "deny" ? "failed" : "running");
+      }
+      hit = true;
+      break;
     }
-    break;
+    if (hit) break;
   }
 }
 // tool_progress：长命令心跳 + 实时输出 tail（旁路展示，绝不回喂模型）
@@ -4899,24 +4931,42 @@ function addAssistantMessage(text, getTextFn, msgObj) {
 const LAZY_TAIL = 50;
 let lazyExpanded = false;
 
+// 真正会渲染成顶层 .msg[data-mid] 行的消息，口径必须与 renderMessagesFull 的
+// 跳过规则完全一致：system 渲染成 .sysnote（无 mid），mem:/tool/tc/steer 不渲染，
+// 带 _group 的并行/单任务消息走分栏路径、无法与顶层行一一对应。旧实现对账用的
+// vis 含 system/mem/tool/tc，而 DOM 首行恒为第一条 user，导致 sameSession 永不成立、
+// 增量分支从未命中（每次 renderMessages 全量重建，lazyExpanded 被重置）。
+function isTopLevelRenderable(m) {
+  if (!m) return false;
+  const id = String(m.id || "");
+  if (id.indexOf(":steer:") >= 0) return false;
+  if (id.indexOf("mem:") === 0) return false;
+  if (m.role === "system" || m.role === "tool") return false;
+  if (m.role === "assistant" && m.tool_calls && m.tool_calls.length) return false;
+  if (m._group != null) return false;
+  return true;
+}
+
 function renderMessages(list, traceByMsg) {
   list = list || [];
-  const vis = list.filter((m) => !(m && String(m.id || "").indexOf(":steer:") >= 0));
+  const topMsgs = list.filter(isTopLevelRenderable);
   const domRows = logEl.querySelectorAll(":scope > .msg[data-mid]");
   const domIds = Array.from(domRows).map((r) => r.dataset.mid);
-  const sameSession = domIds.length > 0 && domIds[0] === String(vis[0] ? vis[0].id : "");
-  if (sameSession && domIds.length === vis.length &&
-      domIds.every((id, i) => id === String(vis[i].id))) {
-    // 同会话且消息序列一致（如切走又切回）：保留 DOM，只回放轨迹变化
+  const sameSession = domIds.length > 0 && domIds.length === topMsgs.length &&
+    domIds.every((id, i) => id === String(topMsgs[i].id));
+  if (sameSession) {
+    // 同会话且顶层消息序列一致（如切走又切回 / 后台刷新）：保留 DOM，只回放轨迹。
+    // 关键：不在此分支重置 lazyExpanded —— 用户点过「加载更早」展开的历史，
+    // 不能被任意一次 chat_done 刷新重新折叠。
     if (!lazyExpanded) collapseLazyTail(list, traceByMsg);
-    for (let i = 0; i < vis.length; i++) {
-      const m = vis[i];
-      if (m && m.role === "assistant") {
+    for (let i = 0; i < topMsgs.length; i++) {
+      const m = topMsgs[i];
+      if (m.role === "assistant") {
         const trace = traceByMsg && (traceByMsg[m.id] || traceByMsg[String(m.id)]);
         if (trace) renderAgentTrace(domRows[i].querySelector(":scope > .col"), trace);
       }
     }
-    syncContextFlags(vis);
+    syncContextFlags(topMsgs);
     scrollToBottom();
     if (typeof rebuildTurnRail === "function") rebuildTurnRail();
     return;
@@ -4937,7 +4987,7 @@ function syncContextFlags(vis) {
 function collapseLazyTail(list, traceByMsg) {
   const rows = Array.from(logEl.querySelectorAll(":scope > .msg[data-mid]"));
   if (rows.length <= LAZY_TAIL) return;
-  const vis = list.filter((m) => !(m && String(m.id || "").indexOf(":steer:") >= 0));
+  const vis = list.filter(isTopLevelRenderable);
   const keep = rows.slice(rows.length - LAZY_TAIL);
   const dropped = rows.slice(0, rows.length - LAZY_TAIL);
   // 移除前先量高：remove() 之后 offsetHeight 归零，展开时就拿不到补偿值
@@ -4969,6 +5019,10 @@ function collapseLazyTail(list, traceByMsg) {
 }
 
 function renderMessagesFull(list, traceByMsg) {
+  // steer 引导消息只服务于发给模型的历史协议，不在对话流里显示：实时路径由
+  // steering_applied 事件单独处理，这里必须与之同口径，否则切会话/刷新后会把
+  // 引导消息渲染成普通用户气泡（renderMessages 的 vis 过滤了，旧版全量路径没过滤）。
+  list = (list || []).filter((m) => !(m && String(m.id || "").indexOf(":steer:") >= 0));
   // 并行任务（带 _group）按组归并到同一个分栏块；其余消息按常规单行渲染。
   let pendingGroup = null;     // 当前正在累积的 group 编号
   let pendingCols = [];        // [{ user, assistant }]
@@ -6440,7 +6494,7 @@ async function persistContext() {
         messages, merge: true }),
     });
   } catch (e) {
-    // 落盘失败必须可见：静默吞错时刷新丢回复完全无感知（详见 _flushPendingAssistant）
+    // 落盘失败必须可见：静默吞错时刷新丢回复完全无感知
     console.warn("[persistContext] 上下文落盘失败:", e);
   }
 }
@@ -6458,27 +6512,10 @@ async function persistContextOverwrite() {
     console.warn("[persistContextOverwrite] 上下文落盘失败:", e);
   }
 }
-// 刷新/关页兜底：对话进行中刷新时，已生成的部分回复（含工具轨迹）立即补一次
-// 落盘。后端 finally 落盘前页面已销毁的场景由此覆盖；merge=true 按 id 幂等，
-// 与后端收尾写盘不冲突。sendBeacon 为 fire-and-forget，只降低丢失概率。
-function _flushPendingAssistant() {
-  if (!currentProject) return;
-  for (const acc of tasks.values()) {
-    if (!acc || !acc.msg || !acc.msg.id) continue;
-    if (!(acc.completed || acc.stopped || acc.errored)) continue;
-    if (!acc.text) continue;
-    const snapshot = acc.msg;
-    try {
-      navigator.sendBeacon("/api/context", new Blob(
-        [JSON.stringify({ workspace: currentProject.path,
-          session: currentSession ? currentSession.id : null,
-          messages: [snapshot], merge: true })],
-        { type: "application/json" }
-      ));
-    } catch (e) { /* beacon 不可用则放弃，后端 finally 仍是最终兜底 */ }
-  }
-}
-window.addEventListener("pagehide", _flushPendingAssistant);
+// 刷新/关页不在这里补发：后端 turn 与连接解耦（worker 线程 finally 兜底落盘），
+// 且 send() 收尾已主动 persistContext（merge=true 按 id 幂等）。旧的 pagehide
+// beacon 是死代码——已完成的 acc 在 send() finally 里先被 tasks.delete，进行中的
+// 又被守卫跳过；且部分回复反而可能覆盖后端完整回复，故移除。
 
 // “清空上下文”：将全部历史标记为“不带入下次上下文”（保留显示与存档）
 async function clearContextFlags() {

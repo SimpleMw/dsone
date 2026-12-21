@@ -838,13 +838,19 @@ def list_sessions(project_folder: str) -> list[dict]:
         sid = os.path.basename(sf)
         meta = _read_session_meta(sf) or {}
         obj = _read_context_object(sf)
+        # 落盘链路只刷新 context.json 的 updated_at（workspace.py save_context），
+        # .workspace.json 的 updated_at 只在建会话/重命名/归档时写。列表必须取两者
+        # 最大值，否则刚聊完的会话显示/排序仍是上次改元信息的时间。
+        meta_updated = meta.get("updated_at")
+        obj_updated = (obj or {}).get("updated_at")
+        updated_at = max((x for x in (meta_updated, obj_updated) if x), default=None)
         items.append({
             "id": sid,
             "name": _display_name(meta, obj),
             "project": root,
             "folder": sf,
             "created_at": meta.get("created_at") or (obj or {}).get("created_at"),
-            "updated_at": meta.get("updated_at") or (obj or {}).get("updated_at"),
+            "updated_at": updated_at,
             "archived": bool(meta.get("archived")),
             "summary": meta.get("summary") or "",
             "message_count": len((obj or {}).get("messages") or []),
