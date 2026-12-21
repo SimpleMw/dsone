@@ -3251,7 +3251,7 @@ async function reconnectActiveTurn(sessId) {
     }
   } catch (e) { /* 轨迹回放失败不阻塞重连 */ }
   // 补画挂起中的审批框（轨迹回放不含审批事件，事件回放又跳过了它）
-  renderPendingApprovals(sessId, bubble && bubble.parentElement);
+  renderPendingApprovals(sessId, bubble && bubble.closest(".msg"));
   try {
     const resp = await fetch("/api/chat/stream?request_id=" + encodeURIComponent(rid) +
       "&from_seq=" + (st.last_seq || 0), { signal: controller.signal });
