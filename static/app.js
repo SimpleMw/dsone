@@ -2796,7 +2796,10 @@ async function sendSteering(text, target) {
     const resp = await fetch("/api/steer", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ request_id: reqId, text }),
+      // session 字段供后端校验「引导目标回合属于当前会话」，防误投（可选字段，
+      // 旧版前端不带时后端跳过校验，行为与旧版一致）
+      body: JSON.stringify({ request_id: reqId, text,
+        session: currentSession ? currentSession.id : null }),
     });
     let j = {};
     try { j = await resp.json(); } catch (e) { /* 忽略非 JSON 响应 */ }
@@ -2826,16 +2829,24 @@ async function send() {
   // 但两条流会基于同一份历史各自生成、各自 finally 落盘：user 消息与工具
   // 轨迹交错、前缀缓存分叉，且后完成的会把对方的顺序打乱。run_tasks 的
   // 并行子任务是在**单条请求内部**跑的，不受这里影响。
-  if (tasks.size > 0 || taskBusy) {
-    // 回合内引导：有在途 /api/chat 时，输入不再被丢弃，也不新建请求
+  // 判定按**会话维度**：tasks / taskBusy 是全局的（切会话时刻意挂起保活，
+  // 见 suspendActiveStreams），若只看全局非空，会把「新会话的首条消息」
+  // 误当成旧会话在途回合的引导投出去（历史 bug：新会话发消息=补充）。
+  const curSid = currentSession ? currentSession.id : null;
+  const liveEntries = () => Array.from(tasks.values())
+    .filter((t) => t.acc && !t.acc.completed && !t.acc.stopped && !t.acc.errored);
+  const inFlight = liveEntries().filter((t) => t.acc._sessionId === curSid);
+  if (inFlight.length > 0) {
+    // 回合内引导：当前会话有在途 /api/chat 时，输入不再被丢弃，也不新建请求
     // （服务端同会话互斥会 409，且新建请求会让历史分叉、打废 KV 前缀）。
     // 走独立 POST /api/steer 投进当前回合的邮箱，Agent 在轮边界注入。
-    if (tasks.size > 0) {
-      await sendSteering(text, Array.from(tasks.values()).pop());
-    } else {
-      // 任务执行 / 规划中：输入不丢弃，保留在输入框里，空闲后再发送即可。
-      toast("上一条正在执行，内容已保留，完成后再点发送即可", "warn");
-    }
+    await sendSteering(text, inFlight[inFlight.length - 1]);
+    return;
+  }
+  if (taskBusy || liveEntries().length > 0) {
+    // 任务执行 / 规划中（含其它会话的在途流，挂起保活中）：输入不丢弃，
+    // 保留在输入框里，空闲后再发送即可。
+    toast("上一条正在执行，内容已保留，完成后再点发送即可", "warn");
     return;
   }
   inputEl.value = "";

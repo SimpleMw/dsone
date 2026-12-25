@@ -276,6 +276,16 @@ def _handle_steer(self):
     if box is None:
         self._json_error(404, "该回合不支持引导（可能不是 Agent 回合）")
         return
+    # 会话归属校验（防御性）：前端误投 / 旧版页面把引导投进别的会话的在途
+    # 回合时，明确拒绝而不是静默注入。payload 不带 session 时跳过（兼容）。
+    sess_arg = payload.get("session")
+    if sess_arg:
+        turn = next((t for t in _active_turns.values()
+                     if t.get("req_id") == req_id), None)
+        cur = (turn or {}).get("cur_session") or {}
+        if str(cur.get("id") or "") != str(sess_arg):
+            self._json_error(400, "引导目标回合不属于该会话，已拒绝投递")
+            return
     # 上限随 POST /api/config/reload 热生效；纯服务端参数，不进任何提示词。
     box.max_pending = max(1, int(cfg.get("max_pending") or 8))
     box.max_chars = max(1, int(cfg.get("max_chars") or 2000))
