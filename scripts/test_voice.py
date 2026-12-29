@@ -98,7 +98,13 @@ st = voice.status()
 check("status：声明流式能力", st.get("stream") is True)
 check("status：暴露 VAD 与预热状态",
       {"vad", "ready", "loading", "vad_model"} <= set(st), st)
+from app import config as _cfg_mod  # noqa: E402
 from app.config import get_voice_config  # noqa: E402
+from app.config import _VOICE_DEFAULTS  # noqa: E402
+# 测试不依赖用户 ~/.dsone/config.json：把 voice 段替换为代码默认值，
+# 否则用户改过 tts_sid 等字段时断言会随环境漂移（原地改，保证
+# voice.default_sid()/status() 等内部调用也看到同一份配置）。
+_cfg_mod._APP_CONFIG["voice"] = dict(_VOICE_DEFAULTS)
 cfg = get_voice_config()
 check("config：新增键都在默认值里",
       {"vad_threshold", "vad_min_silence", "tts_chunk_chars",
