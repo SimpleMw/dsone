@@ -3,9 +3,10 @@
 # 已验证版本：smolagents 1.26.0 + openai 3.37.0（成对验证，升级前请跑回归自测）。
 smolagents==1.26.0
 openai==3.37.0
+numpy>=1.24.0
 
 # 本地 ONNX embedding（bge-small-zh-v1.5 int8），供 app/embedding.py 使用
-onnxruntime==1.32.0
+# onnxruntime==1.32.0  # 可选：本地 embedding + 语音功能需要，ARM/低版本 Python 可能装不上
 
 # TTS 在线后端（edge 音色，晓晓）+ MP3 解码（miniaudio 内置 minimp3）
 edge-tts==7.3.1

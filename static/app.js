@@ -167,7 +167,7 @@ const TASK_EVENT_TYPES = new Set([
 
 // ---- 模型配置（model_id / api_base / api_key）----
 const CONFIG_KEY = "chat_model_config";
-let modelConfig = null;  // {model_id, api_base, api_key}，随每次 /api/chat 发送
+let modelConfig = null;  // {model_id, api_base, api_key, disable_thinking}，随每次 /api/chat 发送
 
 // 主流服务商预设（全部为 OpenAI 兼容 /v1 协议，端点来自各家官方文档）：
 // 选中后自动填入 api_base + 推荐 model_id，api_key 仍需手动填写。
@@ -2913,6 +2913,8 @@ async function send() {
         model: modelConfig ? modelConfig.model_id : undefined,
         api_base: modelConfig ? modelConfig.api_base : undefined,
         api_key: modelConfig ? modelConfig.api_key : undefined,
+        // 思考模式开关随请求携带（与 model_id 等同一套覆盖机制）；未加载时为 undefined 不发送
+        disable_thinking: modelConfig ? modelConfig.disable_thinking : undefined,
         context_config: contextConfig || undefined,
         // Agent 模式开关：本会话在「Agent 工具 / MCP / Skills」面板启用的任一工具
         // 驱动；服务端 config.json 的 tools.*.enabled / mcp.enabled /
@@ -5737,7 +5739,8 @@ async function loadModelConfig() {
   const def = await getServerConfig();
   let saved = null;
   try { saved = JSON.parse(localStorage.getItem(CONFIG_KEY)); } catch (e) {}
-  const cfg = { model_id: def.model_id, api_base: def.api_base, api_key: def.api_key };
+  const cfg = { model_id: def.model_id, api_base: def.api_base, api_key: def.api_key,
+                disable_thinking: def.disable_thinking === true };
   if (saved && saved.model_id && saved.model_id !== (def.model_id || "")) {
     try {
       const r = await fetch("/api/config", {
@@ -5759,6 +5762,7 @@ async function loadModelConfig() {
   document.getElementById("modelId").value = cfg.model_id || "";
   document.getElementById("apiBase").value = cfg.api_base || "";
   document.getElementById("apiKey").value = cfg.api_key || "";
+  document.getElementById("disableThinking").checked = cfg.disable_thinking === true;
   setCfgStatus("");
   syncProviderSelect(cfg.api_base);
   // 已配置 api_base 时后台静默拉取模型列表，实现"打开就在下拉里可选"
@@ -5855,6 +5859,8 @@ function readCfgInputs() {
     model_id: document.getElementById("modelId").value.trim(),
     api_base: document.getElementById("apiBase").value.trim(),
     api_key: document.getElementById("apiKey").value.trim(),
+    // 思考模式开关：勾选 = 关闭思考（config 里 disable_thinking=true）
+    disable_thinking: document.getElementById("disableThinking").checked,
   };
 }
 async function saveModelConfig() {
@@ -5872,10 +5878,12 @@ async function saveModelConfig() {
     }
     // 以服务端回显的生效值为准（model 段与默认字段合并后的完整配置）
     if (data.model) {
-      modelConfig = { model_id: data.model.model_id, api_base: data.model.api_base, api_key: data.model.api_key };
+      modelConfig = { model_id: data.model.model_id, api_base: data.model.api_base, api_key: data.model.api_key,
+                      disable_thinking: data.model.disable_thinking === true };
       document.getElementById("modelId").value = modelConfig.model_id;
       document.getElementById("apiBase").value = modelConfig.api_base;
       document.getElementById("apiKey").value = modelConfig.api_key;
+      document.getElementById("disableThinking").checked = modelConfig.disable_thinking === true;
     }
     localStorage.removeItem(CONFIG_KEY); // 不再存浏览器，服务端 config.json 为唯一事实源
     _serverConfigCache = null;           // 失效缓存，下次 getServerConfig 重新拉取
@@ -5888,7 +5896,8 @@ async function saveModelConfig() {
 async function resetModelConfig() {
   let def = {};
   try { def = await (await fetch("/api/config")).json(); } catch (e) {}
-  const defaults = { model_id: def.model_id || "", api_base: def.api_base || "", api_key: def.api_key || "" };
+  const defaults = { model_id: def.model_id || "", api_base: def.api_base || "", api_key: def.api_key || "",
+                     disable_thinking: def.disable_thinking === true };
   // 默认值同样持久化到服务端 config.json（与其余设置行为一致）
   try {
     const resp = await fetch("/api/config", {
@@ -5907,6 +5916,7 @@ async function resetModelConfig() {
   document.getElementById("modelId").value = modelConfig.model_id;
   document.getElementById("apiBase").value = modelConfig.api_base;
   document.getElementById("apiKey").value = modelConfig.api_key;
+  document.getElementById("disableThinking").checked = modelConfig.disable_thinking === true;
   setCfgStatus("✓ 已恢复默认（已写入 config.json）", true);
   fetchModelList(true); // 刷新下拉，尽量选中默认模型
 }

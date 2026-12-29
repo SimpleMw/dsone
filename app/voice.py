@@ -44,7 +44,10 @@ import threading
 from collections import OrderedDict
 from typing import Any, Iterator
 
-import numpy as np
+try:
+    import numpy as np
+except ImportError:
+    np = None  # 语音功能需要 numpy，未安装时主服务仍可启动
 
 from .config import get_voice_config
 

@@ -439,7 +439,8 @@ def _build_completion_kwargs(
     return kwargs
 
 
-def _thinking_extra_body(force_disable: bool = False) -> dict[str, Any] | None:
+def _thinking_extra_body(force_disable: bool = False,
+                         disable_override: bool | None = None) -> dict[str, Any] | None:
     """
     返回关闭 thinking 的 extra_body；无需关闭时返回 None。
 
@@ -454,7 +455,8 @@ def _thinking_extra_body(force_disable: bool = False) -> dict[str, Any] | None:
     _create_with_fallback）。
     """
     cfg = DEFAULT_CONFIG
-    if force_disable or cfg.get("disable_thinking", True):
+    off = disable_override if disable_override is not None else cfg.get("disable_thinking", True)
+    if force_disable or off:
         return {"chat_template_kwargs": {"enable_thinking": False}}
     return None
 
@@ -466,7 +468,8 @@ DEFAULT_REASONING_BUDGET_TOKENS = 3072
 
 
 def _reasoning_budget_extra_body(force_disable: bool = False,
-                                budget: int | None = None) -> dict[str, Any]:
+                                budget: int | None = None,
+                                disable_override: bool | None = None) -> dict[str, Any]:
     """
     返回逐请求思考预算字段；无需限流时返回空 dict。
 
@@ -488,7 +491,8 @@ def _reasoning_budget_extra_body(force_disable: bool = False,
         >0   —— 按该值限流。
     """
     cfg = DEFAULT_CONFIG
-    if force_disable or cfg.get("disable_thinking", True):
+    if force_disable or (disable_override if disable_override is not None
+                         else cfg.get("disable_thinking", True)):
         return {}
     if budget is None:
         raw = cfg.get("reasoning_budget_tokens", DEFAULT_REASONING_BUDGET_TOKENS)
@@ -507,7 +511,8 @@ def _is_unknown_param_error(exc: Exception) -> bool:
 
 def _create_with_fallback(client, kwargs: dict[str, Any], *,
                           force_disable_thinking: bool = False,
-                          reasoning_budget: int | None = None):
+                          reasoning_budget: int | None = None,
+                          disable_thinking_override: bool | None = None):
     """
     发起请求；统一附带两类扩展字段：
       * chat_template_kwargs.enable_thinking  —— thinking 开关（模板参数）
@@ -518,8 +523,10 @@ def _create_with_fallback(client, kwargs: dict[str, Any], *,
     只对「参数不被接受」这类 400 重试，其它异常直接抛出。
     """
     extra = {
-        **(_thinking_extra_body(force_disable_thinking) or {}),
-        **_reasoning_budget_extra_body(force_disable_thinking, budget=reasoning_budget),
+        **(_thinking_extra_body(force_disable_thinking,
+                                disable_override=disable_thinking_override) or {}),
+        **_reasoning_budget_extra_body(force_disable_thinking, budget=reasoning_budget,
+                                       disable_override=disable_thinking_override),
     }
     if extra:
         try:
@@ -614,6 +621,7 @@ def stream_llm(
     stop_event=None,
     reasoning_budget: int | None = None,
     force_disable_thinking: bool = False,
+    disable_thinking_override: bool | None = None,
 ):
     """
     流式调用大模型，逐段 yield 数据（用于网页 SSE 对话）。
@@ -666,6 +674,7 @@ def stream_llm(
             },
             reasoning_budget=reasoning_budget,
             force_disable_thinking=force_disable_thinking,
+            disable_thinking_override=disable_thinking_override,
         )
         saw_content = False
         reasoning_buf: list[str] = []

@@ -18,7 +18,9 @@ python dsone_ctl.py selftest             # 自测统一入口（默认 unit 组�
 
 **重启唯一入口**：桌面、agent、手工都只用 `python dsone_ctl.py restart`，不要即兴 `nohup main.py` / `taskkill /T`。Windows 上 `SO_REUSEADDR` 允许多个 `main.py` 同时监听同一端口，请求会随机落到旧实例；现在由 `app/restart_coordinator.py` 用单实例锁与 `instance_id` 保证 `pid` 和 `instance_id` 都变才算重启成功。详见 [01 快速上手与项目结构](docs/01-getting-started.md)。
 
-**上帝文件治理（2026-11-28 已落地 B1–B3）**：`server.py` 从 3950 行降到 1010 行——在途回合抽到 `app/api/turn.py`（B1），61 个路由方法体按域拆到 `app/api/routes_*.py`（B2），`Handler` 只保留同名薄委托（类方法数 / 签名 / 装饰器不变）；`tools.py` 从 3469 行降到 2476 行——平台探测与命令安全抽到 `app/shell_env.py`（B3），62 个名字 re-export 保持兼容。仍是单文件大模块的只有 `agent_loop.py`(2472 行) 与 `static/app.js`(8674 行)，后者受「自包含、无构建」约束暂不拆。静态接线断言统一走 [`scripts/server_sources.py`](scripts/server_sources.py) 的聚合源码视图。
+**上帝文件治理（2026-11-28 已落地 B1–B3）**：`server.py` 从 3950 行降到 1010 行——在途回合抽到 `app/api/turn.py`（B1），61 个路由方法体按域拆到 `app/api/routes_*.py`（B2），`Handler` 只保留同名薄委托（类方法数 / 签名 / 装饰器不变）；`tools.py` 从 3469 行降到 2476 行——平台探测与命令安全抽到 `app/shell_env.py`（B3），62 个名字 re-export 保持兼容。仍是单文件大模块的只有 `agent_loop.py`(2492 行) 与 `static/app.js`(9370 行)，后者受「自包含、无构建」约束暂不拆。静态接线断言统一走 [`scripts/server_sources.py`](scripts/server_sources.py) 的聚合源码视图。
+
+**记忆检索三层重构（2026-12-30）**：`_memory_search_hits` 从旧版 6 层（树路由→索引→子串→向量→重排→兜底）压缩为 3 层——① 召回（L1 索引路由 ∪ 向量语义检索，并行取并集）→ ② 精排（统一分数闸门 `score ≥ max(0.35, top×0.6)`）→ ③ 关联扩展（`_memory_link_expand`，命中行向量反查库补关联行，只增不删）。砍掉 L0 树路由（半残）、L2 子串路（命中率极低），L4 分词兜底升格为通用精排。新增经验卡系统（`~/.dsone/memory/experience.md`，`[经验 日期]` 格式 + tags + 关联词）。详见 [06 长期记忆](docs/06-memory.md)。
 
 ## 项目结构速览
 
@@ -29,6 +31,11 @@ dsone/
 ├── app/                  # 后端包
 │   ├── api/              # 在途回合 turn.py + 按域路由 routes_*.py
 │   ├── shell_env.py      # 平台 / Shell 探测与命令安全
+│   ├── embedding.py      # bge-small-zh ONNX 向量模型（512 维，CPU）
+│   ├── vectorstore.py    # SQLite 向量库（sidecar 索引，可删可回填）
+│   ├── memory_prefetch.py# 每轮预检索注入（指纹去重、缓存纪律）
+│   ├── memory_tree.py    # 软聚类树（派生视图，检索链路已不依赖）
+│   ├── memory_consolidate.py # 记忆固化（后台 daemon，6h 巡检）
 │   └── ...               # server.py / tools.py / agent_loop.py 等
 ├── static/               # 自包含前端（无 CDN、无构建）
 ├── scripts/              # 自测 / 示例 / 探针 / 基准脚本 + 静态断言聚合助手
@@ -49,7 +56,7 @@ dsone/
 | [03 上下文管线与缓存](docs/03-context.md) | L0–L3 分层、工具结果跨轮历史、CacheProfile、命中统计、压缩提示条、Steering、逐条归档 |
 | [04 Agent 与工具](docs/04-agent-tools.md) | 任务拆分、run_tasks、多 Agent 编排、内置工具、文件权限、diff 卡片 |
 | [05 MCP、Skills 与日志面板](docs/05-integrations.md) | 外部工具接入、技能按需加载、对话日志面板 |
-| [06 长期记忆与会话归档](docs/06-memory.md) | 向量库、三路检索 + 重排、记忆预检索、回填对账、归档与历史检索 |
+| [06 长期记忆与会话归档](docs/06-memory.md) | 向量库、三层检索架构、关联扩展、经验卡、记忆预检索、回填对账、固化与聚类树、归档与历史检索 |
 | [07 API 与语音](docs/07-api-voice.md) | API 一览、本地 ASR / TTS |
 | [08 自测](docs/08-testing.md) | 分组、统一入口、运行条件与已知坑 |
 

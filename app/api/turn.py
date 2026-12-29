@@ -542,6 +542,13 @@ def run_turn(h: "Handler", turn: dict) -> None:
     want_agent = bool(payload.get("use_tools"))
     # 语音模式（豆包式）：强制关思考 + 工具收窄到白名单 + 简短口语化提示
     voice_mode = bool(payload.get("voice_mode"))
+    # 思考模式开关（前端「模型配置」勾选框，随请求携带）：None = 未携带，
+    # 沿用全局 config 的 disable_thinking；True/False = 本轮显式覆盖。
+    # 注意：该值在 compute_identity 指纹内，开关切换会让历史会话下一轮 KV 全 miss 一次。
+    _dth = payload.get("disable_thinking")
+    disable_thinking_override = _dth if isinstance(_dth, bool) else None
+    thinking_effective = (disable_thinking_override if disable_thinking_override is not None
+                          else bool(DEFAULT_CONFIG.get("disable_thinking", True)))
     # 前端「本会话启用」逐工具状态：旧实现只把 use_mcp / use_skills 传过来，
     # 内置工具的开关根本没到服务端，所以关掉某工具后模型照样拿得到它的
     # schema 并调用 —— 卡片上的开关只是个装饰。缺省（旧前端 / 新工具）视为开。
@@ -601,7 +608,7 @@ def run_turn(h: "Handler", turn: dict) -> None:
         api_base=config.get("api_base") or DEFAULT_CONFIG.get("api_base", ""),
         prompts=get_prompts_config(),
         tool_names=active_tool_names,
-        disable_thinking=DEFAULT_CONFIG.get("disable_thinking", True),
+        disable_thinking=thinking_effective,
     )
 
     # 摘要函数：无条件构造但只在真正发生分叉时才调用（auto 可能解析成 summary，
@@ -1036,6 +1043,7 @@ def run_turn(h: "Handler", turn: dict) -> None:
                 trace_out=loop_trace,   # 本轮工具轨迹 → 写回存盘历史
                 steering=steer_box,     # 回合内引导：轮边界 append 到 work 末尾
                 force_disable_thinking=voice_mode,  # 语音模式强制关思考
+                disable_thinking_override=disable_thinking_override,  # 前端思考开关
             )
             if text:
                 assistant_parts.append(text)
@@ -1064,6 +1072,7 @@ def run_turn(h: "Handler", turn: dict) -> None:
                 stop_event=stop_event,
                 reasoning_budget=chat_reasoning_budget,
                 force_disable_thinking=voice_mode,
+                disable_thinking_override=disable_thinking_override,
             )
             finish_reason: str | None = None
             chat_cache = None

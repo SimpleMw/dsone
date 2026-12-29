@@ -2244,6 +2244,66 @@ def _memory_live_line_ids():
         return None
 
 
+# ---- 关联扩展（2026-12-30）----
+# 检索命中后，用向量余弦把「语义相关但没被任何一路捞到」的行带出来，
+# 实现经验卡之间的隐式 links（tag 共现 + 语义相似 ≈ 知识网络里的关联边）。
+# 设计约束：
+#   - 只扩展、不淘汰：关联行是增量补充，不挤掉正常命中的位置；
+#   - 双闸门：绝对下限（防无关查询捞噪声）+ 相对 top（防跨主题误扩）；
+#   - 全链路 try/except：embedding 未就绪 / 库异常 → 静默跳过，检索主体不受影响。
+_MEMORY_LINK_MIN_SCORE = 0.45      # 绝对下限：低于此分视为无关（经验库噪声实测 0.28~0.42）
+_MEMORY_LINK_REL_RATIO = 0.85      # 相对闸门：>= 最高向量分 * 0.85
+_MEMORY_LINK_MAX = 3               # 每次最多补几条关联行
+_MEMORY_LINK_TOPK = 10             # 向量库取 top 后再过闸门
+
+
+def _memory_link_expand(hits: list, limit: int, q_terms: set) -> list:
+    """把与已命中行语义相关的未命中行补进 hits（关联扩展，见上方常量注释）。"""
+    try:
+        if not hits or len(hits) >= limit:
+            return hits
+        from . import embedding
+        from . import vectorstore
+        if not embedding.is_ready():
+            return hits
+        store = vectorstore.get_store()
+        if store.count() == 0:
+            return hits
+        hit_keys = {(h.get("topic"), (h.get("line") or "").strip()[:300]) for h in hits}
+        # 用「命中行向量」反查库：与命中行最像的未命中行即其关联行。
+        # 不用 query 向量是因为 query 可能没走向量路（索引路也能出结果），
+        # 命中行向量则一定存在。命中行数量少（<= limit），embed 开销可忽略。
+        qvs = embedding.embed([h["line"] for h in hits])
+        cand = {}  # (topic, line) -> max cosine
+        for h, v in zip(hits, qvs):
+            for entry_id, sc in store.search(v, top_k=_MEMORY_LINK_TOPK):
+                row = store.get(entry_id)
+                if not row:
+                    continue
+                topic, line = row[0], row[1].strip()[:300]
+                key = (topic, line)
+                if key in hit_keys:
+                    continue
+                cand[key] = max(cand.get(key, 0.0), float(sc))
+        if not cand:
+            return hits
+        top_sc = max(cand.values())
+        gate = max(_MEMORY_LINK_MIN_SCORE, top_sc * _MEMORY_LINK_REL_RATIO)
+        links = sorted(((sc, k) for k, sc in cand.items() if sc >= gate),
+                       key=lambda x: -x[0])[:_MEMORY_LINK_MAX]
+        # 词面重叠闸门：关联行至少与 query 有 1 个有效词共现，
+        # 防止「语义漂移」把同主题但无关的行带进来（query 太短没词时跳过此闸）
+        out = list(hits)
+        for sc, (topic, line) in links:
+            if q_terms and not (q_terms & _memory_term_set(line.lower())):
+                continue
+            out.append({"topic": topic, "line": line,
+                        "score": round(sc, 4), "via": "link"})
+        return out
+    except Exception:
+        return hits
+
+
 def _memory_vector_search(query: str, limit: int):
     """向量路检索：query embed → VectorStore.search → 反查 topic+行。
     模型未就绪 / 库为空 / 任何异常 → 返回 []，静默降级。"""
@@ -2366,38 +2426,133 @@ def _rerank_memory(query: str, candidates: list, cfg: dict) -> list:
     except Exception:
         return candidates
 
+# ---- 记忆检索分词（2026-12-29）：子串路/索引路的字面匹配兜底 ----
+# 背景：原三路检索里，子串路要求「用户整句是记忆行的子串」，索引路要求
+# 「整句是 topic+tags+描述 的子串」。口语化长句（"你看看最近有没有那种。呃，
+# 就是适合AMD用的那个推理框架。"）在两路都是 0 命中，向量路一旦未就绪就
+# 整体空转 → 预检索块不注入。这里补一层「有效词重叠」打分。
+_MEMORY_STOPWORDS = frozenset("""
+的 了 是 我 你 他 她 它 我们 你们 他们 这 那 这个 那个 就是 就是说 也就是
+一个 一些 什么 怎么 怎样 如何 为什么 哪些 哪个 哪 有没有 有 没有 在 和 与
+就 都 也 很 太 挺 还 再 又 才 只 把 被 给 让 使 对 关于 对于 以及 或者 而且
+但是 可是 不过 所以 因为 如果 虽然 然后 现在 目前 最近 以前 以后 时候 东西
+一下 一些 一点 这个 那个 看看 看下 瞧 啊 呀 吧 呢 吗 嘛 哦 呃 嗯 那个 这个
+please can you the a an is are was were do does did not it this that these
+那些 查 看 下 用 开 关 起 跑 连 上 去 来 过 遍 好 行 能 要 会 可 该
+帮我 请问 麻烦 告诉 显示 打印 输出 规范 要求 标准 流程 步骤 内容 信息 数据
+please can you the a an is are was were do does did not it this that these
+those what how why which who when where
+""" .split())
+
+# 索引路：query 有效词命中 topic/tags/描述 的个数阈值（比例制兜底用）。
+# 2026-12-30 重构：原绝对阈值 2 在长 query 下几乎永不达标（8 个有效词里
+# 5 个是跨词 2-gram 碎片，真实语义词只占 3 个，重叠数被稀释到 1）。
+# 改为「tag 原子命中优先 + 比例阈值兜底」两级：
+#   ① tag 原子命中——query 有效词与任一 tag 的原子词相交即纳入（精准路）
+#   ② 比例兜底——重叠数 >= ceil(有效词数 * 25%)，至少 1（防长 query 稀释）
+_MEMORY_INDEX_MIN_OVERLAP_RATIO = 0.25
+_MEMORY_INDEX_MIN_OVERLAP = 1  # 比例兜底的下限（query 极短时用）
+
+# tag 原子词：把 tag 拆成「ASCII 词 / 中文整词 / 中文长词再切 2-gram」，
+# 让「操作手册」能接住 query 里的「手册」，「本地模型」能接住「模型」。
+_TAG_ATOM_RE = re.compile(r"[a-z0-9_\-]{2,}|[\u4e00-\u9fff]{2,}")
+
+
+def _tag_atoms(tag: str) -> set:
+    """把一个 tag 拆成可被 query 命中的原子词集合。"""
+    out = set()
+    for w in _TAG_ATOM_RE.findall((tag or "").lower()):
+        if w in _MEMORY_STOPWORDS:
+            continue
+        out.add(w)
+        if len(w) >= 3:  # 中文长 tag 补 2-gram，兼容子串式提问
+            for i in range(len(w) - 1):
+                out.add(w[i:i + 2])
+    return out
+
+
+def _memory_term_set(text: str) -> set:
+    """把一段文本切成检索词集合：ASCII 词 + 中文 2-gram。
+
+    中文按 2-gram 而不是单字：单字（"框" "架"）噪声太大，2-gram
+    （"框架"）才具备区分度，且与 bge 的中文切分粒度大致对齐。
+    """
+    out = set()
+    for w in re.findall(r"[a-z0-9_\-]{2,}", (text or "").lower()):
+        if w not in _MEMORY_STOPWORDS:
+            out.add(w)
+    zh = re.sub(r"[^\u4e00-\u9fff]+", " ", text or "")
+    for seg in zh.split():
+        if len(seg) == 1:
+            continue
+        for i in range(len(seg) - 1):
+            out.add(seg[i:i + 2])
+    return out
+
+
+def _memory_query_terms(query: str) -> set:
+    """query 的有效词集合（去掉停用词与单字词）。"""
+    return {t for t in _memory_term_set(query) if t not in _MEMORY_STOPWORDS}
+
+
 def _memory_search_hits(query: str, limit: int, cfg: dict) -> list:
-    """三路检索（L1 索引路由 + 子串 + 向量）+ 可选重排。
+    """三层检索架构（2026-12-30 重构）：
+
+    ① 召回：L1 索引路由（tags 粗筛）∪ 向量语义检索（top_k）
+    ② 精排：统一分数闸门，卡掉低分噪声
+    ③ 关联扩展：link_expand（只增不删）
+
+    相比旧版（6 层）：干掉 L0 树路由（半残，子串路被短路）、
+    干掉 L2 子串路（query 原样是行子串的场景极罕见，向量路余弦≈1 可覆盖）、
+    L4 分词兜底升格为通用精排层（给所有候选统一打分+闸门）。
 
     search action 与 memory_prefetch 共用；返回命中列表
     [{"topic", "line", "score"?}]，按 limit 截断。
     """
     d = _memory_dir()
-    # P2 树路由：query 命中节点摘要 → 候选收窄到命中分支；
-    # 低分 / 树不存在 / 异常 → tree_lines=None，原三路原样走通（保险丝）
-    tree_lines = None
-    try:
-        from . import memory_tree
-        r = memory_tree.route(query)
-        if r:
-            tree_lines = r["lines"]
-    except Exception:
-        tree_lines = None
-    # L1 索引路由：query 命中 topic / tags / 首行描述 → 该主题全部条目纳入
+    q_terms = _memory_query_terms(query)
+    hits = []
+    seen = set()
+
+    # ---- ① 召回路 A：L1 索引路由 ----
+    # query 命中 topic/tags/描述 → 该主题全部行纳入（粗筛，不打分）
     index_topics = set()
     meta = _load_index_meta()
     for topic, desc, _n in _scan_memory_topics():
         m = meta.get(topic) or {}
-        hay = " ".join([topic] + list(m.get("tags") or []) + [desc]).lower()
+        tags = list(m.get("tags") or [])
+        hay = " ".join([topic] + tags + [desc]).lower()
+        # ① 整句包含：query 原样是 hay 的子串（最强信号）
         if query.lower() in hay:
             index_topics.add(topic)
-    # 子串路（原逻辑，原样保留）
-    hits = []
-    seen = set()
+            continue
+        if not q_terms:
+            continue
+        # ② tag 原子命中：query 有效词与任一 tag 的原子词相交即纳入
+        tag_hit = False
+        for t in tags:
+            at = _tag_atoms(t)
+            if at and (q_terms & at):
+                tag_hit = True
+                break
+        if tag_hit:
+            index_topics.add(topic)
+            continue
+        # ③ 比例兜底：重叠数按 query 有效词数比例计算，防长 query 稀释
+        hay_terms = _memory_term_set(hay)
+        ov = len(q_terms & hay_terms)
+        need = max(_MEMORY_INDEX_MIN_OVERLAP,
+                   -(-len(q_terms) * 25 // 100) if _MEMORY_INDEX_MIN_OVERLAP_RATIO else 0)
+        if ov >= need:
+            index_topics.add(topic)
+
+    # 索引路命中的 topic → 全量行纳入（不打分，score=None）
     for f in sorted(os.listdir(d)):
         if not f.endswith(".md") or not _memory_topic_ok(f[:-3]) or f[:-3] in _MEMORY_RESERVED:
             continue
         topic = f[:-3]
+        if topic not in index_topics:
+            continue
         p = os.path.join(d, f)
         try:
             with io.open(p, "r", encoding="utf-8") as fh:
@@ -2407,34 +2562,84 @@ def _memory_search_hits(query: str, limit: int, cfg: dict) -> list:
         for line in content.splitlines():
             if not line.strip():
                 continue
-            # 树只是派生层：磁盘上存在的行不因树缺行被丢（防新行被闸门拦掉）
-            if False and tree_lines is not None and (topic, line.strip()) not in tree_lines:
+            key = (topic, line.strip()[:300])
+            if key in seen:
                 continue
-            if query.lower() in line.lower() or (tree_lines is None and topic in index_topics):
-                key = (topic, line.strip()[:300])
-                if key in seen:
-                    continue
-                seen.add(key)
-                hits.append({"topic": topic, "line": line.strip()[:300]})
-    # 向量路（未就绪自动退化为空，用户无感知）
-    vec_hits = _memory_vector_search(query, max(1, limit // 300))
+            seen.add(key)
+            hits.append({"topic": topic, "line": line.strip()[:300]})
+
+    # ---- ① 召回路 B：向量语义检索 ----
+    vec_hits = _memory_vector_search(query, limit)
     for h in vec_hits:
-        if tree_lines is not None:
-            tl = [l for (tt, l) in tree_lines if tt == h["topic"]]
-            if not any(l.startswith(h["line"]) or h["line"].startswith(l) for l in tl):
-                continue
         key = (h["topic"], h["line"])
         if key in seen:
             continue
         seen.add(key)
         hits.append(h)
-    # L3.5 重排：27B 按相关性重排（默认关；失败静默回退原序）
+
+    # ---- ② 精排：统一分数闸门 ----
+    # 向量路有 score（余弦），索引路无 score。
+    # 闸门逻辑：若向量路有结果，用分数闸门过滤低分噪声；
+    # 若向量路为空（模型未就绪），索引路结果直接保留（粗筛层宁多勿漏）。
+    if vec_hits:
+        # 有向量分数时，对无分数的索引路命中做分词重叠打分作为参考
+        scored_hits = []
+        for h in hits:
+            sc = h.get("score")
+            if sc is None:
+                # 索引路命中：用词面重叠比作为辅助分（0~1）
+                sc = len(q_terms & _memory_term_set(h["line"].lower())) / max(1, len(q_terms))
+            scored_hits.append((sc, h))
+        # 分数闸门：保留 score >= max(0.35, top_score * 0.6) 的行
+        if scored_hits:
+            top_sc = max(s for s, _ in scored_hits)
+            gate = max(0.35, top_sc * 0.6)
+            hits = [h for s, h in scored_hits if s >= gate]
+        else:
+            hits = []
+    # 向量路为空 + 索引路也为空 → 分词兜底（旧 L4，升格为最终兜底）
+    if not hits and q_terms:
+        scored = []
+        for f in sorted(os.listdir(d)):
+            if not f.endswith(".md") or not _memory_topic_ok(f[:-3]):
+                continue
+            if f[:-3] in _MEMORY_RESERVED:
+                continue
+            topic = f[:-3]
+            try:
+                with io.open(os.path.join(d, f), "r", encoding="utf-8") as fh:
+                    content = fh.read()
+            except OSError:
+                continue
+            for line in content.splitlines():
+                if not line.strip():
+                    continue
+                sc = len(q_terms & _memory_term_set(line.lower()))
+                if sc:
+                    scored.append((sc, topic, line.strip()[:300]))
+        if scored:
+            scored.sort(key=lambda x: -x[0])
+            best = scored[0][0]
+            keep = [s for s in scored if s[0] >= best - 1]
+            keep = keep[:limit]
+            for sc, topic, line in keep:
+                key = (topic, line)
+                if key in seen:
+                    continue
+                seen.add(key)
+                hits.append({"topic": topic, "line": line,
+                             "score": round(sc / max(1, len(q_terms)), 4)})
+
+    # ---- ③ 关联扩展：命中后按向量余弦补关联行（只增不删）----
+    hits = _memory_link_expand(hits, limit, q_terms)
+
+    # ---- 可选重排（默认关；失败静默回退原序）----
     if cfg.get("rerank_enabled") and hits:
         hits = _rerank_memory(query, hits, cfg)
-    if len(hits) * 300 > limit:
-        hits = hits[: max(1, limit // 300)]
-    return hits
 
+    if len(hits) > limit:
+        hits = hits[:limit]
+    return hits
 
 def run_memory(args: dict, cfg: dict) -> dict:
     from datetime import datetime as _dt
@@ -2534,7 +2739,9 @@ def run_memory(args: dict, cfg: dict) -> dict:
         query = str(args.get("query") or "").strip()
         if not query:
             return {"ok": False, "error": "search 需要 query"}
-        hits = _memory_search_hits(query, limit, cfg)
+        # 条数上限：args.limit 优先，否则用 prefetch_top_n*3（与预检索同口径）
+        n = int(args.get("limit") or 0) or max(1, int(cfg.get("prefetch_top_n") or 3)) * 3
+        hits = _memory_search_hits(query, n, cfg)
         return {"ok": True, "query": query, "count": len(hits),
                 "hits": hits, "reranked": bool(cfg.get("rerank_enabled"))}
 

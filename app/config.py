@@ -1081,19 +1081,25 @@ _PERMISSION_OPAQUE_FIELDS: tuple[str, ...] = ("mode", "extra", "exempt", "audit"
 def save_model_config(partial: dict) -> tuple[bool, str]:
     """保存模型配置（读-改-写-重载整段持锁，避免并发保存丢失更新）。
 
-    partial 形如 {"model_id": "...", "api_base": "http://...", "api_key": "***"}；
-    只接受这三个字段（disable_thinking / reasoning_budget_tokens 等高级项仍由
-    手改 config.json 管理，不进前端表单）。api_base 非空时必须是 http(s) 地址。
+    partial 形如 {"model_id": "...", "api_base": "http://...", "api_key": "***"}，
+    另可带布尔项 disable_thinking（思考模式开关，前端「模型配置」面板的勾选框；
+    保存即热生效，无需重启）。字符串字段必须为 str 且落盘前 strip；
+    disable_thinking 必须为 bool。reasoning_budget_tokens 等高级项仍由
+    手改 config.json 管理，不进前端表单。api_base 非空时必须是 http(s) 地址。
     写入时保留 context / tools / prompts 等其它段落。
     返回 (ok, error)：ok=False 时 error 为原因。
     """
     if not isinstance(partial, dict) or not partial:
         return False, "model 配置必须是对象"
-    allowed = {"model_id", "api_base", "api_key"}
+    allowed = {"model_id", "api_base", "api_key", "disable_thinking"}
     for k in partial:
         if k not in allowed:
             return False, f"model 配置含未知字段：{k}"
     for k, v in partial.items():
+        if k == "disable_thinking":
+            if not isinstance(v, bool):
+                return False, "disable_thinking 必须是布尔值"
+            continue
         if not isinstance(v, str):
             return False, f"{k} 必须是字符串"
     api_base = partial.get("api_base")
@@ -1105,7 +1111,7 @@ def save_model_config(partial: dict) -> tuple[bool, str]:
             return False, "生效配置解析失败，已保留原文件未修改（详见服务端日志）"
         model = dict(base.get("model") or {})
         for k, v in partial.items():
-            model[k] = v.strip()
+            model[k] = v.strip() if isinstance(v, str) else v
         base["model"] = model
         if not _write_config_json(base):
             return False, "写入 ~/.dsone/config.json 失败（请检查目录权限）"
