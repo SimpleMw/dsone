@@ -540,8 +540,10 @@ try:
                 return iter([chunk(content="T1RESULT", finish="stop")])
             return iter([chunk(content="T2RESULT", finish="stop")])
 
-    real_al_create = al._create_with_fallback
-    al._create_with_fallback = fake_create
+    # 流式实现住在 agent_tools_exec，worker 的模型调用打桩指向实现模块
+    from app import agent_tools_exec as _ate
+    real_al_create = _ate._create_with_fallback
+    _ate._create_with_fallback = fake_create
     log7 = []
     real_sup = orch._supervisor_call
     # 用新的指令文本让桩识别
@@ -560,7 +562,7 @@ try:
             _tmp, None, None, max_workers=2, request_id="bbwrite",
             sub_tools=[wm.BB_WRITE_TOOL_SCHEMA])
     finally:
-        al._create_with_fallback = real_al_create
+        _ate._create_with_fallback = real_al_create
         orch._supervisor_call = real_sup
     check("bb_write 写入黑板数据", bb7["blackboard"].get("facts") == "FACT-42",
           bb7["blackboard"])

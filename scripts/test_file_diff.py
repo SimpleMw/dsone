@@ -443,7 +443,8 @@ def test_wiring():
     def read(rel):
         return (ROOT / rel).read_text(encoding="utf-8")
 
-    al = read("app/agent_loop.py")
+    # 拆分后子任务相关锚点在 agent_subtasks，拼接检查
+    al = "\n".join([read("app/agent_loop.py"), read("app/agent_subtasks.py")])
     sv = server_code()
     th = read("app/tool_history.py")
     ws = read("app/workspace.py")

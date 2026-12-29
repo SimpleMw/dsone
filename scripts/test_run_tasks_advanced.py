@@ -71,6 +71,10 @@ def streaming(fn):
 def run_case(name, fake_create, tools, prompt, messages_extra=None, expect_calls=None):
     events = []
     ev_lock = threading.Lock()
+    from app import agent_tools_exec as _ate
+    _ate._create_with_fallback = fake_create
+    # 主循环的非流式降级路径直接解析 agent_loop 命名空间的 _create_with_fallback，
+    # 打桩需同步覆盖，否则降级轮会打到真实模型（404）。
     al._create_with_fallback = fake_create
 
     def sse(obj):
@@ -301,7 +305,8 @@ def sse6(obj):
         task_stops6[0].set()
 
 
-al._create_with_fallback = fake_stop
+from app import agent_tools_exec as _ate
+_ate._create_with_fallback = fake_stop
 text6 = al.run_agent_loop(
     [{"role": "system", "content": "你是助手。"},
      {"role": "user", "content": "一个要停一个不停"}],

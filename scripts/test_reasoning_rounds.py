@@ -120,6 +120,11 @@ with tempfile.TemporaryDirectory() as d:
 
 # ---------------- 3. 静态接线断言 ----------------
 loop_src = read("app/agent_loop.py")
+# 拆分后：_attach_round 在 agent_steering，子任务接线在 agent_subtasks，
+# 静态锚点跨文件检查，拼接为“逻辑上的 agent 模块全集”。
+steering_src = read("app/agent_steering.py")
+subtasks_src = read("app/agent_subtasks.py")
+loop_src = "\n".join([loop_src, steering_src, subtasks_src])
 server_src = server_code()
 ws_src = read("app/workspace.py")
 js_src = _read_app_js()

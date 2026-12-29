@@ -102,7 +102,8 @@ def fake_create(client, kwargs, **_kw):
     return resp
 
 
-al._create_with_fallback = fake_create
+from app import agent_tools_exec as _ate
+_ate._create_with_fallback = fake_create
 
 
 def sse(obj):

@@ -295,7 +295,9 @@ check("payload 带 network_hosts", "\"network_hosts\": dec.network_hosts" in too
 check("网络审批标 network", "ask_reasons=[\"network\"]" in tools_py)
 
 loop_py = read("app/agent_loop.py")
-check("定义 _disabled_tool_result", "def _disabled_tool_result" in loop_py)
+# 拆分后 _disabled_tool_result 定义在 agent_tools_exec，调用点仍在 agent_loop
+exec_py = read("app/agent_tools_exec.py")
+check("定义 _disabled_tool_result", "def _disabled_tool_result" in exec_py)
 check("父循环拦未启用工具", loop_py.count("or _disabled_tool_result(") >= 1)
 check("run_tasks 分支也拦", loop_py.count("or _disabled_tool_result(") >= 2)
 

@@ -11,7 +11,6 @@
 
 设计约定：
 - 脚本本体仍放在 scripts/ 下，本文件只做分组调度；历史命令
-- 脚本本体仍放在 scripts/ 下，本文件只做分组调度；历史命令
   `python scripts/test_x.py` 全部保持可用。
 - 一律串行执行：部分脚本会写 config.json 或起临时服务，并行会互相污染。
 - cwd 固定为项目根：有脚本依赖 `sys.path.insert(0, ".")`。

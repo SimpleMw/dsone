@@ -29,6 +29,10 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 from app import agent_loop as AL  # noqa: E402
+# 拆分后 _stream_model_call / _create_with_fallback 住在 agent_tools_exec；
+# 测试打桩点（AL._create_with_fallback）与主循环共用 agent_loop 命名空间，
+# 故流式主路径测试直接指向实现所在模块。
+from app import agent_tools_exec as ATE  # noqa: E402
 from app import llm as L  # noqa: E402
 from app.context_manager import compute_identity  # noqa: E402
 # --- app.js split helper: concatenate all split files for string-presence checks ---
@@ -190,7 +194,7 @@ def test_llm_switches():
 
 # ---------------- 3. agent_loop 流式主路径 ----------------
 def test_agent_stream():
-    orig = AL._create_with_fallback
+    orig = ATE._create_with_fallback
     try:
         chunks = [
             {"choices": [{"delta": {"reasoning_content": "先看目录"}}]},
@@ -203,10 +207,10 @@ def test_agent_stream():
             {"choices": [{"delta": {}, "finish_reason": "tool_calls"}]},
         ]
         events: list[dict] = []
-        AL._create_with_fallback = (
+        ATE._create_with_fallback = (
             lambda client, kwargs, **kw: FakeStream(chunks))
-        sres = AL._stream_model_call(ns(client=None), {"model": "m"},
-                                     sse=events.append)
+        sres = ATE._stream_model_call(ns(client=None), {"model": "m"},
+                                      sse=events.append)
         reasoning = "".join(e["content"] for e in events
                             if e["type"] == "reasoning")
         delta = "".join(e["content"] for e in events if e["type"] == "delta")
@@ -222,10 +226,10 @@ def test_agent_stream():
             {"choices": [{"delta": {}, "finish_reason": "length"}]},
         ]
         events2: list[dict] = []
-        AL._create_with_fallback = (
+        ATE._create_with_fallback = (
             lambda client, kwargs, **kw: FakeStream(only_think))
-        r2 = AL._stream_model_call(ns(client=None), {"model": "m"},
-                                   sse=events2.append)
+        r2 = ATE._stream_model_call(ns(client=None), {"model": "m"},
+                                    sse=events2.append)
         check("只有思考时只留短占位",
               r2["content"] == L.UNFINISHED_ANSWER_PLACEHOLDER)
         check("只有思考时标记 unfinished", r2["unfinished"] is True)
@@ -237,7 +241,7 @@ def test_agent_stream():
               not any(e["type"] == "delta" and "预算被思考耗光" in e["content"]
                       for e in events2))
     finally:
-        AL._create_with_fallback = orig
+        ATE._create_with_fallback = orig
 
 
 # ---------------- 4. 普通 chat / /api/tasks 流式 ----------------
@@ -284,7 +288,11 @@ def test_chat_stream():
 # ---------------- 5. 接线静态断言 ----------------
 def test_wiring():
     srv = server_code()
-    al = src("app/agent_loop.py")
+    # 拆分后思考事件接线分布在 agent_loop / agent_tools_exec / agent_subtasks，
+    # 拼接检查，锚点与拆分前等价。
+    al = "\n".join([src("app/agent_loop.py"),
+                    src("app/agent_tools_exec.py"),
+                    src("app/agent_subtasks.py")])
     js = _read_app_js()
     check("/api/tasks 转发 reasoning",
           '"type": "reasoning", "task_index": idx' in srv)

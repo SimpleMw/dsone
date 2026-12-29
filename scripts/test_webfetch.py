@@ -185,8 +185,10 @@ def test_wiring():
         x.get("function", {}).get("name") == "webfetch" for x in (subs or [])))
     check("子任务不含 run_tasks", all(
         x.get("function", {}).get("name") != "run_tasks" for x in (subs or [])))
+    # 拆分后占位符示例表住在 agent_tools_exec（经 agent_loop 兼容导入可达）
+    from app import agent_tools_exec as _ate
     check("占位符示例含真实 url",
-          "https://" in loop._PLACEHOLDER_ARG_EXAMPLES["webfetch"])
+          "https://" in _ate._PLACEHOLDER_ARG_EXAMPLES["webfetch"])
 
     captured = {}
 
@@ -194,13 +196,14 @@ def test_wiring():
         captured.update({"url": url, "cfg": dict(cfg or {})})
         return {"ok": True, "stdout": ""}
 
-    old = loop.run_webfetch
-    loop.run_webfetch = fake_fetch
+    # 拆分后 _execute_tool 住在 agent_tools_exec，打桩点同步指向实现模块
+    old = _ate.run_webfetch
+    _ate.run_webfetch = fake_fetch
     try:
-        loop._execute_tool("webfetch", {"url": "https://example.com/x",
+        _ate._execute_tool("webfetch", {"url": "https://example.com/x",
                                         "max_chars": 999999}, {}, None)
     finally:
-        loop.run_webfetch = old
+        _ate.run_webfetch = old
     check("分发传入原始 url", captured.get("url") == "https://example.com/x")
     check("模型不能放宽 max_chars",
           captured["cfg"]["max_chars"] <= cfg.TOOLS_CONFIG["webfetch"]["max_chars"],

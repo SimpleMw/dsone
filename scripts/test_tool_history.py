@@ -340,7 +340,9 @@ def main():
         with open(os.path.join(root, rel), encoding="utf-8") as f:
             return f.read()
 
-    srv, loop = server_code(), _src("app/agent_loop.py")
+    # 拆分后子任务接线在 agent_subtasks，拼接检查
+    srv, loop = server_code(), "\n".join([_src("app/agent_loop.py"),
+                                          _src("app/agent_subtasks.py")])
     ok("tool_entry_from_event(obj)" in srv, "父任务接线到 tool_entry_from_event")
     ok("tool_entry_from_event(o)" in loop, "子任务接线到 tool_entry_from_event")
     ok('"arguments_raw": raw_str' in loop, "SSE tool_call 携带原始参数串")

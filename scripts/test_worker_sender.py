@@ -131,7 +131,8 @@ def fake_create(client, kwargs, **_kw):
     return iter([_chunk(content=T2_FINAL, finish="stop")])
 
 
-al._create_with_fallback = fake_create
+from app import agent_tools_exec as _ate
+_ate._create_with_fallback = fake_create
 
 sup_wave = {"n": 0}
 
