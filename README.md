@@ -18,7 +18,7 @@ python dsone_ctl.py selftest             # 自测统一入口（默认 unit 组�
 
 **重启唯一入口**：桌面、agent、手工都只用 `python dsone_ctl.py restart`，不要即兴 `nohup main.py` / `taskkill /T`。Windows 上 `SO_REUSEADDR` 允许多个 `main.py` 同时监听同一端口，请求会随机落到旧实例；现在由 `app/restart_coordinator.py` 用单实例锁与 `instance_id` 保证 `pid` 和 `instance_id` 都变才算重启成功。详见 [01 快速上手与项目结构](docs/01-getting-started.md)。
 
-**上帝文件治理（2026-11-28 已落地 B1–B3）**：`server.py` 从 3950 行降到 1010 行——在途回合抽到 `app/api/turn.py`（B1），61 个路由方法体按域拆到 `app/api/routes_*.py`（B2），`Handler` 只保留同名薄委托（类方法数 / 签名 / 装饰器不变）；`tools.py` 从 3469 行降到 2476 行——平台探测与命令安全抽到 `app/shell_env.py`（B3），62 个名字 re-export 保持兼容。仍是单文件大模块的只有 `agent_loop.py`(2492 行) 与 `static/app.js`(9370 行)，后者受「自包含、无构建」约束暂不拆。静态接线断言统一走 [`scripts/server_sources.py`](scripts/server_sources.py) 的聚合源码视图。
+**上帝文件治理（2026-11-28 已落地 B1–B3）**：`server.py` 从 3950 行降到 1010 行——在途回合抽到 `app/api/turn.py`（B1），61 个路由方法体按域拆到 `app/api/routes_*.py`（B2），`Handler` 只保留同名薄委托（类方法数 / 签名 / 装饰器不变）；`tools.py` 从 3469 行降到 2476 行——平台探测与命令安全抽到 `app/shell_env.py`（B3），62 个名字 re-export 保持兼容。前端 `app.js`（9378 行）已于 2026-12-29 按职责拆为 `static/app-core/mcp/chat/tools/workspace/tasks/voice.js` 7 个经典脚本（无构建、按序加载，`index.html` 接线）；仍是单文件大模块的只有 `agent_loop.py`(2499 行)——线性状态机，评估后不拆。静态接线断言统一走 [`scripts/server_sources.py`](scripts/server_sources.py) 的聚合源码视图。
 
 **记忆检索三层重构（2026-12-30）**：`_memory_search_hits` 从旧版 6 层（树路由→索引→子串→向量→重排→兜底）压缩为 3 层——① 召回（L1 索引路由 ∪ 向量语义检索，并行取并集）→ ② 精排（统一分数闸门 `score ≥ max(0.35, top×0.6)`）→ ③ 关联扩展（`_memory_link_expand`，命中行向量反查库补关联行，只增不删）。砍掉 L0 树路由（半残）、L2 子串路（命中率极低），L4 分词兜底升格为通用精排。新增经验卡系统（`~/.dsone/memory/experience.md`，`[经验 日期]` 格式 + tags + 关联词）。详见 [06 长期记忆](docs/06-memory.md)。
 

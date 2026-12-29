@@ -1,6 +1,6 @@
 // AudioWorklet 采集器：把麦克风 Float32 帧转成 16kHz Int16 PCM 交给主线程。
 // 必须用独立文件（audioWorklet.addModule 只接受脚本 URL），且只在安全上下文
-// （https / localhost）可用；不可用时 app.js 会回退到 ScriptProcessor。
+// （https / localhost）可用；不可用时 app-voice.js 会回退到 ScriptProcessor。
 //
 // 输出：每 frameSize 个样本 postMessage 一个可转移的 ArrayBuffer（Int16）。
 // 主线程只做拼接、VAD 断句和上传，采集不会因主线程卡顿而丢帧。

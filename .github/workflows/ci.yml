@@ -8,7 +8,7 @@
 #      不联网、不起服务、不写真实配置）。清单不再人工维护：直接取 tests/groups.json
 #      中 unit 组 needs==[] 的脚本，并由「校验 ci_unit 清单一致」步骤防漂移。
 # - node --check 只做语法校验不执行代码，对 .mjs 同样有效；
-#   经典脚本（app.js / voice-worklet.js）若含顶层 import 会误报，
+#   经典脚本（app-*.js / voice-worklet.js）若含顶层 import 会误报，
 #   故对 .js 用 --input-type=module 兜底重试（语法检查场景下可接受）。
 name: ci
 

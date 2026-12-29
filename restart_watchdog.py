@@ -42,6 +42,35 @@ def _log(msg: str) -> None:
         pass
 
 
+def _prune_old_logs(keep: int = 30) -> None:
+    """清理历史日志：instances/ 下按时间保留最新 keep 个 *.log，
+    并删除超过 7 天未修改的 restart_watchdog_*.log。
+    每次重启都会生成新日志文件，从不清理会无限增长（2026-12-29 治理）。
+    任何失败都不影响重启主流程。"""
+    try:
+        inst_dir = os.path.join(rc.LOG_DIR, "instances")
+        if os.path.isdir(inst_dir):
+            logs = [os.path.join(inst_dir, n) for n in os.listdir(inst_dir)
+                    if n.endswith(".log")]
+            logs.sort(key=os.path.getmtime, reverse=True)
+            for path in logs[keep:]:
+                try:
+                    os.remove(path)
+                except OSError:
+                    pass
+        cutoff = time.time() - 7 * 86400
+        for name in os.listdir(rc.LOG_DIR):
+            if name.startswith("restart_watchdog_") and name.endswith(".log"):
+                path = os.path.join(rc.LOG_DIR, name)
+                try:
+                    if os.path.getmtime(path) < cutoff:
+                        os.remove(path)
+                except OSError:
+                    pass
+    except Exception:
+        pass
+
+
 def _parse_args():
     p = argparse.ArgumentParser(description="dsone restart watchdog")
     p.add_argument("--old-pid", type=int, default=0)
@@ -76,6 +105,7 @@ def main() -> int:
     old = rc.read_instance(port)
     old_pid = args.old_pid or int(old.get("pid") or 0)
     old_instance = args.old_instance or old.get("instance_id", "")
+    _prune_old_logs()
     _log("watchdog 启动（generation=%s，旧 pid=%s，端口=%d）"
          % (generation, old_pid, port))
     rc.write_state("waiting_port", port, generation=generation,

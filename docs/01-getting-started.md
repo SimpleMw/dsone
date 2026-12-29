@@ -62,7 +62,13 @@ dsone/
 │   ├── index.html        # 前端结构（左侧会话目录 + 右侧对话区 + 设置弹框 / 日志抽屉，无 CDN）
 │   ├── styles.css        # 前端样式（同上，无 CDN）
 │   ├── voice-worklet.js  # 麦克风直采 AudioWorklet（16kHz Int16 PCM，不占主线程、不丢帧）
-│   └── app.js            # 前端逻辑（对话流、Markdown 渲染、会话树、设置弹框、上下文策略、工具调用卡片、日志面板、定时任务 / CLI 注册表面板）
+│   ├── app-core.js       # 前端逻辑：token 门 + 全局状态 + 工具配置
+│   ├── app-mcp.js        # MCP / Skills / CLI 注册表 / 提示词面板
+│   ├── app-chat.js       # 对话流、Markdown 渲染、发送 / steering / SSE
+│   ├── app-tools.js      # 工具调用卡片、diff、审批、推理盒
+│   ├── app-workspace.js  # 工作空间树、会话管理、保存导出
+│   ├── app-tasks.js      # 任务编排、日志面板、启动
+│   └── app-voice.js      # 语音 ASR / TTS、定时任务面板
 ├── scripts/
 │   ├── demo_chat.py      # 可选：命令行直接调模型的示例
 │   ├── test_context_pipeline.py      # 单元：分层管线 + 能力档案 + 冻结摘要（95 断言）
@@ -140,7 +146,7 @@ python scripts/demo_chat.py
 
 ## 前端布局（会话 / 配置分离）
 
-前端拆为三个本地文件（均**无 CDN 依赖**）：`index.html`（结构）/ `styles.css`（样式）/ `app.js`（逻辑）。
+前端为本地文件（均**无 CDN 依赖**）：`index.html`（结构）/ `styles.css`（样式）/ `app-*.js` 7 个经典脚本（逻辑，按序加载）。
 采用「左侧会话目录 + 右侧对话区 + 左下角设置入口 / 居中弹框」三段式：
 
 - **左侧只放会话目录**（对标 WorkBuddy 的会话列表形态；不再承载任何配置表单）：

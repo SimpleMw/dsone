@@ -14,7 +14,7 @@
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
 | GET | `/` | 前端页面（index.html） |
-| GET | `/styles.css` `/app.js` 等 | 提供 `static/` 下的本地资源（无 CDN） |
+| GET | `/styles.css` `/app-*.js` 等 | 提供 `static/` 下的本地资源（无 CDN） |
 | GET | `/api/tree` | 工作空间树（每个工作空间连同会话列表一次取回） |
 | GET | `/api/projects` | 列出全部工作空间 |
 | POST | `/api/projects` | 新建 / 打开工作空间 |
