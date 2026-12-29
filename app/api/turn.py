@@ -419,6 +419,7 @@ def run_turn(h: "Handler", turn: dict) -> None:
     # 后面拿到前端 context_config 后再合并覆盖。
     tool_hist_cfg = tool_hist.effective_config(CONTEXT_CONFIG)
     end_reason_holder: list[str] = [""]  # 闭包内可变，避免 nonlocal
+    end_detail_holder: list[str] = [""]  # reason=completed 的细分（answer 等）
     end_logged: list[bool] = [False]     # agent_end 是否已记入对话日志（finally 兜底用）
 
     def record_tool(entry: dict) -> None:
@@ -510,12 +511,15 @@ def run_turn(h: "Handler", turn: dict) -> None:
             save_agent_history(folder, assistant_id, {"diffs": list(diff_trace)})
         elif t == "agent_end":
             end_reason_holder[0] = obj.get("reason") or ""
+            end_detail_holder[0] = str(obj.get("detail") or "")
             end_logged[0] = True
             # 对话日志：请求结束（面板据此把该请求标记为已完成/已停止）
             llm_log.log_event(sse_guarded, "agent_end", request_id=req_id,
-                              reason=end_reason_holder[0])
+                              reason=end_reason_holder[0],
+                              detail=end_detail_holder[0])
             save_agent_history(folder, assistant_id, {
                 "end_reason": end_reason_holder[0],
+                "end_detail": end_detail_holder[0],
                 "reasoning": "".join(reasoning_buf),
                 "rounds": _rounds_snapshot(),
             })
@@ -1249,7 +1253,7 @@ def run_turn(h: "Handler", turn: dict) -> None:
             # agent 循环未发 agent_end（异常路径）：补一条结束日志，
             # 避免面板里该请求永远显示"执行中"
             llm_log.log_event(sse_guarded, "agent_end", request_id=req_id,
-                              reason="completed")
+                              reason="completed", detail="")
         _steer_registry.unregister(req_id)
         with _active_lock:
             _active_requests.pop(req_id, None)

@@ -2006,15 +2006,22 @@ function handleChunk(obj, bubble, acc) {
     renderLiveStatus();
   } else if (obj.type === "agent_end") {
     acc.endReason = obj.reason || "";
+    // detail 是 reason=completed 的细分（answer / answer_empty / model_error）：
+    // 只用来把「没真给出答案」的收尾从状态栏说清楚，不改变 unfinished 的主判定。
     if (obj.reason === "max_rounds") {
       setTaskStatusSafe(obj.stalled
         ? "⚠ 反复没有新进展，已基于已执行步骤收尾"
         : "⚠️ 已达轮数保险丝，以下为基于已执行步骤的总结");
+    } else if (obj.detail === "answer_empty") {
+      setTaskStatusSafe("⚠️ 本轮未形成结论（模型未返回正文）");
+    } else if (obj.detail === "model_error") {
+      setTaskStatusSafe("⚠️ 模型调用失败，本轮无有效响应");
     }
     // 最终答案的长度截断状态：服务端默认不做自动续写，只提示用户显式发送「继续」
     if (obj.unfinished === true) {
-      showTruncNote(bubble,
-        "⚠️ 本轮未形成结论，完整输出已移到上方思考块——发送“继续”可接续");
+      showTruncNote(bubble, obj.detail === "answer_empty"
+        ? "⚠️ 本轮未形成结论：模型既无正文也无思考内容——可重试或发送“继续”"
+        : "⚠️ 本轮未形成结论，完整输出已移到上方思考块——发送“继续”可接续");
     } else if (obj.truncated === true) {
       showTruncNote(bubble,
         "⚠️ 已达生成长度上限，回复不完整——发送“继续”可接续，或在「采样参数」调大正文预算");

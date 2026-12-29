@@ -447,6 +447,25 @@ def test_wiring() -> None:
           '"end_detail": o.get("detail")' in
           (ROOT / "app/orchestrator.py").read_text(encoding="utf-8"))
     check("workspace 白名单含 end_detail", '"end_detail"' in wsp)
+    # 前端展示：detail 必须真的被渲染出来，否则空收尾在面板上仍伪装成「✓ 完成」
+    check("llm_log 的 agent_end 带 detail",
+          'llm_log.log_event(sse_guarded, "agent_end", request_id=req_id,\n'
+          '                              reason=end_reason_holder[0],\n'
+          '                              detail=end_detail_holder[0])' in turn_src)
+    check("agent-history 落盘 end_detail",
+          '"end_detail": end_detail_holder[0]' in turn_src)
+    tasks_src = (ROOT / "static/app-tasks.js").read_text(encoding="utf-8")
+    check("日志面板读 entry.detail", 'g.detail = entry.detail || ""' in tasks_src)
+    check("日志面板区分空收尾 / 模型出错",
+          'if (detail === "answer_empty") return "⚠️ 空收尾";' in tasks_src
+          and 'if (detail === "model_error") return "✗ 模型出错";' in tasks_src)
+    check("日志面板配色不再谎报 ok",
+          'detail === "answer_empty" || detail === "model_error" ? "warn" : "ok"'
+          in tasks_src)
+    chat_src = (ROOT / "static/app-chat.js").read_text(encoding="utf-8")
+    check("聊天气泡区分空收尾提示",
+          'obj.detail === "answer_empty"' in chat_src
+          and "模型未返回正文" in chat_src)
 
 
 if __name__ == "__main__":

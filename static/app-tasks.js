@@ -717,6 +717,8 @@ function handleTaskChunk(obj) {
       const truncated = obj.truncated === true;
       col.classList.remove("running");
       col.classList.add(stopped ? "stopped" : abnormal ? "failed" : truncated ? "truncated" : "done");
+      // 这里不看 agent_end.detail：task_done 上没有该字段，worker 空收尾时
+      // 服务端已把 status 映射成 unfinished，上面的 abnormal 分支就能标出来。
       const label = stopped ? "⏸ 已停止"
         : abnormal ? (ORCH_STATUS_LABEL[finalStatus] || "✗ 失败")
         : truncated ? "⚠️ 已截断" : "✓ 完成";
@@ -915,7 +917,11 @@ function applyLlmLogEntry(entry, taskIndex) {
   } else if (entry.kind === "context") {
     llmGroup(entry.request_id || entry.id).context = entry.info || null;
   } else if (entry.kind === "agent_end") {
-    llmGroup(entry.request_id || entry.id).status = entry.reason || "completed";
+    const g = llmGroup(entry.request_id || entry.id);
+    g.status = entry.reason || "completed";
+    // detail 是 reason=completed 的细分（answer / answer_empty / model_error），
+    // 旧会话没有这个字段，渲染时按空处理即可
+    g.detail = entry.detail || "";
   }
   if (!llmLogSuppress && logDrawerOpen()) renderLlmLog();
 }
@@ -947,15 +953,21 @@ function logModeLabel(m) {
   if (m === "plan") return "任务规划";
   return "普通对话";
 }
-function logStatusLabel(s) {
+// detail：reason=completed 的细分。answer_empty / model_error 虽然 reason 是
+// completed，但并没有真给出答案，必须标出来，否则日志面板会谎报完成。
+function logStatusLabel(s, detail) {
   if (s === "running") return "执行中…";
-  if (s === "completed") return "✓ 完成";
+  if (s === "completed") {
+    if (detail === "answer_empty") return "⚠️ 空收尾";
+    if (detail === "model_error") return "✗ 模型出错";
+    return "✓ 完成";
+  }
   if (s === "max_rounds") return "⚠ 轮数上限";
   if (s === "stopped") return "⏸ 已停止";
   return s || "…";
 }
-function logStatusClass(s) {
-  if (s === "completed") return "ok";
+function logStatusClass(s, detail) {
+  if (s === "completed") return detail === "answer_empty" || detail === "model_error" ? "warn" : "ok";
   if (s === "max_rounds" || s === "stopped") return "warn";
   return "";
 }
@@ -1195,7 +1207,8 @@ function renderLlmGroup(g) {
   if (g.tools && g.tools.length) {
     head.appendChild(el("span", "log-chip", "tools=[" + g.tools.join(", ") + "]"));
   }
-  head.appendChild(el("span", "log-chip " + logStatusClass(g.status), logStatusLabel(g.status)));
+  head.appendChild(el("span", "log-chip " + logStatusClass(g.status, g.detail),
+                       logStatusLabel(g.status, g.detail)));
   card.appendChild(head);
   const params = [];
   if (g.temperature != null) params.push("temperature=" + g.temperature);
