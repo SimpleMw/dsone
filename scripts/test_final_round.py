@@ -369,6 +369,47 @@ def test_history() -> None:
         check("落盘字段不进 context 消息", "messages" not in entry)
 
 
+def test_loop_empty_answer() -> None:
+    """2026-12-30 07:33 实测：模型最后一轮既无正文也无思考（预算全进
+    reasoning 通道 / 空响应），旧实现照旧发 agent_end(completed)，前端把
+    空白当「完成了」。现在必须标 unfinished 并显式提示。"""
+    text, events, meta = _run_fake("", "", finish="stop")
+    check("空正文：返回短占位", text == PLACEHOLDER, repr(text[:80]))
+    check("空正文：meta 带 unfinished", meta.get("unfinished") is True,
+          repr(meta))
+    check("空正文：meta 带 detail=answer_empty",
+          meta.get("detail") == "answer_empty", repr(meta))
+    ends = [e for e in events if e["type"] == "agent_end"]
+    check("空正文：agent_end 只发一次", len(ends) == 1, repr(ends))
+    check("空正文：agent_end 带 unfinished",
+          ends and ends[-1].get("unfinished") is True, repr(ends[-1:]))
+    check("空正文：agent_end 带 detail=answer_empty",
+          ends and ends[-1].get("detail") == "answer_empty", repr(ends[-1:]))
+    check("空正文：发 agent_answer_empty 事件",
+          any(e["type"] == "agent_answer_empty" for e in events),
+          repr([e["type"] for e in events]))
+    acc = "".join(e["content"] for e in events if e["type"] == "delta")
+    check("空正文：气泡只留占位", acc == PLACEHOLDER, repr(acc[:80]))
+
+
+def test_loop_reasoning_fallback() -> None:
+    """正文空但本轮思考非空：思考当最终答案（比空白强），不报 unfinished。"""
+    think = "结论：openai 有更新（3.37.0 → 3.76.1），另两个已是最新。"
+    text, events, meta = _run_fake("", think, finish="stop")
+    check("reasoning 兜底：返回思考文本", text == think, repr(text[:80]))
+    check("reasoning 兜底：不算 unfinished",
+          not meta.get("unfinished"), repr(meta))
+    check("reasoning 兜底：detail=answer",
+          meta.get("detail") == "answer", repr(meta))
+    ends = [e for e in events if e["type"] == "agent_end"]
+    check("reasoning 兜底：agent_end 不带 unfinished",
+          ends and not ends[-1].get("unfinished"), repr(ends[-1:]))
+    check("reasoning 兜底：不发 agent_answer_empty",
+          not any(e["type"] == "agent_answer_empty" for e in events))
+    acc = "".join(e["content"] for e in events if e["type"] == "delta")
+    check("reasoning 兜底：思考进答案气泡", acc == think, repr(acc[:80]))
+
+
 def test_wiring() -> None:
     srv = server_code()
     wsp = (ROOT / "app/workspace.py").read_text(encoding="utf-8")
@@ -390,6 +431,22 @@ def test_wiring() -> None:
           '"unfinished": step_unfinished' in loop_src)
     check("主循环累积跨轮思考文本",
           "reasoning_all_parts: list[str] = []" in loop_src)
+    # 结束细分（detail）接线：agent_loop 产出 → done/completion 落盘 →
+    # 子任务 / worker 的 end_detail
+    turn_src = (ROOT / "app/api/turn.py").read_text(encoding="utf-8")
+    check("agent_end 带 detail", '"detail": _end_detail' in loop_src
+          and '_end_detail = "answer_empty"' in loop_src)
+    check("done 事件带 detail", '"detail": str(agent_meta.get("detail") or "")'
+          in turn_src)
+    check("completion 段落盘 detail", '"detail": str(obj.get("detail") or "")'
+          in turn_src)
+    check("子任务落盘 end_detail",
+          '"end_detail": o.get("detail")' in
+          (ROOT / "app/agent_subtasks.py").read_text(encoding="utf-8"))
+    check("worker 落盘 end_detail",
+          '"end_detail": o.get("detail")' in
+          (ROOT / "app/orchestrator.py").read_text(encoding="utf-8"))
+    check("workspace 白名单含 end_detail", '"end_detail"' in wsp)
 
 
 if __name__ == "__main__":
@@ -400,6 +457,8 @@ if __name__ == "__main__":
     test_loop_reasoning_continuation()
     test_loop_qwen_text_call()
     test_loop_tool_round_think_fragment()
+    test_loop_empty_answer()
+    test_loop_reasoning_fallback()
     test_history()
     test_wiring()
     print(f"\n{'✅ 全部通过' if FAIL == 0 else '❌ 有失败'}：{PASS} 通过 / {FAIL} 失败")

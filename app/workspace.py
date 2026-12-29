@@ -317,12 +317,15 @@ def save_agent_history(folder: str, message_id: str, entry: dict) -> None:
                                  旧会话没有该字段时前端退回单块 + 平铺渲染。
         diffs:      list[dict]   本轮 run_bash 造成的文件改动（红绿 diff 回放）
         end_reason: str          completed | max_rounds | stopped
+        end_detail: str          end_reason=completed 的细分：answer |
+                                 answer_empty | model_error | stopped；
+                                 旧会话无该字段时按 end_reason 处理
         context:    dict         上下文压缩事件（summary 分叉 / 兜底裁剪 / 窗口保护），
                                  前端据此在消息上方回放「压缩发生时刻」的提示条
         context_events: list[dict] 同一消息下累加的全部压缩事件（并行子任务各写
                                  一次时不会互相覆盖）；前端优先按它回放
         completion:    dict       本轮结束状态 {truncated, unfinished,
-                                 finish_reason, continue_rounds}；以前只走 SSE，
+                                 finish_reason, continue_rounds, detail}；以前只走 SSE，
                                  刷新后查不到哪一轮被 max_tokens 截断，现落盘
                                  供回放提示与事后复盘（纯展示，不回喂模型）
         orchestration: dict       orchestrate 编排的黑板快照（goal/status/waves/
@@ -344,7 +347,7 @@ def save_agent_history(folder: str, message_id: str, entry: dict) -> None:
             by_message = obj.setdefault("by_message", {})
             cur = by_message.get(message_id) or {}
             for key in ("reasoning", "tools", "rounds", "diffs", "end_reason",
-                        "context", "context_events", "completion",
+                        "end_detail", "context", "context_events", "completion",
                         "orchestration"):
                 val = entry.get(key)
                 if val in (None, "", []):

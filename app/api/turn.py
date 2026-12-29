@@ -361,6 +361,9 @@ def run_turn(h: "Handler", turn: dict) -> None:
                         obj.get("finish_reason")
                         or ("length" if obj.get("truncated") else "stop")),
                     "continue_rounds": int(obj.get("continue_rounds") or 0),
+                    # 结束细分：completed 里的 answer / answer_empty /
+                    # model_error / stopped（普通 chat 路径为空串）
+                    "detail": str(obj.get("detail") or ""),
                 },
             })
             # 会话级总线：多浏览器 / 多设备实时收到「回合完成」
@@ -1053,7 +1056,11 @@ def run_turn(h: "Handler", turn: dict) -> None:
                          "truncated": bool(agent_meta.get("truncated")),
                          "unfinished": bool(agent_meta.get("unfinished")),
                          "finish_reason": str(agent_meta.get("finish_reason") or ""),
-                         "continue_rounds": int(agent_meta.get("continue_rounds") or 0)})
+                         "continue_rounds": int(agent_meta.get("continue_rounds") or 0),
+                         # 结束细分（answer / answer_empty / model_error /
+                         # stopped）：与 agent_end 同源，落盘后复盘能区分
+                         # 「真给出结论」与「出错 / 空收尾」
+                         "detail": str(agent_meta.get("detail") or "")})
         else:
             # 对话日志：普通流式对话同样记录"实际发出的 messages"
             chat_started = time.monotonic()
@@ -1112,6 +1119,8 @@ def run_turn(h: "Handler", turn: dict) -> None:
                         # stream_llm 的「只有思考」兜底会推短占位，同样算半成品
                         "unfinished": ("".join(assistant_parts).strip()
                                        == UNFINISHED_ANSWER_PLACEHOLDER),
+                        # 普通 chat 无 agent 循环的结束细分，留空串占位
+                        "detail": "",
                     })
                     llm_log.log_event(sse_guarded, "llm_response", request_id=req_id,
                                       round=1, round_id=chat_call.get("id") or "",

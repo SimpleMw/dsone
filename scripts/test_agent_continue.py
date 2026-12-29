@@ -113,7 +113,8 @@ check("用例1 答案拼接", r1["text"], "答案甲续1续2续3")
 check("用例1 truncated", r1["end"].get("truncated"), True)
 check("用例1 continue_rounds", r1["end"].get("continue_rounds"), 3)
 check("用例1 meta", r1["meta"], {"truncated": True, "continue_rounds": 3,
-                                 "unfinished": False, "finish_reason": "length"})
+                                 "unfinished": False, "finish_reason": "length",
+                                 "detail": "answer"})
 check("用例1 续写指令事件数", r1["cont_n"], 3)
 check("用例1 主调用带 tools", bool(r1["events"][0]["tools"]), True)
 check("用例1 续写不带 tools", all(not e["tools"] for e in r1["events"][1:]), True)
@@ -133,7 +134,8 @@ check("用例2 答案拼接", r2["text"], "答案甲续1续2完。")
 check("用例2 truncated", r2["end"].get("truncated"), False)
 check("用例2 continue_rounds", r2["end"].get("continue_rounds"), 2)
 check("用例2 meta", r2["meta"], {"truncated": False, "continue_rounds": 2,
-                                 "unfinished": False, "finish_reason": "length"})
+                                 "unfinished": False, "finish_reason": "length",
+                                 "detail": "answer"})
 
 # 用例 3：未截断 → 不续写
 r3 = run_case("未截断不续写", [("完整答案", "stop", [])])

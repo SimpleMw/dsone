@@ -56,6 +56,13 @@ Agent 工具调用循环（ReAct 式 function calling）。
     {"type": "budget_extended","round": n, "added": m, "budget": b, "extensions_used": x}
                               # 有进展且预算将尽 → 自动续 m 轮（纯 UI 旁路）
     {"type": "agent_end",     "reason": "completed"|"max_rounds"|"stopped",
+                              "detail": str,       # reason=completed 的细分：
+                              #   answer（正常给出最终答案）
+                              #   answer_empty（本轮既无正文也无思考，未形成结论）
+                              #   model_error（模型调用失败 / 无有效响应）
+                              #   stopped（用户点停止 / 看门狗超时）
+                              # reason 非 completed 时为空串。与 reason 一起落盘，
+                              # 复盘时才能区分「真完成」与「出错后当完成收尾」
                               "truncated": bool,   # 最终答案仍被长度上限截断（续写预算用尽）
                               "continue_rounds": int}  # 本次自动续写轮数（0 = 未续写）
     {"type": "error",         "message": "..."}
@@ -333,7 +340,7 @@ def run_agent_loop(
                                and _round == active_budget - 1
                                and not can_extend)
         if stop_event is not None and stop_event.is_set():
-            sse({"type": "agent_end", "reason": "stopped"})
+            sse({"type": "agent_end", "reason": "stopped", "detail": "stopped"})
             break
 
         # ---- 回合内引导：轮边界把排队指令 append 到 work 末尾 ----
@@ -415,7 +422,8 @@ def run_agent_loop(
                                   duration_ms=(time.monotonic() - round_started) * 1000,
                                   error=e2, extra={"fallback": True})
                 sse({"type": "error", "message": f"模型调用失败：{e2}"})
-                sse({"type": "agent_end", "reason": "completed"})
+                sse({"type": "agent_end", "reason": "completed",
+                     "detail": "model_error"})
                 break
             choices = _msg_field(resp, "choices") or []
             choice = choices[0] if choices else None
@@ -425,7 +433,8 @@ def run_agent_loop(
                                   duration_ms=(time.monotonic() - round_started) * 1000,
                                   error="模型未返回有效响应", extra={"fallback": True})
                 sse({"type": "error", "message": "模型未返回有效响应"})
-                sse({"type": "agent_end", "reason": "completed"})
+                sse({"type": "agent_end", "reason": "completed",
+                     "detail": "model_error"})
                 break
             content = _msg_field(m, "content") or ""
             tool_calls = _normalize_tool_calls(m)
@@ -458,7 +467,8 @@ def run_agent_loop(
                               tool_calls=sres.get("tool_calls") or [],
                               error=sres["error"])
             sse({"type": "error", "message": f"模型调用失败：{sres['error']}"})
-            sse({"type": "agent_end", "reason": "completed"})
+            sse({"type": "agent_end", "reason": "completed",
+                 "detail": "model_error"})
             break
         else:
             content = sres["content"]
@@ -472,7 +482,8 @@ def run_agent_loop(
                                   finish_reason=sres.get("finish_reason") or "",
                                   extra={"stopped": True})
                 final_parts.append(content)
-                sse({"type": "agent_end", "reason": "stopped"})
+                sse({"type": "agent_end", "reason": "stopped",
+                     "detail": "stopped"})
                 break
             # 日志：本轮模型返回（面板"📥 模型返回"）
             _log_llm_response(sse, call_entry, request_id, loop_id, _round + 1,
@@ -505,12 +516,41 @@ def run_agent_loop(
             # 流式路径下原文已逐 chunk 推送（streamed=True），这里只记账；
             # 非流式降级路径才需要补推。
             raw_content = content or ""   # 已推给前端 / 会被 persist 的原始文本
+            # 本轮最终答案是否为「模型什么都没吐」（区别于半成品被撤回）
+            _answer_empty = False
             content = _strip_text_tool_calls(raw_content)
             unfinished = (bool(sres.get("unfinished"))
                           or _is_unfinished_answer(
                               raw_content, cur_reasoning,
                               finish_reason=round_finish,
                               reasoning_all=reasoning_all))
+            # 空正文兜底：模型这一轮没发工具调用（= 自称给出最终答案），却一个
+            # 正文字都没吐——思考模式把预算全吃进 reasoning 通道，或流式只回了
+            # reasoning_content。_is_unfinished_answer 对空串判 False（它防的是
+            # 「半成品被当答案」，不管「什么都没有」），于是旧实现在这里直接
+            # 发 agent_end(reason=completed)，前端渲染成正常完成、context.json
+            # 落一条空 assistant（2026-12-30 07:33 会话实测：35 轮工具调用后
+            # 最终答案 = ""，end_reason=completed）。与收尾总结同策：
+            # ① 本轮 reasoning 当答案（思考里通常已有结论，比空白强）；
+            # ② 都没有 → 短占位 + unfinished，让前端显式提示「未形成结论」。
+            if not raw_content.strip():
+                _reason_fallback = (sres.get("reasoning") or "").strip()
+                if _reason_fallback:
+                    if not streamed:
+                        # 非流式降级路径：思考还没推给前端，先补进折叠块
+                        _push_text(sse, _reason_fallback, event_type="reasoning")
+                    _push_text(sse, _reason_fallback)
+                    raw_content = _reason_fallback
+                    content = _reason_fallback
+                    unfinished = False
+                else:
+                    _push_text(sse, UNFINISHED_ANSWER_PLACEHOLDER)
+                    raw_content = UNFINISHED_ANSWER_PLACEHOLDER
+                    content = UNFINISHED_ANSWER_PLACEHOLDER
+                    unfinished = True
+                    _answer_empty = True   # 供下方 agent_end / result_meta 细分
+                    sse({"type": "agent_answer_empty",
+                         "message": "本轮最终答案未产出正文（模型只回了思考或空响应）"})
             if unfinished and raw_content != UNFINISHED_ANSWER_PLACEHOLDER:
                 # 半成品只给人看：流式路径把原文从答案气泡撤回到该轮
                 # 思考/计划块（旁路），非流式路径直接以 reasoning 事件推送；
@@ -575,12 +615,17 @@ def run_agent_loop(
                 if cont_text:
                     final_parts.append(cont_text)
                 still_truncated = cres.get("finish_reason") == "length"
+            # 结束细分：unfinished 既可能是「本轮空正文」（answer_empty），
+            # 也可能是「半成品被撤回」（正文已挪进思考块，不算空）
+            _end_detail = "answer_empty" if _answer_empty else "answer"
             if result_meta is not None:
                 result_meta["truncated"] = still_truncated
                 result_meta["continue_rounds"] = cont_rounds
                 result_meta["unfinished"] = unfinished
                 result_meta["finish_reason"] = round_finish
+                result_meta["detail"] = _end_detail
             sse({"type": "agent_end", "reason": "completed",
+                 "detail": _end_detail,
                  "truncated": still_truncated, "continue_rounds": cont_rounds,
                  "unfinished": unfinished, "finish_reason": round_finish})
             break
@@ -996,7 +1041,7 @@ def run_agent_loop(
             joined = _join_subtask_results(rt_full)
             _push_text(sse, joined)
             final_parts.append(joined)
-            sse({"type": "agent_end", "reason": "completed"})
+            sse({"type": "agent_end", "reason": "completed", "detail": "answer"})
             break
     else:
         exhausted = True
@@ -1031,6 +1076,8 @@ def run_agent_loop(
         _summary_empty = not (summary or "").strip()
         if _summary_empty and result_meta is not None:
             result_meta["unfinished"] = True
+            # 收尾总结空 = 本轮没形成结论，done 事件与 completion 段都要带出
+            result_meta["detail"] = "answer_empty"
         sse({"type": "agent_end", "reason": "max_rounds",
              "stalled": bool(stall_cfg["enabled"] and tracker.streak),
              "extensions_used": extensions_used,

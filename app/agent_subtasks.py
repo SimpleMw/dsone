@@ -153,6 +153,10 @@ def run_subtasks(
                     _flush_reasoning(force=True)
                     save_agent_history(history_folder, sub_msg_id, {
                         "end_reason": o.get("reason") or "",
+                        # 结束细分（answer / answer_empty / model_error /
+                        # stopped）：只落 end_reason 时看不出子任务是真给出
+                        # 结论，还是空收尾 / 报错收尾
+                        "end_detail": o.get("detail") or "",
                         "rounds": _sub_rounds_snapshot(),
                     })
                 return

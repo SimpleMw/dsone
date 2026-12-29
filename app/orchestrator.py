@@ -705,6 +705,8 @@ def _run_worker(bb: Blackboard, task: dict, task_index: int, *,
                 _flush_reasoning(force=True)
                 save_agent_history(history_folder, sub_msg_id, {
                     "end_reason": o.get("reason") or "",
+                    # 结束细分，同 run_subtasks：区分真完成 / 空收尾 / 报错
+                    "end_detail": o.get("detail") or "",
                     "rounds": [_sub_round_slot(k) for k in sorted(sub_rounds)],
                 })
             return
