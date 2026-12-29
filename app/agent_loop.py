@@ -956,9 +956,16 @@ def run_agent_loop(
                 ext_event["task_index"] = task_index
             sse(ext_event)
         # 剩余轮数按动态预算回告（续期后自动变大，模型不会提前摆烂）。
+        # 口径必须与 no_tools_this_round 一致：本轮之后已经没有「挂工具的轮」了
+        # 就回告 0，否则模型看到 rounds_left>0 会继续发工具调用，白烧掉收尾轮
+        # （2026-12-30 07:14 会话：第 6 轮回告 54，实际预算只剩收尾轮）。
+        _next_can_extend = tracker.can_extend(base_budget, extensions_used)
+        _no_more_tool_rounds = (not _next_can_extend
+                                and _round + 1 >= active_budget)
         for r in results_by_id.values():
             if isinstance(r, dict):
-                r["rounds_left"] = max(0, active_budget - (_round + 1))
+                r["rounds_left"] = (0 if _no_more_tool_rounds
+                                    else max(0, active_budget - (_round + 1)))
                 if stall_cfg["enabled"] and obs["streak"]:
                     r["stall_streak"] = obs["streak"]
 
@@ -1019,9 +1026,15 @@ def run_agent_loop(
                           content=summary or "", finish_reason="stop")
         if summary:
             final_parts.append(summary)
+        # 收尾总结没产出正文（模型只回思考 / 空响应）：绝不报 completed，
+        # 由 result_meta 标 unfinished，让前端显示「未形成结论」而非「完成了」。
+        _summary_empty = not (summary or "").strip()
+        if _summary_empty and result_meta is not None:
+            result_meta["unfinished"] = True
         sse({"type": "agent_end", "reason": "max_rounds",
              "stalled": bool(stall_cfg["enabled"] and tracker.streak),
-             "extensions_used": extensions_used})
+             "extensions_used": extensions_used,
+             "unfinished": _summary_empty})
 
     if result_meta is not None:
         # 各 break 路径（出错 / 用户停止 / max_rounds 收尾）未设置时的默认值；

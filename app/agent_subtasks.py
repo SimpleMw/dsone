@@ -8,7 +8,9 @@ from typing import Any, Callable
 
 from . import diag
 from . import tool_history as tool_hist
-from .agent_tools_exec import _stream_model_call
+from .agent_text_tools import _msg_field
+from .agent_tools_exec import _stream_model_call, _push_text
+from .llm import UNFINISHED_ANSWER_PLACEHOLDER, _create_with_fallback
 
 # run_tasks：单次拆分的子任务数量上限（防止模型过度发散）
 MAX_SUBTASKS = 6
@@ -421,5 +423,22 @@ def _summarize_after_max_rounds(
         if content:
             _push_text(sse, content)
         return content
-    return sres["content"]
+    content = sres.get("content") or ""
+    if content and content != UNFINISHED_ANSWER_PLACEHOLDER:
+        return content
+    # 流式正常结束却没拿到正文（思考模式把预算吃光 / 服务端只回 reasoning）：
+    # 旧实现在这里静默返回空串，调用方照旧发 agent_end(completed)，前端于是
+    # 显示「完成了」却没有结论（2026-12-30 07:14 会话实测）。这里按优先级兜底：
+    #   ① 本轮 reasoning 当总结（思考里通常已有结论，至少比空白强）；
+    #   ② 都没有 → 推短占位并标记 unfinished，让前端显式提示「未形成结论」。
+    reasoning_text = (sres.get("reasoning") or "").strip()
+    if reasoning_text:
+        if not sres.get("pushed"):
+            _push_text(sse, reasoning_text, event_type="reasoning")
+        _push_text(sse, reasoning_text)
+        return reasoning_text
+    _push_text(sse, UNFINISHED_ANSWER_PLACEHOLDER)
+    sse({"type": "agent_summary_empty",
+         "message": "收尾总结未产出正文（模型只回了思考或空响应）"})
+    return UNFINISHED_ANSWER_PLACEHOLDER
 
