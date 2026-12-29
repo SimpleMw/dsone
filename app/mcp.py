@@ -42,6 +42,7 @@ import urllib.request
 from typing import Any
 
 from .config import MCP_CONFIG
+from . import diag  # noqa: E402  诊断日志（吞异常留痕）
 
 # MCP 工具名前缀。OpenAI function name 只允许 [A-Za-z0-9_-]，且部分后端限制 64 字符。
 TOOL_PREFIX = "mcp__"
@@ -160,8 +161,8 @@ class _StdioTransport(_BaseTransport):
                     continue
                 if isinstance(msg, dict):
                     self._emit(msg)
-        except Exception:  # noqa: BLE001
-            pass
+        except Exception as e:  # noqa: BLE001
+            diag.warn_exc("mcp", "读取 stdio 子进程 stdout 线程异常退出", e)
         finally:
             # 进程退出：唤醒所有等待者，让它们立刻拿到明确错误而不是干等超时
             with self._cond:
@@ -177,8 +178,8 @@ class _StdioTransport(_BaseTransport):
                 self._stderr.append(line.decode("utf-8", "replace").rstrip())
                 if len(self._stderr) > 60:
                     del self._stderr[:30]
-        except Exception:  # noqa: BLE001
-            pass
+        except Exception as e:  # noqa: BLE001
+            diag.warn_exc("mcp", "读取 stdio 子进程 stderr 线程异常退出", e)
 
     def stderr_text(self) -> str:
         return _tail("\n".join(self._stderr))
@@ -233,14 +234,14 @@ class _StdioTransport(_BaseTransport):
         except Exception:  # noqa: BLE001
             try:
                 proc.kill()
-            except Exception:  # noqa: BLE001
-                pass
+            except Exception as e:  # noqa: BLE001
+                diag.warn_exc("mcp", "关闭 stdio 子进程失败", e)
         for stream in (proc.stdin, proc.stdout, proc.stderr):
             try:
                 if stream:
                     stream.close()
-            except Exception:  # noqa: BLE001
-                pass
+            except Exception as e:  # noqa: BLE001
+                diag.warn_exc("mcp", "关闭 stdio 管道失败", e)
 
 
 class _HttpTransport(_BaseTransport):
@@ -445,8 +446,8 @@ class _SseTransport(_BaseTransport):
         try:
             if self._resp:
                 self._resp.close()
-        except Exception:  # noqa: BLE001
-            pass
+        except Exception as e:  # noqa: BLE001
+            diag.warn_exc("mcp", "关闭 HTTP 响应流失败", e)
         with self._cond:
             self._cond.notify_all()
 
@@ -556,8 +557,8 @@ class _Connection:
     def close(self) -> None:
         try:
             self.transport.close()
-        except Exception:  # noqa: BLE001
-            pass
+        except Exception as e:  # noqa: BLE001
+            diag.warn_exc("mcp", "关闭 MCP 传输层失败", e)
 
 
 # ===================== 管理器（全局单例） =====================

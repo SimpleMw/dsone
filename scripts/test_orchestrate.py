@@ -29,6 +29,18 @@ import app.agent_loop as al  # noqa: E402
 import app.orchestrator as orch  # noqa: E402
 import app.steering as steer_mod  # noqa: E402
 import app.worker_msgs as wm  # noqa: E402
+from pathlib import Path  # noqa: E402
+ROOT = Path(__file__).resolve().parent.parent
+# --- app.js split helper: concatenate all split files for string-presence checks ---
+_APP_JS_SPLIT_FILES = ['app-core.js', 'app-mcp.js', 'app-chat.js', 'app-tools.js', 'app-workspace.js', 'app-tasks.js', 'app-voice.js']
+def _read_app_js():
+    """Read all app-*.js split files and return concatenated content."""
+    parts = []
+    for _f in _APP_JS_SPLIT_FILES:
+        _p = ROOT / "static" / _f
+        if _p.exists():
+            parts.append(_p.read_text(encoding="utf-8"))
+    return "\n".join(parts)
 
 FAILED: list[str] = []
 FINDINGS: list[str] = []
@@ -300,8 +312,7 @@ try:
           "goal" not in result, result)
     _root = lambda p: os.path.join(  # noqa: E731
         os.path.dirname(os.path.dirname(os.path.abspath(__file__))), p)
-    with open(_root("static/app.js"), "r", encoding="utf-8") as f:
-        _fe = f.read()
+    _fe = _read_app_js()
     with open(_root("app/workspace.py"), "r", encoding="utf-8") as f:
         _ws = f.read()
     _srv = server_code()

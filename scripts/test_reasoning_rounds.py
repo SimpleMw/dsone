@@ -19,6 +19,18 @@ sys.path.insert(0, ROOT)
 
 from app.agent_loop import _attach_round  # noqa: E402
 from app import workspace  # noqa: E402
+# --- app.js split helper: concatenate all split files for string-presence checks ---
+_APP_JS_SPLIT_FILES = ['app-core.js', 'app-mcp.js', 'app-chat.js', 'app-tools.js', 'app-workspace.js', 'app-tasks.js', 'app-voice.js']
+def _read_app_js():
+    """Read all app-*.js split files and return concatenated content."""
+    from pathlib import Path as _P
+    _root = _P(ROOT) if not isinstance(ROOT, _P) else ROOT
+    parts = []
+    for _f in _APP_JS_SPLIT_FILES:
+        _p = _root / "static" / _f
+        if _p.exists():
+            parts.append(_p.read_text(encoding="utf-8"))
+    return "\n".join(parts)
 
 PASS = 0
 FAIL = 0
@@ -110,7 +122,7 @@ with tempfile.TemporaryDirectory() as d:
 loop_src = read("app/agent_loop.py")
 server_src = server_code()
 ws_src = read("app/workspace.py")
-js_src = read("static/app.js")
+js_src = _read_app_js()
 css_src = read("static/styles.css")
 
 ok("agent_loop 定义 _attach_round", "def _attach_round(" in loop_src)

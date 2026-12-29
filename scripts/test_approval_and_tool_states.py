@@ -22,6 +22,19 @@ import threading
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
+# --- app.js split helper: concatenate all split files for string-presence checks ---
+_APP_JS_SPLIT_FILES = ['app-core.js', 'app-mcp.js', 'app-chat.js', 'app-tools.js', 'app-workspace.js', 'app-tasks.js', 'app-voice.js']
+def _read_app_js():
+    """Read all app-*.js split files and return concatenated content."""
+    from pathlib import Path as _P
+    _root = _P(ROOT) if not isinstance(ROOT, _P) else ROOT
+    parts = []
+    for _f in _APP_JS_SPLIT_FILES:
+        _p = _root / "static" / _f
+        if _p.exists():
+            parts.append(_p.read_text(encoding="utf-8"))
+    return "\n".join(parts)
+
 sys.path.insert(0, str(ROOT))
 
 from app import permissions as P  # noqa: E402
@@ -286,7 +299,7 @@ check("定义 _disabled_tool_result", "def _disabled_tool_result" in loop_py)
 check("父循环拦未启用工具", loop_py.count("or _disabled_tool_result(") >= 1)
 check("run_tasks 分支也拦", loop_py.count("or _disabled_tool_result(") >= 2)
 
-app_js = read("static/app.js")
+app_js = _read_app_js()
 for name, needle in [
     ("前端原因元数据", "const APPROVAL_REASONS"),
     ("前端按原因取明细", "function approvalDetail"),

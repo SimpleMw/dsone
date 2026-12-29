@@ -92,6 +92,7 @@ from typing import Any
 from ..agent_loop import TASK_MAX_CONTINUE
 from ..tools import _TOOL_ORDER
 from .. import server as srv
+from .. import diag  # noqa: E402  诊断日志（吞异常留痕）
 
 # app/server.py 的进程级常量：绑定同一对象，方法体无需改写。
 # routes 在首次请求时才被导入（server.py 顶层不 import routes），故无循环。
@@ -308,8 +309,8 @@ def _handle_tasks(self):
             try:
                 sse({"type": "error", "task_index": idx,
                      "message": f"上下文策略处理失败：{exc}"})
-            except Exception:
-                pass
+            except Exception as e:
+                diag.warn_exc("chat", "子任务：推送错误事件失败（SSE 已断开？）", e)
             return ""
         public = {k: v for k, v in info.items() if k != "runtime_blocks"}
         ctx_event = build_context_event(public)
@@ -385,8 +386,8 @@ def _handle_tasks(self):
                                   content="".join(parts), error=str(e))
                 try:
                     gen.close()
-                except Exception:
-                    pass
+                except Exception as e:
+                    diag.warn_exc("chat", "关闭生成器失败", e)
                 sse({"type": "task_done", "index": idx, "task_index": idx, "content": "".join(parts), "stopped": True})
                 return "".join(parts)
             # 自然结束 / 用户中断 → 收尾；达到上限且还有续写预算 → 续写一轮
@@ -481,8 +482,8 @@ def _handle_tasks(self):
         # 而不是让连接裸崩、前端只看到“出错”却没有原因。
         try:
             sse({"type": "error", "message": f"任务执行失败：{overall}"})
-        except Exception:
-            pass
+        except Exception as e:
+            diag.warn_exc("chat", "推送任务失败事件失败（SSE 已断开？）", e)
     finally:
         # 任务执行的上下文由前端在 executeTasks 的 finally 统一持久化
         # （/api/context，merge=False 覆盖写，含分栏 _group 标记），
@@ -609,8 +610,8 @@ def _handle_chat(self):
         disk_msgs = []
     try:
         persist_incoming_user(folder, messages, disk_msgs)
-    except Exception:
-        pass
+    except Exception as e:
+        diag.warn_exc("chat", "落盘 user 消息失败（本轮历史可能与磁盘不一致）", e)
 
     # ---- 补回前端内存里缺失的工具轨迹 ----
     # 前端 messages 只含它自己渲染的 user/assistant，后端 finally 落盘的
@@ -620,8 +621,8 @@ def _handle_chat(self):
     try:
         if disk_msgs:
             messages = tool_hist.merge_disk_trace(messages, disk_msgs)
-    except Exception:
-        pass
+    except Exception as e:
+        diag.warn_exc("chat", "合并磁盘轨迹失败（本轮按内存历史继续）", e)
 
     # 请求登记与会话独占已在上面完成（必须早于任何落盘）。
 
@@ -824,8 +825,8 @@ def _handle_restart(self):
     # 重启感知 B：推「开始重启」卡片（daemon 线程，失败不影响重启流程）
     try:
         notify.notify_restart_starting(INSTANCE_ID, os.getpid())
-    except Exception:
-        pass
+    except Exception as e:
+        diag.warn_exc("chat", "推送重启开始卡片失败", e)
 
     base_dir = PROJECT_ROOT
     env = dict(os.environ)
@@ -889,8 +890,8 @@ def _handle_restart(self):
                 _ev.set()
                 try:
                     kill_bash_by_request(_rid)
-                except Exception:
-                    pass
+                except Exception as e:
+                    diag.warn_exc("chat", "终止在途 bash 进程失败", e)
             grace = time.time() + 15
             while time.time() < grace:
                 with _active_lock:

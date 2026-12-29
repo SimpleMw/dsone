@@ -525,9 +525,13 @@
   </div>
 </div>
 
-<!-- 经典脚本入口：app.js 仍是经典脚本（scripts/ 测试按文本抽取、内部 IIFE）。
-     不走 ES module——模块入口要求服务端以 JS MIME 提供 .mjs，旧服务进程
-     （.mjs MIME 是后加的）会按 octet-stream 返回导致浏览器拒载、整页脚本瘫痪。 -->
-<script src="app.js"></script>
+<!-- 经典脚本，按依赖顺序加载（共享全局作用域，不用 ES module） -->
+<script src="app-core.js"></script>
+<script src="app-mcp.js"></script>
+<script src="app-chat.js"></script>
+<script src="app-tools.js"></script>
+<script src="app-workspace.js"></script>
+<script src="app-tasks.js"></script>
+<script src="app-voice.js"></script>
 </body>
 </html>

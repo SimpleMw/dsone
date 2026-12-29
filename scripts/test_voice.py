@@ -128,7 +128,7 @@ check("音色：sid 边界与非法值回退",
       and voice.voice_name(99) == "unknown"
       and voice.voice_name("x") == "unknown")
 _index_now = (ROOT / "static" / "index.html").read_text(encoding="utf-8")
-_app_js_now = (ROOT / "static" / "app.js").read_text(encoding="utf-8")
+_app_js_now = (ROOT / "static" / "app-voice.js").read_text(encoding="utf-8")
 check("设置面板：Kokoro 下拉含 4 男声、无越界 55、48 拼写正确",
       all(f'value="{s}"' in _index_now for s in (45, 46, 47, 48, 49, 50, 51, 52))
       and 'value="55"' not in _index_now
@@ -273,7 +273,7 @@ with _engine_cfg("kokoro"):
 
 # ---------------- 5. 静态接线断言 ----------------
 server = server_code()
-app_js = (ROOT / "static" / "app.js").read_text(encoding="utf-8")
+app_js = (ROOT / "static" / "app-voice.js").read_text(encoding="utf-8")
 index = (ROOT / "static" / "index.html").read_text(encoding="utf-8")
 css = (ROOT / "static" / "styles.css").read_text(encoding="utf-8")
 worklet = (ROOT / "static" / "voice-worklet.js")

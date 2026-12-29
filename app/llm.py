@@ -13,6 +13,7 @@
 """
 from __future__ import annotations
 
+import re
 from typing import Any
 
 try:
@@ -39,13 +40,42 @@ UNFINISHED_ANSWER_PLACEHOLDER = (
 _model: "OpenAIServerModel | None" = None
 
 
+# LLM 请求超时的兜底区间：太小会让长生成误杀，太大等于没有超时。
+_LLM_TIMEOUT_MIN = 10
+_LLM_TIMEOUT_MAX = 1800
+_LLM_TIMEOUT_DEFAULT = 180
+
+
+def _coerce_timeout(value: Any) -> float:
+    """把配置里的 llm_timeout_seconds 归一成合法的秒数。
+
+    config.json 是手写的，这里可能是字符串 / null / 负数 / 离谱大数——
+    任何一种都不该让整个后端起不来或发出一个必然超时的请求，所以一律
+    兜回默认值而不是抛错。
+    """
+    try:
+        sec = float(value)
+    except (TypeError, ValueError):
+        return float(_LLM_TIMEOUT_DEFAULT)
+    if sec != sec:  # NaN
+        return float(_LLM_TIMEOUT_DEFAULT)
+    return max(float(_LLM_TIMEOUT_MIN), min(float(_LLM_TIMEOUT_MAX), sec))
+
+
 def _build_model(config: dict[str, Any] | None = None) -> "OpenAIServerModel":
     """根据配置构建 OpenAIServerModel。"""
     cfg = {**DEFAULT_CONFIG, **(config or {})}
+    # client_kwargs 会被 smolagents 原样透传给 openai.OpenAI(**kwargs)。
+    # 显式设 timeout：SDK 默认 read=600s + 自身 max_retries=2，一次卡住的请求
+    # 能让会话线程挂十几分钟。max_retries 也一并收紧——重试由本模块的
+    # _create_with_fallback 负责（它知道该摘哪个字段），SDK 层的盲目重试
+    # 只会把同一个错误再撞两遍、白等三倍时间。
+    timeout = _coerce_timeout(cfg.get("llm_timeout_seconds"))
     return OpenAIServerModel(
         model_id=cfg["model_id"],
         api_base=cfg["api_base"],
         api_key=cfg["api_key"],
+        client_kwargs={"timeout": timeout, "max_retries": 0},
     )
 
 
@@ -84,7 +114,8 @@ def response_field(obj: Any, name: str, default=None):
     if v is None and hasattr(obj, "model_dump"):
         try:
             v = obj.model_dump().get(name)
-        except Exception:  # noqa: BLE001
+        except Exception as e:
+            diag.debug("llm", "model_dump 取字段 %s 失败: %s", name, e)
             v = None
     return default if v is None else v
 
@@ -504,9 +535,26 @@ def _reasoning_budget_extra_body(force_disable: bool = False,
 
 
 def _is_unknown_param_error(exc: Exception) -> bool:
-    """服务端不接受某个请求体字段时抛出的 400 / BadRequest / unknown 错误。"""
+    """服务端不接受某个请求体字段时抛出的 400 / BadRequest / unknown 错误。
+
+    只对「参数不被接受」降级重试。判定必须收紧：早先用 "400" in msg 这种
+    子串匹配，会把 "Timeout=400" / "Error code: 4000" 这类含 400 子串的
+    超时与其它错误误判成参数问题，进而对着一个卡住的服务端白重试两遍。
+    现在要求 400 是独立的错误码（紧跟 error code / status 语境），
+    且显式排除超时类异常。
+    """
+    # 超时 / 连接类异常一律不降级：重试同一个卡住的请求没有意义。
+    if isinstance(exc, (TimeoutError,)) or type(exc).__name__ in (
+            "APITimeoutError", "APIConnectionError", "ConnectTimeout",
+            "ReadTimeout", "ConnectTimeoutError"):
+        return False
     msg = str(exc).lower()
-    return "400" in msg or "badrequest" in msg or "unknown" in msg
+    if "timeout" in msg or "timed out" in msg or "connection" in msg:
+        return False
+    # 400 必须是独立错误码：error code: 400 / status 400 / (400) / 400 -
+    if re.search(r"(?:^|\D)400(?:\D|$)", msg):
+        return True
+    return "badrequest" in msg or "unknown" in msg
 
 
 def _create_with_fallback(client, kwargs: dict[str, Any], *,
@@ -742,5 +790,5 @@ def stream_llm(
         if stream is not None:
             try:
                 stream.close()
-            except Exception:
-                pass
+            except Exception as e:
+                diag.warn_exc("llm", "关闭 LLM 流失败", e)

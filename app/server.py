@@ -2,7 +2,7 @@
 本地大模型对话 Web 服务。
 
 - GET  /                      返回 static/index.html（自包含前端）
-- GET  /<static 资源>          提供 static/ 下的本地资源（styles.css / app.js 等，无 CDN 依赖）
+- GET  /<static 资源>          提供 static/ 下的本地资源（styles.css + app-*.js，无 CDN 依赖）
 - GET  /api/tree              工作空间树（每个工作空间连同会话列表一次取回）
 - GET  /api/projects          列出全部工作空间（默认 ~/.dsone + 登记的外部地址）
 - POST /api/context           写入/清空上下文（workspace / session / messages / merge）
@@ -67,7 +67,7 @@ for _k in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy",
     os.environ.pop(_k, None)
 
 from .config import CHAT_TOKEN, HOST, PORT, INDEX_HTML, STATIC_DIR, PROJECTS_ROOT, DEFAULT_CONFIG, CONTEXT_CONFIG, TOOLS_CONFIG, reload_config, save_tools_config, save_prompts_config, save_mcp_config, save_skills_config, save_permissions_config, get_tools_config, get_prompts_config, get_prompts_overridden, get_cache_profile_config, get_mcp_config, get_skills_config, get_permissions_config, get_steering_config, active_config_path, config_status, get_cli_config, save_cli_config, NOTIFY_CONFIG, get_voice_config, save_voice_config
-from . import llm_log, cache_profile, file_diff
+from . import diag, llm_log, cache_profile, file_diff
 from . import restart_coordinator as restart_rc
 from . import steering as steer_mod
 from . import tool_history as tool_hist
@@ -181,7 +181,7 @@ class Handler(BaseHTTPRequestHandler):
     }
 
     def _serve_static(self, rel_path: str) -> None:
-        """提供 static/ 下的本地资源（styles.css / app.js 等），无 CDN 依赖。
+        """提供 static/ 下的本地资源（styles.css + app-*.js 等），无 CDN 依赖。
 
         仅允许 STATIC_DIR 内、白名单扩展名的文件；严格禁止目录穿越。
         """
@@ -598,8 +598,8 @@ def run_job(ws_root: str, job: dict) -> dict:
         disk_msgs = []
     try:
         persist_incoming_user(folder, [job_msg], disk_msgs)
-    except Exception:
-        pass
+    except Exception as e:
+        diag.warn_exc("job", "定时任务：落盘 user 消息失败", e)
     messages = list(disk_msgs) + [job_msg]
 
     # ---- 工具历史治理（与 chat 一致：发给模型前统一衰减旧工具结果）----
@@ -817,8 +817,8 @@ def run_job(ws_root: str, job: dict) -> dict:
         full, _ = tool_hist.decay_old_tool_results(full, cfg=disk_cfg)
     try:
         save_context(folder, full)
-    except Exception:
-        pass
+    except Exception as e:
+        diag.warn_exc("job", "定时任务：落盘上下文失败", e)
     # 会话级总线 + 飞书推送（无人值守场景：浏览器可能根本没开着）
     try:
         _job_name = str(job.get("name") or job_id)
@@ -843,6 +843,11 @@ def run_job(ws_root: str, job: dict) -> dict:
 
 
 def run_server() -> None:
+    # 诊断日志：全仓 96 处「吞异常」现在都会落到 dsone.* logger 上，
+    # 但没人配 handler 时 logging 会静默丢弃（WARNING 及以上只报
+    # "No handlers could be found" 一次）。这里统一装一个 stderr handler，
+    # 级别由 DSONE_LOG_LEVEL 控制（默认 WARNING = 正常路径零输出）。
+    diag.setup_logging()
     # 单实例闸门：Windows 上 SO_REUSEADDR 允许多个 python main.py 同时
     # LISTEN 同一端口，请求会被随机分到旧实例（改完代码像没生效）。
     # 抢不到锁就立刻退出，不进到 bind 阶段。
@@ -969,8 +974,8 @@ def run_server() -> None:
         _restart_exit.wait()
         try:
             server.shutdown()
-        except Exception:
-            pass
+        except Exception as e:
+            diag.warn_exc("server", "关闭 HTTP 服务失败", e)
 
     threading.Thread(target=_shutdown_on_restart, daemon=True,
                      name="restart-shutdown").start()
@@ -1007,12 +1012,12 @@ def run_server() -> None:
                 try:
                     sched_mod.scheduler.stop()
                     mcp_client.close_all()
-                except Exception:
-                    pass
+                except Exception as e:
+                    diag.warn_exc("server", "重启清理：停调度器 / 关 MCP 失败", e)
                 try:
                     server.server_close()
-                except Exception:
-                    pass
+                except Exception as e:
+                    diag.warn_exc("server", "重启清理：关闭 socket 失败", e)
             _ct = threading.Thread(target=_cleanup, daemon=True,
                                    name="restart-cleanup")
             _ct.start()

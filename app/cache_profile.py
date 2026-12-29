@@ -27,6 +27,7 @@ import time
 import urllib.request
 from datetime import datetime
 from typing import Any
+from . import diag  # noqa: E402  诊断日志（吞异常留痕）
 
 # 探测结果缓存：key = (root, model_id) -> (过期时间戳, profile)
 _CACHE: dict[tuple[str, str], tuple[float, dict]] = {}
@@ -222,16 +223,16 @@ def probe_backend(api_base: str, model_id: str = "") -> dict[str, Any]:
                     _models_payload(api_base or "", root)):
                 via = "models"
             return _from_llamacpp(p, props, kvmem_via=via)
-    except Exception:  # noqa: BLE001
-        pass
+    except Exception as e:  # noqa: BLE001
+        diag.warn_exc("cache", "能力探测：llama.cpp 路径失败", e)
 
     # 3) SGLang：/get_model_info 是其专属端点
     try:
         info = _http_json(root + "/get_model_info")
         if isinstance(info, dict) and info:
             return _from_vllm(p, "sglang")
-    except Exception:  # noqa: BLE001
-        pass
+    except Exception as e:  # noqa: BLE001
+        diag.warn_exc("cache", "能力探测：vLLM/SGLang 路径失败", e)
 
     # 4) Ollama：/api/tags
     try:
@@ -248,8 +249,8 @@ def probe_backend(api_base: str, model_id: str = "") -> dict[str, Any]:
                 "recommended_strategy": "summary",
             })
             return p
-    except Exception:  # noqa: BLE001
-        pass
+    except Exception as e:  # noqa: BLE001
+        diag.warn_exc("cache", "能力探测：全部路径失败，降级 unknown", e)
 
     # 5) /v1/models 的 owned_by 兜底：vLLM / LM Studio / 其它 OpenAI 兼容服务
     entry = _models_payload(api_base or "", root)

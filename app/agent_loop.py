@@ -109,6 +109,7 @@ from . import file_diff
 from . import steering as steer_mod
 from . import worker_msgs
 from . import stall as stall_mod
+from . import diag
 from .llm import (_get_model, _create_with_fallback, cache_stats,
                   cache_stats_from_response, perf_stats, response_field,
                   usage_field, UNFINISHED_ANSWER_PLACEHOLDER, _merge_content)
@@ -1114,8 +1115,8 @@ def _stream_model_call(model, kwargs: dict, *,
         if stream is not None:
             try:
                 stream.close()
-            except Exception:
-                pass
+            except Exception as e:
+                diag.warn_exc("agent", "关闭 LLM 流失败", e)
 
     if last_usage is not None or last_timings is not None:
         cache = cache_stats_from_response(last_usage, timings=last_timings)
@@ -2009,8 +2010,12 @@ def run_agent_loop(
                         r["hint"] = obs["hint"]
         # 有进展且预算将尽 → 先续期再算 rounds_left：否则模型在第 N 轮
         # 看到 0 会按提示词「接近 0 直接给结论」提前收尾，续期就白做了。
+        # 续期门槛用「未触发停滞告警」而不是 streak == 0：纯读代码 / 纯搜索的轮次
+        # 不产生文件改动，旧口径下 streak 恒 > 0，长任务（大量只读探索）永远拿不到
+        # 续期，会在预算将尽处被硬截断。streak < threshold 时模型还没收到「换策略」
+        # 提示，属于正常推进；streak >= threshold 才说明真在原地打转，不该续期。
         if (stall_cfg["enabled"] and can_extend and obs["progress"]
-                and tracker.streak == 0
+                and tracker.streak < int(stall_cfg["threshold"])
                 and _round + 1 >= active_budget - 1):
             added = stall_cfg["extension_rounds"]
             active_budget += added
@@ -2077,6 +2082,7 @@ def run_agent_loop(
             model, work, temperature=temperature, max_tokens=max_tokens,
             reasoning_budget=reasoning_budget,
             force_disable_thinking=True,
+            disable_thinking_override=disable_thinking_override,
             sse=sse, stop_event=stop_event,
         )
         _log_llm_response(sse, sum_call, request_id, loop_id, active_budget + 1,
@@ -2382,8 +2388,8 @@ def run_subtasks(
                 sse({"type": "error", "task_index": i, "message": f"子任务收尾异常：{e}"})
                 sse({"type": "task_done", "index": i, "task_index": i, "content": "",
                      "stopped": True})
-            except Exception:
-                pass
+            except Exception as e:
+                diag.warn_exc("agent", f"补发 task_done 失败（task_index={i}）", e)
 
     try:
         for g in sorted(group_map.keys()):
@@ -2437,6 +2443,7 @@ def _summarize_after_max_rounds(
     max_tokens: int | None,
     reasoning_budget: int | None = None,
     force_disable_thinking: bool = False,
+    disable_thinking_override: bool | None = None,
     sse: Callable[[dict], None],
     stop_event=None,
 ) -> str:

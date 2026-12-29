@@ -3,15 +3,16 @@
 
 用法：
     python tests/run.py                     # 默认只跑 unit 组
-    python tests/run.py ui                  # 跑指定组
-    python tests/run.py unit ui --only voice
+    python tests/run.py e2e               # 跑指定组
+    python tests/run.py unit --only memory
     python tests/run.py all --dry-run       # 列出将执行的命令，不真的跑
     python tests/run.py --list              # 查看分组清单与运行条件
     python tests/run.py e2e --timeout 600
 
 设计约定：
 - 脚本本体仍放在 scripts/ 下，本文件只做分组调度；历史命令
-  `python scripts/test_x.py` / `node scripts/test_ui_x.js` 全部保持可用。
+- 脚本本体仍放在 scripts/ 下，本文件只做分组调度；历史命令
+  `python scripts/test_x.py` 全部保持可用。
 - 一律串行执行：部分脚本会写 config.json 或起临时服务，并行会互相污染。
 - cwd 固定为项目根：有脚本依赖 `sys.path.insert(0, ".")`。
 - needs 字段是启发式标注（service / model / browser / config-write / network），
@@ -31,7 +32,6 @@ GROUPS_FILE = os.path.join(BASE_DIR, "tests", "groups.json")
 
 WARN_GROUPS = {
     "e2e": "端到端脚本需要服务 + 本地模型；个别会写配置或起浏览器。",
-    "ui": "前端脚本中的 CDP 冒烟需要 8099 临时服务与 Edge，可能污染工作空间。",
     "demos": "示例 / 探针以人工运行为主，部分断言会随实现漂移。",
     "tools": "基准与一次性修复脚本不是断言测试，默认不跑。",
 }
@@ -72,7 +72,7 @@ def resolve(groups: dict, names: list[str]) -> list[tuple[str, dict]]:
 
 def main() -> int:
     p = argparse.ArgumentParser(description="dsone 自测统一入口")
-    p.add_argument("group", nargs="*", help="分组名（unit / ui / e2e / demos / tools / all）")
+    p.add_argument("group", nargs="*", help="分组名（unit / e2e / demos / tools / all）")
     p.add_argument("--list", action="store_true", help="列出分组清单与运行条件")
     p.add_argument("--only", action="append", default=[], help="只跑文件名含该子串的脚本，可多次")
     p.add_argument("--from", dest="start_from", default="", help="从该文件（含）开始执行，断点续跑")

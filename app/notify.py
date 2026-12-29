@@ -27,7 +27,7 @@ config.normalize_notify_cfg 自动收进 feishu 子段，无需手工迁移。
 扩展新渠道（如微信 / 钉钉）：
 1. 在本文件写 _send_xxx(cfg, title, md, url) 并登记进 _CHANNEL_SENDERS；
 2. app/config.py 的 _NOTIFY_CHANNEL_FIELD_SCHEMA 加该渠道字段表；
-3. 前端设置页渠道卡片按同一份字段表渲染（app.js 的 NOTIFY_CHANNEL_FIELDS）。
+3. 前端设置页渠道卡片按同一份字段表渲染（app-*.js 的 NOTIFY_CHANNEL_FIELDS）。
 调用方（push_card / notify_*）零改动——遍历所有启用渠道各自发送。
 
 设计：
@@ -211,8 +211,8 @@ def notify_job_done(session_name: str, job_name: str,
     ok = False
     try:
         ok = bool(result or "").strip()
-    except Exception:  # noqa: BLE001
-        pass
+    except Exception as e:
+        diag.warn_exc("notify", "解析推送结果失败", e)
     body = _md_escape(str(result or ""))[:500]
     if not body:
         body = "（本轮未产生文字结果，详见会话）"

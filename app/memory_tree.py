@@ -22,8 +22,9 @@ from datetime import datetime
 import numpy as np
 
 from .memory_consolidate import _memory_dir  # 复用 P1 的记忆目录
+from . import diag
 
-log = logging.getLogger("dsone.memory")
+log = diag.get_logger("memory")
 
 TREE_FILE = ".tree.json"
 TREE_VERSION = 1

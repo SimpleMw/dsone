@@ -217,7 +217,7 @@ def do_GET(self):
     elif p.path.startswith("/api/"):
         self.send_error(404, "Not Found")
     else:
-        # 其余一律视为 static/ 下的静态资源（styles.css / app.js 等）
+        # 其余一律视为 static/ 下的静态资源（styles.css + app-*.js 等）
         self._serve_static(p.path)
 
 

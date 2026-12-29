@@ -21,6 +21,16 @@ sys.path.insert(0, str(ROOT))
 from app import bash_sandbox as S  # noqa: E402
 from app import config as C  # noqa: E402
 from app import tools as T  # noqa: E402
+# --- app.js split helper: concatenate all split files for string-presence checks ---
+_APP_JS_SPLIT_FILES = ['app-core.js', 'app-mcp.js', 'app-chat.js', 'app-tools.js', 'app-workspace.js', 'app-tasks.js', 'app-voice.js']
+def _read_app_js():
+    """Read all app-*.js split files and return concatenated content."""
+    parts = []
+    for _f in _APP_JS_SPLIT_FILES:
+        _p = ROOT / "static" / _f
+        if _p.exists():
+            parts.append(_p.read_text(encoding="utf-8"))
+    return "\n".join(parts)
 
 PASS = 0
 FAIL = 0
@@ -206,7 +216,7 @@ check("默认配置含新字段", all(k in C.TOOLS_CONFIG["bash"] for k in
 tools_py = tools_code()
 server_py = server_code()
 agent_py = (ROOT / "app" / "agent_loop.py").read_text(encoding="utf-8")
-app_js = (ROOT / "static" / "app.js").read_text(encoding="utf-8")
+app_js = _read_app_js()
 css = (ROOT / "static" / "styles.css").read_text(encoding="utf-8")
 readme = docs_code()
 check("超时/停止走 job 感知 kill", tools_py.count("_kill_active_bash(call_id, proc)") >= 2

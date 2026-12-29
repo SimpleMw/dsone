@@ -18,8 +18,9 @@ from __future__ import annotations
 import hashlib
 import logging
 import re
+from . import diag
 
-log = logging.getLogger("dsone.memory")
+log = diag.get_logger("memory")
 
 BLOCK_MARKER = "【相关长期记忆】"
 

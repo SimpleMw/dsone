@@ -39,6 +39,7 @@ from .agent_loop import (run_agent_loop, save_agent_history,
 from . import steering as steer_mod
 from . import worker_msgs
 from . import tool_history as tool_hist
+from . import diag
 
 # 编排预算上限（防 supervisor 发散）
 MAX_WAVES_CAP = 8
@@ -50,7 +51,7 @@ SUPERVISOR_MAX_TOKENS = 3072
 # 解析失败时最多重试几次；全部失败不再把原始文本当最终汇总。
 SUPERVISOR_MAX_ATTEMPTS = 3
 
-log = logging.getLogger("dsone.orchestrator")
+log = diag.get_logger("orchestrator")
 
 SUPERVISOR_SYSTEM = (
     "你是编排者（supervisor）。你负责把总目标拆成子任务并调度 worker 执行，"

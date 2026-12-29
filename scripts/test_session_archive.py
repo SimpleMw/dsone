@@ -28,6 +28,19 @@ from app import workspace as W       # noqa: E402
 from app.llm import UNFINISHED_ANSWER_PLACEHOLDER as PH  # noqa: E402
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+# --- app.js split helper: concatenate all split files for string-presence checks ---
+_APP_JS_SPLIT_FILES = ['app-core.js', 'app-mcp.js', 'app-chat.js', 'app-tools.js', 'app-workspace.js', 'app-tasks.js', 'app-voice.js']
+def _read_app_js():
+    """Read all app-*.js split files and return concatenated content."""
+    from pathlib import Path as _P
+    _root = _P(ROOT) if not isinstance(ROOT, _P) else ROOT
+    parts = []
+    for _f in _APP_JS_SPLIT_FILES:
+        _p = _root / "static" / _f
+        if _p.exists():
+            parts.append(_p.read_text(encoding="utf-8"))
+    return "\n".join(parts)
+
 PASS = 0
 
 
@@ -209,7 +222,7 @@ check(C._DEFAULT_TOOLS["search_history"]["enabled"] is True,
       "服务端默认开启历史检索（用户要的能力默认可用）")
 check('"search_history": {' in cfg, "默认配置段存在")
 
-js = src("static/app.js")
+js = _read_app_js()
 check("search_history: {" in js, "前端 TOOL_META 有历史检索卡片")
 check('"search_history"' in js.split("const DEFAULT_ON", 1)[-1].split("]", 1)[0],
       "前端 DEFAULT_ON 默认打开该开关（否则 getToolStates 恒为 false）")

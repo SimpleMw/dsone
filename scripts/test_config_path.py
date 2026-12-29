@@ -25,6 +25,16 @@ sys.path.insert(0, str(ROOT))
 
 from app import config as C  # noqa: E402
 from app.tools import describe_shell_env  # noqa: E402
+# --- app.js split helper: concatenate all split files for string-presence checks ---
+_APP_JS_SPLIT_FILES = ['app-core.js', 'app-mcp.js', 'app-chat.js', 'app-tools.js', 'app-workspace.js', 'app-tasks.js', 'app-voice.js']
+def _read_app_js():
+    """Read all app-*.js split files and return concatenated content."""
+    parts = []
+    for _f in _APP_JS_SPLIT_FILES:
+        _p = ROOT / "static" / _f
+        if _p.exists():
+            parts.append(_p.read_text(encoding="utf-8"))
+    return "\n".join(parts)
 
 PASS = 0
 FAIL = 0
@@ -202,8 +212,8 @@ def run_all(project_cfg: str, user_cfg: str) -> None:
     check("8.3 /api/config 回显来源", "**config_status()" in srv)
     check("8.4 存在免重启重载接口", "/api/config/reload" in srv)
     check("8.5 前端有刷新按钮", 'id="toolsRefresh"' in src("static/index.html"))
-    check("8.6 刷新会调重载接口", "/api/config/reload" in src("static/app.js"))
-    check("8.7 面板显示配置来源", "renderToolsConfigSource" in src("static/app.js"))
+    check("8.6 刷新会调重载接口", "/api/config/reload" in _read_app_js())
+    check("8.7 面板显示配置来源", "renderToolsConfigSource" in _read_app_js())
     cfg_src = src("app/config.py")
     check("8.8 写入恒为用户级路径", "_write_config_json" in cfg_src
           and "path = USER_CONFIG_JSON_PATH" in cfg_src)

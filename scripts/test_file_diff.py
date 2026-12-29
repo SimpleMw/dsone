@@ -18,6 +18,7 @@ from server_sources import server_code, server_ast  # noqa: E402
 import os
 import sys
 import tempfile
+import re
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -25,6 +26,16 @@ sys.path.insert(0, str(ROOT))
 
 from app import file_diff as fd  # noqa: E402
 from app.workspace import load_agent_history, save_agent_history  # noqa: E402
+# --- app.js split helper: concatenate all split files for string-presence checks ---
+_APP_JS_SPLIT_FILES = ['app-core.js', 'app-mcp.js', 'app-chat.js', 'app-tools.js', 'app-workspace.js', 'app-tasks.js', 'app-voice.js']
+def _read_app_js():
+    """Read all app-*.js split files and return concatenated content."""
+    parts = []
+    for _f in _APP_JS_SPLIT_FILES:
+        _p = ROOT / "static" / _f
+        if _p.exists():
+            parts.append(_p.read_text(encoding="utf-8"))
+    return "\n".join(parts)
 
 PASS = 0
 FAIL = 0
@@ -436,7 +447,7 @@ def test_wiring():
     sv = server_code()
     th = read("app/tool_history.py")
     ws = read("app/workspace.py")
-    js = read("static/app.js")
+    js = _read_app_js()
     css = read("static/styles.css")
 
     check("agent_loop 引入 file_diff", "from . import file_diff" in al)
@@ -475,8 +486,11 @@ def test_wiring():
     check("后端定点文件优先读", "priority=True" in read("app/file_diff.py"))
     check("file_diff 排除内部元数据", "INTERNAL_NAMES" in read("app/file_diff.py"))
     # 「展开完整改动」四处接线：后端函数 + GET 路由 + 前端渲染 + 样式
+    # 不再绑死整行字面量（import 行会随新模块增删而变）：只校验
+    # 「存在一条顶层 from . import ... 同时含 file_diff」这一事实。
     check("server 引入 file_diff 模块",
-          "from . import llm_log, cache_profile, file_diff" in sv)
+          any(re.match(r"^from [.]? import .*[.]?file_diff", ln)
+              for ln in sv.splitlines()))
     check("server 提供完整 diff 路由", '"/api/file_diff/full"' in sv)
     check("后端注册完整 diff 原文",
           "def register_full_diff" in read("app/file_diff.py"))

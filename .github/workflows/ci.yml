@@ -5,7 +5,8 @@
 #   在 GitHub runner 上跑不了，故 CI 不跑完整 unit 组，改为：
 #   1) compileall 全量语法检查（app/ scripts/ tests/ main.py）；
 #   2) 逐个跑「无外部依赖」的纯单测脚本（LLM 均为桩/monkeypatch，
-#      不联网、不起服务、不写真实配置），清单见 ci.yml 内 ci_unit 注释。
+#      不联网、不起服务、不写真实配置）。清单不再人工维护：直接取 tests/groups.json
+#      中 unit 组 needs==[] 的脚本，并由「校验 ci_unit 清单一致」步骤防漂移。
 # - node --check 只做语法校验不执行代码，对 .mjs 同样有效；
 #   经典脚本（app.js / voice-worklet.js）若含顶层 import 会误报，
 #   故对 .js 用 --input-type=module 兜底重试（语法检查场景下可接受）。
@@ -35,10 +36,30 @@ jobs:
       - name: Python 语法检查（全量 compileall）
         run: python -m compileall -q app scripts tests main.py
 
-      # ci_unit：从 unit 组人工筛出的「零外部依赖」脚本（2026-12 时点 22 个）。
-      # 筛选标准：不联网、不起服务、不写 ~/.dsone、LLM 调用全部为桩。
-      # unit 组新增脚本时，若满足上述标准请同步加进来。
-      - name: 纯单测（unit 组中无外部依赖的子集）
+      # ci_unit：直接取 tests/groups.json 里 unit 组中 needs 为空的脚本，不再人工维护清单。
+      # 单一事实来源 = groups.json；本步骤只做「取 needs==[] 并逐个执行」。
+      # 这样新增脚本只要正确标注 needs 就自动进 CI，不会出现清单漂移。
+      # 校验：needs==[] 的脚本必须真能零外部依赖跑通（2026-12-29 全量实测 22/22 通过）。
+      - name: 校验 ci_unit 清单与 groups.json 一致
+        run: |
+          python - <<'PY'
+          import json, re, sys
+          groups = json.load(open("tests/groups.json", encoding="utf-8"))
+          declared = {i["file"] for i in groups["groups"]["unit"]["items"]
+                      if not (i.get("needs") or []) and i.get("runner") == "python"}
+          ci = set(re.findall(r"^\s+(scripts/\S+\.py|tests/\S+\.py) \\$",
+                              open(".github/workflows/ci.yml", encoding="utf-8").read(), re.M))
+          only_ci, only_json = ci - declared, declared - ci
+          if only_ci or only_json:
+              for f in sorted(only_ci):
+                  print("::error::ci.yml 跑了但 groups.json 未标 needs=[]: %s" % f)
+              for f in sorted(only_json):
+                  print("::error::groups.json 标 needs=[] 但 ci.yml 未跑: %s" % f)
+              sys.exit(1)
+          print("ci_unit 清单一致：%d 个脚本" % len(declared))
+          PY
+
+      - name: 纯单测（unit 组中 needs 为空的脚本）
         run: |
           set -e
           for f in \
@@ -69,9 +90,9 @@ jobs:
             PYTHONIOENCODING=utf-8 python "$f"
           done
 
-      # 被排除的 unit 脚本及原因：
-      # - test_prompt_no_split.py：写死 http://127.0.0.1:4466，需本地服务
-      # - 其余 needs: model/network/config-write/service 的 16 个：依赖本机模型或用户配置
+      # needs 非空的 unit 脚本（service / model / network / config-write / browser）
+      # 依赖本机模型、真实服务或用户配置，GitHub runner 上跑不了，由本地
+      # `python tests/run.py unit` 覆盖。标注请如实：needs 漏标会让本 CI 变红。
 
       - name: 前端语法检查（node --check）
         run: |

@@ -19,6 +19,7 @@ import time
 from typing import Any
 
 from . import bash_sandbox as sandbox
+from . import diag
 
 _kernel32 = None
 if os.name == "nt":
@@ -92,8 +93,8 @@ def _kill_entry(entry: dict) -> None:
     if job is not None and _kernel32 is not None:
         try:
             _kernel32.TerminateJobObject(job, 1)
-        except Exception:
-            pass
+        except Exception as e:
+            diag.warn_exc("bash", "TerminateJobObject 失败", e)
         _win_close_job(job)
         entry["job"] = None          # 句柄已失效，后续别再重复 Terminate/Close
         return
@@ -207,8 +208,8 @@ def _kill_process_tree(proc) -> None:
     try:
         if proc.poll() is not None:
             return
-    except Exception:
-        pass
+    except Exception as e:
+        diag.warn_exc("bash", "终止进程失败（proc.terminate）", e)
     pid = getattr(proc, "pid", None)
     if pid is None:
         return
@@ -225,11 +226,11 @@ def _kill_process_tree(proc) -> None:
                 os.killpg(os.getpgid(pid), signal.SIGKILL)
             except (ProcessLookupError, PermissionError, OSError):
                 proc.kill()
-    except Exception:
+    except Exception as e:
         try:
             proc.kill()
-        except Exception:
-            pass
+        except Exception as e2:
+            diag.warn_exc("bash", "二次 kill 也失败", e2)
 
 
 # ===================== Windows 作业对象（Job Object） =====================
@@ -252,7 +253,8 @@ def _win_create_job(cfg: dict | None = None):
             # 设标志失败不致命：TerminateJobObject 仍能杀树，只是少了兜底保护。
             print(f"[bash] 作业对象限制未生效：{why}")
         return h
-    except Exception:
+    except Exception as e:
+        diag.warn_exc("bash", "创建 Job Object 失败", e)
         return None
 
 
@@ -271,7 +273,8 @@ def _win_assign_job(h_job, proc) -> bool:
             return bool(_kernel32.AssignProcessToJobObject(h_job, h_proc))
         finally:
             _kernel32.CloseHandle(h_proc)
-    except Exception:
+    except Exception as e:
+        diag.warn_exc("bash", "CloseHandle(h_proc) 失败", e)
         return False
 
 
@@ -280,8 +283,8 @@ def _win_close_job(h_job) -> None:
         return
     try:
         _kernel32.CloseHandle(h_job)
-    except Exception:
-        pass
+    except Exception as e:
+        diag.warn_exc("bash", "CloseHandle(h_job) 失败", e)
 
 
 def _win_job_pids(h_job):
@@ -301,7 +304,8 @@ def _win_job_pids(h_job):
         if not ok:
             return []
         return [buf.ProcessIdList[i] for i in range(buf.NumberOfProcessIdsInList)]
-    except Exception:
+    except Exception as e:
+        diag.warn_exc("bash", "列举后代 PID 失败", e)
         return []
 
 
@@ -342,8 +346,8 @@ def _list_descendant_pids(root_pid: int) -> set[int]:
             if c != root_pid:
                 result.add(c)
                 result |= _list_descendant_pids(c)
-    except Exception:
-        pass
+    except Exception as e:
+        diag.warn_exc("bash", "递归收集后代 PID 失败", e)
     return result
 
 
@@ -359,7 +363,8 @@ def _pid_alive(pid: int) -> bool:
             return str(pid) in out
         os.kill(pid, 0)
         return True
-    except Exception:
+    except Exception as e:
+        diag.warn_exc("bash", "设置 Job 限制失败", e)
         return False
 
 
@@ -375,8 +380,8 @@ def _kill_pid(pid: int) -> None:
             )
         else:
             os.kill(pid, signal.SIGKILL)
-    except Exception:
-        pass
+    except Exception as e:
+        diag.warn_exc("bash", f"SIGKILL pid={pid} 失败", e)
 
 
 def _posix_group_alive(pgid) -> bool:

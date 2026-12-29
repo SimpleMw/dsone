@@ -31,6 +31,16 @@ sys.path.insert(0, str(ROOT))
 
 from app import server as srv          # noqa: E402
 from app import workspace as ws        # noqa: E402
+# --- app.js split helper: concatenate all split files for string-presence checks ---
+_APP_JS_SPLIT_FILES = ['app-core.js', 'app-mcp.js', 'app-chat.js', 'app-tools.js', 'app-workspace.js', 'app-tasks.js', 'app-voice.js']
+def _read_app_js():
+    """Read all app-*.js split files and return concatenated content."""
+    parts = []
+    for _f in _APP_JS_SPLIT_FILES:
+        _p = ROOT / "static" / _f
+        if _p.exists():
+            parts.append(_p.read_text(encoding="utf-8"))
+    return "\n".join(parts)
 
 PASS = 0
 FAIL = 0
@@ -169,7 +179,7 @@ ws_src = read("app/workspace.py")
 check("合并键含 context_events", '"context", "context_events"' in ws_src)
 check("context_events 追加去重", 'if key == "context_events"' in ws_src)
 
-app_js = read("static/app.js")
+app_js = _read_app_js()
 check("主 chat 实时渲染提示条",
       "renderContextChips(bubble.parentElement, obj, bubble)" in app_js)
 check("历史回放渲染提示条", "renderContextChips(col, trace);" in app_js)

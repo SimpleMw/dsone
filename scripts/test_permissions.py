@@ -28,6 +28,16 @@ sys.path.insert(0, str(ROOT))
 
 from app import permissions as P  # noqa: E402
 from app.tools import check_command_safety  # noqa: E402
+# --- app.js split helper: concatenate all split files for string-presence checks ---
+_APP_JS_SPLIT_FILES = ['app-core.js', 'app-mcp.js', 'app-chat.js', 'app-tools.js', 'app-workspace.js', 'app-tasks.js', 'app-voice.js']
+def _read_app_js():
+    """Read all app-*.js split files and return concatenated content."""
+    parts = []
+    for _f in _APP_JS_SPLIT_FILES:
+        _p = ROOT / "static" / _f
+        if _p.exists():
+            parts.append(_p.read_text(encoding="utf-8"))
+    return "\n".join(parts)
 
 PASS = 0
 FAIL = 0
@@ -215,7 +225,7 @@ check("broker 拒绝非法 action", b.resolve("not-exist", "maybe")[0] is False)
 tools_py = tools_code()
 config_py = (ROOT / "app" / "config.py").read_text(encoding="utf-8")
 server_py = server_code()
-app_js = (ROOT / "static" / "app.js").read_text(encoding="utf-8")
+app_js = _read_app_js()
 styles = (ROOT / "static" / "styles.css").read_text(encoding="utf-8")
 readme = docs_code()
 check("tools.py 已接入权限判定", "perms.evaluate" in tools_py)

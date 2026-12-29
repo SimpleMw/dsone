@@ -30,6 +30,7 @@ import os
 import re
 import time
 from datetime import datetime, timedelta
+from . import diag  # noqa: E402  诊断日志（吞异常留痕）
 
 # ---- 条目解析 / 序列化（P2 复用） ----
 
@@ -252,8 +253,8 @@ def _sync_vectors(topic: str, old_lines: list, new_lines: list) -> None:
         for l in new_lines:
             qv = embedding.embed([l])[0]
             store.upsert(_memory_entry_id(topic, l), topic, l, qv)
-    except Exception:
-        pass
+    except Exception as e:
+        diag.warn_exc("memory", "记忆固化：向量库同步失败", e)
 
 
 def _append_report(topic: str, res: dict, dry_run: bool) -> None:
@@ -282,8 +283,8 @@ def _notify(topic: str, res: dict) -> None:
         md = "**%s** 记忆固化：%d → %d 条\n- 删除 %d 条\n- 合并 %d 组" % (
             topic, res["before"], res["after"], len(res["dropped"]), len(res["merged"]))
         push_card("记忆固化完成", md, sync=True)
-    except Exception:
-        pass
+    except Exception as e:
+        diag.warn_exc("memory", "记忆固化：推送通知失败", e)
 
 
 def consolidate_topic(topic: str, dry_run: bool = False, force: bool = False) -> dict:

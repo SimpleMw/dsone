@@ -145,7 +145,8 @@ _METADATA_HOSTS = {
 def _host_from_url(raw: str) -> str:
     try:
         return (urllib.parse.urlsplit(raw).hostname or "").strip("[]").lower()
-    except Exception:  # noqa: BLE001
+    except Exception as e:
+        diag.warn_exc("sandbox", f"urlsplit 解析失败: {raw[:60]}", e)
         return ""
 
 
@@ -357,7 +358,8 @@ def _read_records() -> list[dict[str, Any]]:
     try:
         with open(path, "r", encoding="utf-8") as fh:
             return [json.loads(line) for line in fh if line.strip()]
-    except Exception:  # noqa: BLE001  文件损坏时按空表处理，不阻断命令
+    except Exception as e:
+        diag.warn_exc("sandbox", "审计日志损坏，按空表处理", e)
         return []
 
 
@@ -376,8 +378,8 @@ def _write_records(records: list[dict[str, Any]]) -> None:
         finally:
             if os.path.exists(tmp):
                 os.remove(tmp)
-    except Exception:  # noqa: BLE001
-        pass
+    except Exception as e:
+        diag.warn_exc("sandbox", "清理临时文件失败", e)
 
 
 def record_start(call_id: str, pid: int, command: str, cwd: str | None,
@@ -428,7 +430,8 @@ def pid_alive(pid: int) -> bool:
             return bool(ok and code.value == 259)  # STILL_ACTIVE
         finally:
             k.CloseHandle(handle)
-    except Exception:  # noqa: BLE001
+    except Exception as e:
+        diag.warn_exc("sandbox", "CloseHandle 失败", e)
         return False
 
 
@@ -459,5 +462,5 @@ def audit_event(workspace_root: str | None, kind: str, **fields: Any) -> None:
         with _AUDIT_LOCK:
             with open(path, "a", encoding="utf-8") as fh:
                 fh.write(json.dumps(rec, ensure_ascii=False, default=str) + "\n")
-    except Exception:  # noqa: BLE001  审计失败不影响命令判定
-        pass
+    except Exception as e:
+        diag.warn_exc("sandbox", "审计日志写入失败", e)

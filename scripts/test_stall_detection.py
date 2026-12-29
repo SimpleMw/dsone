@@ -19,6 +19,18 @@ sys.path.insert(0, ".")
 import app.agent_loop as AL  # noqa: E402
 from app import prompt, stall  # noqa: E402
 from app.context_manager import compute_identity  # noqa: E402
+from pathlib import Path  # noqa: E402
+ROOT = Path(__file__).resolve().parent.parent
+# --- app.js split helper: concatenate all split files for string-presence checks ---
+_APP_JS_SPLIT_FILES = ['app-core.js', 'app-mcp.js', 'app-chat.js', 'app-tools.js', 'app-workspace.js', 'app-tasks.js', 'app-voice.js']
+def _read_app_js():
+    """Read all app-*.js split files and return concatenated content."""
+    parts = []
+    for _f in _APP_JS_SPLIT_FILES:
+        _p = ROOT / "static" / _f
+        if _p.exists():
+            parts.append(_p.read_text(encoding="utf-8"))
+    return "\n".join(parts)
 
 FAILED = 0
 
@@ -195,7 +207,7 @@ cfg = stall.resolve_config({"stall_threshold": 999, "stall_extension_rounds": -1
 check("脏配置被钳制到合法范围",
       cfg["threshold"] == 20 and cfg["extension_rounds"] == 0
       and cfg["enabled"] is False, cfg)
-js = open("static/app.js", encoding="utf-8").read()
+js = _read_app_js()
 check("前端父循环登记两个新 SSE 事件",
       'obj.type === "stall_warning"' in js and 'obj.type === "budget_extended"' in js)
 check("子任务事件路由（TASK_EVENT_TYPES / handleTaskChunk）含新类型",

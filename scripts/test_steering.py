@@ -20,6 +20,17 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+# --- app.js split helper: concatenate all split files for string-presence checks ---
+_APP_JS_SPLIT_FILES = ['app-core.js', 'app-mcp.js', 'app-chat.js', 'app-tools.js', 'app-workspace.js', 'app-tasks.js', 'app-voice.js']
+def _read_app_js():
+    """Read all app-*.js split files and return concatenated content."""
+    parts = []
+    for _f in _APP_JS_SPLIT_FILES:
+        _p = ROOT / "static" / _f
+        if _p.exists():
+            parts.append(_p.read_text(encoding="utf-8"))
+    return "\n".join(parts)
+
 sys.path.insert(0, str(ROOT))
 
 from app import config as C  # noqa: E402
@@ -206,11 +217,11 @@ check("agent_loop 只在轮首 drain",
 check("子任务不继承 steering",
       src("app/agent_loop.py").count("steering=steer_box") == 0)
 check("前端 busy 时改走 /api/steer",
-      "await sendSteering(" in src("static/app.js")
-      and 'fetch("/api/steer"' in src("static/app.js"))
+      "await sendSteering(" in _read_app_js()
+      and 'fetch("/api/steer"' in _read_app_js())
 check("前端不把 steer 塞进本地 messages",
-      "steerPending" in src("static/app.js")
-      and "messages.push" not in src("static/app.js").split(
+      "steerPending" in _read_app_js()
+      and "messages.push" not in _read_app_js().split(
           "async function sendSteering")[1].split("async function send()")[0])
 check("config reload 同步 steering 段",
       "STEERING_CONFIG.clear(); STEERING_CONFIG.update(new_steering)"
@@ -280,7 +291,7 @@ loop_box = S.SteeringMailbox("loop-aid")
 
 
 def fake_stream(model, kwargs, *, sse, stop_event=None, reasoning_budget=None,
-                force_disable_thinking=False):
+                force_disable_thinking=False, disable_thinking_override=None):
     # 记录「真正发给模型」的 messages 快照（后续 work 会继续 append）
     calls.append([dict(m) for m in kwargs["messages"]])
     if len(calls) == 1:

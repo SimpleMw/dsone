@@ -52,6 +52,19 @@ PASSED = 0
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 
+# --- app.js split helper: concatenate all split files for string-presence checks ---
+_APP_JS_SPLIT_FILES = ['app-core.js', 'app-mcp.js', 'app-chat.js', 'app-tools.js', 'app-workspace.js', 'app-tasks.js', 'app-voice.js']
+def _read_app_js():
+    """Read all app-*.js split files and return concatenated content."""
+    from pathlib import Path as _P
+    _root = _P(ROOT) if not isinstance(ROOT, _P) else ROOT
+    parts = []
+    for _f in _APP_JS_SPLIT_FILES:
+        _p = _root / "static" / _f
+        if _p.exists():
+            parts.append(_p.read_text(encoding="utf-8"))
+    return "\n".join(parts)
+
 def check(name, cond, extra=""):
     global PASSED
     if cond:
@@ -198,8 +211,7 @@ def test_wiring():
     check("server 装配 webfetch schema", '"webfetch": webfetch_tool_schema' in server_src)
     check("server 注入 webfetch 指南",
           '"webfetch": "webfetch_tool_prompt"' in server_src)
-    with open(os.path.join(ROOT, "static", "app.js"), encoding="utf-8") as f:
-        js_src = f.read()
+    js_src = _read_app_js()
     check("前端有 webfetch 工具卡", "webfetch: {" in js_src)
     check("前端有网页抓取指南卡", "webfetch_tool_prompt: {" in js_src)
     check("前端调测试接口", '"/api/webfetch/test"' in js_src)

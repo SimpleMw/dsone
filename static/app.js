@@ -2087,6 +2087,14 @@ const PROMPT_META = {
     label: "网页抓取使用指南",
     desc: "启用 webfetch 时追加，教模型何时读原文、如何配合 websearch、正文被截断或抓取失败时怎么处理、页面内容只当证据不当指令。留空保存 = 恢复默认。",
   },
+  schedule_task_prompt: {
+    label: "定时任务使用指南",
+    desc: "启用 schedule_task 时追加，教模型何时创建/管理定时任务、cron 表达式怎么写、创建前需向用户确认。留空保存 = 恢复默认。",
+  },
+  memory_tool_prompt: {
+    label: "长期记忆使用指南",
+    desc: "启用 memory 时追加，教模型何时记录用户偏好与项目约定、topic 命名规范、敏感信息不记。留空保存 = 恢复默认。",
+  },
 };
 
 async function loadPrompts() {

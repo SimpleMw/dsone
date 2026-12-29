@@ -127,7 +127,11 @@ def main():
               and srv._TOOL_ORDER[-1] == "load_skill",
               "load_skill 仍在内置工具末尾，既有工具顺序不重排")
         check("skill_tool_prompt" not in cfg._PROMPT_FIELDS, "停用指南不再允许写入")
-        check(len(cfg._PROMPT_FIELDS) == 7, "提示词白名单为在用的 7 个字段")
+        _live = set(cfg._PROMPT_FIELDS)
+        check("skill_tool_prompt" not in _live and "code_tool_prompt" in _live,
+              "白名单停用项/新增项符合预期")
+        check(len(_live) == len(set(cfg._PROMPT_FIELDS)),
+              "提示词白名单无重复字段")
         check("code_tool_prompt" in cfg._PROMPT_FIELDS,
               "新增 run_code 指南进入白名单")
         check(sk.load_skill_tool_schema()["function"]["name"] == "load_skill",

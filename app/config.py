@@ -49,7 +49,7 @@ PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 # 前端页面文件
 INDEX_HTML = os.path.join(PROJECT_ROOT, "static", "index.html")
 
-# 静态资源目录（styles.css / app.js 等拆分的前端文件，仍全部本地、无 CDN 依赖）
+# 静态资源目录（styles.css + app-*.js 拆分的前端文件，仍全部本地、无 CDN 依赖）
 STATIC_DIR = os.path.join(PROJECT_ROOT, "static")
 
 # 工作空间内的数据目录名：任何工作空间文件夹内都会创建这个隐藏目录，
@@ -116,6 +116,12 @@ _DEFAULT_MODEL: dict[str, Any] = {
     # 因此改动不会打废 KV 前缀缓存。0 / 负数 = 不启用（回到旧行为）；
     # 服务端不认该字段时 llm._create_with_fallback 会自动去掉重试。
     "reasoning_budget_tokens": 3072,
+    # 单次 LLM 请求的 HTTP 超时（秒）。openai SDK 默认 read=600s，配合它自己的
+    # max_retries=2，最坏情况一次 call_llm 能挂住十几分钟——前端早已断开、
+    # 会话线程仍占着。收紧到 180s：本机 llama-server 正常单轮生成远快于此，
+    # 真超时说明服务端卡死，早失败比让 agent 循环干等有意义。
+    # 注意：不进 compute_identity 指纹（纯传输层参数，不影响 KV 前缀）。
+    "llm_timeout_seconds": 180,
 }
 
 # 上下文管理策略默认配置（详见 app/context_manager.py）
@@ -191,13 +197,13 @@ _DEFAULT_TOOLS: dict[str, Any] = {
         "env_mode": "filtered",         # inherit / filtered / minimal
         "env_allow": [],                # env_mode 下额外保留的变量名
         "env_deny": [],                 # 额外剔除的变量名（支持 XXX* 前缀）
-        "max_rounds": 8,                # 单次请求的轮数保险丝；有进展时可按下面规则自动续期
+        "max_rounds": 60,               # 单次请求的轮数保险丝；有进展时可按下面规则自动续期
         # 停滞检测（2026-11-19）：把「卡住换方式」从「总轮数上限」里拆出来。
         # 纯服务端参数，不进 L0 / L3 / tools schema / compute_identity。
         "stall_enabled": True,            # 关掉即回到旧的纯倒计时行为
         "stall_threshold": 3,             # 连续 N 轮无进展 → 回喂换策略引导
-        "stall_extension_rounds": 8,      # 预算将尽且有进展时每次追加的轮数（0 = 不续期）
-        "stall_max_extensions": 2,        # 最多续期几次
+        "stall_extension_rounds": 20,     # 预算将尽且有进展时每次追加的轮数（0 = 不续期）
+        "stall_max_extensions": 10,       # 最多续期几次
         "stall_hard_block_repeat": True,  # 仍打转时拦下与上一轮完全相同的命令
         # 可选：启动期平台剖面 / 兼容桥接的内部兜底路径；留空 = 自动探测。
         # 这三个字段不在设置面板暴露输入框，需要指定时直接编辑 config.json；
@@ -827,11 +833,11 @@ _TOOL_FIELD_SCHEMA: dict[str, dict[str, tuple[str, tuple[int, int] | tuple[str, 
         "env_mode": ("enum", ("inherit", "filtered", "minimal")),
         "env_allow": ("list_str", None),
         "env_deny": ("list_str", None),
-        "max_rounds": ("int", (1, 100)),
+        "max_rounds": ("int", (1, 500)),
         "stall_enabled": ("bool", None),
         "stall_threshold": ("int", (1, 20)),
-        "stall_extension_rounds": ("int", (0, 32)),
-        "stall_max_extensions": ("int", (0, 8)),
+        "stall_extension_rounds": ("int", (0, 100)),
+        "stall_max_extensions": ("int", (0, 30)),
         "stall_hard_block_repeat": ("bool", None),
         "bash_path": ("str", None),
         "powershell_path": ("str", None),
@@ -1207,6 +1213,7 @@ _PROMPT_FIELDS: tuple[str, ...] = (
     "system_prompt", "bash_tool_prompt", "code_tool_prompt",
     "run_tasks_prompt", "orchestrate_prompt",
     "websearch_tool_prompt", "webfetch_tool_prompt",
+    "schedule_task_prompt", "memory_tool_prompt",
 )
 
 

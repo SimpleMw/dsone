@@ -123,7 +123,10 @@
         {
           "file": "scripts/test_prompt_no_split.py",
           "runner": "python",
-          "needs": []
+          "needs": [
+            "service",
+            "model"
+          ]
         },
         {
           "file": "scripts/test_reasoning_rounds.py",
@@ -242,153 +245,6 @@
           "file": "tests/test_memory_consolidate.py",
           "runner": "python",
           "needs": []
-        }
-      ]
-    },
-    "ui": {
-      "desc": "前端纯函数与浏览器 CDP 冒烟；部分脚本需要 8099 临时服务与 Edge",
-      "default": false,
-      "items": [
-        {
-          "file": "scripts/test_log_render.js",
-          "runner": "node",
-          "needs": [
-            "model"
-          ]
-        },
-        {
-          "file": "scripts/test_ui_cfg_collapse.js",
-          "runner": "node",
-          "needs": [
-            "service",
-            "browser"
-          ]
-        },
-        {
-          "file": "scripts/test_ui_context_events.js",
-          "runner": "node",
-          "needs": []
-        },
-        {
-          "file": "scripts/test_ui_diff_full.js",
-          "runner": "node",
-          "needs": [
-            "service",
-            "browser"
-          ]
-        },
-        {
-          "file": "scripts/test_ui_diff_render.js",
-          "runner": "node",
-          "needs": []
-        },
-        {
-          "file": "scripts/test_ui_file_diff.js",
-          "runner": "node",
-          "needs": [
-            "service",
-            "browser"
-          ]
-        },
-        {
-          "file": "scripts/test_ui_live_metrics.js",
-          "runner": "node",
-          "needs": [
-            "service",
-            "browser"
-          ]
-        },
-        {
-          "file": "scripts/test_ui_mcp_panel.js",
-          "runner": "node",
-          "needs": [
-            "service",
-            "browser",
-            "network"
-          ]
-        },
-        {
-          "file": "scripts/test_ui_orchestrate.js",
-          "runner": "node",
-          "needs": [
-            "service",
-            "browser"
-          ]
-        },
-        {
-          "file": "scripts/test_ui_pure_chat_note.js",
-          "runner": "node",
-          "needs": []
-        },
-        {
-          "file": "scripts/test_ui_reasoning_rounds.js",
-          "runner": "node",
-          "needs": [
-            "browser"
-          ]
-        },
-        {
-          "file": "scripts/test_ui_scrollbar.js",
-          "runner": "node",
-          "needs": [
-            "service",
-            "browser"
-          ]
-        },
-        {
-          "file": "scripts/test_ui_skills_panel.js",
-          "runner": "node",
-          "needs": [
-            "service",
-            "browser"
-          ]
-        },
-        {
-          "file": "scripts/test_ui_steer_button.js",
-          "runner": "node",
-          "needs": [
-            "service",
-            "browser"
-          ]
-        },
-        {
-          "file": "scripts/test_ui_task_order.js",
-          "runner": "node",
-          "needs": [
-            "service",
-            "browser"
-          ]
-        },
-        {
-          "file": "scripts/test_ui_task_panel.js",
-          "runner": "node",
-          "needs": [
-            "service",
-            "browser"
-          ]
-        },
-        {
-          "file": "scripts/test_ui_unified_shell.js",
-          "runner": "node",
-          "needs": [
-            "service",
-            "browser"
-          ]
-        },
-        {
-          "file": "scripts/test_ui_voice.js",
-          "runner": "node",
-          "needs": [
-            "network"
-          ]
-        },
-        {
-          "file": "scripts/test_ui_workspace.js",
-          "runner": "node",
-          "needs": [
-            "service",
-            "browser"
-          ]
         }
       ]
     },

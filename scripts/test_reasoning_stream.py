@@ -31,6 +31,16 @@ sys.path.insert(0, str(ROOT))
 from app import agent_loop as AL  # noqa: E402
 from app import llm as L  # noqa: E402
 from app.context_manager import compute_identity  # noqa: E402
+# --- app.js split helper: concatenate all split files for string-presence checks ---
+_APP_JS_SPLIT_FILES = ['app-core.js', 'app-mcp.js', 'app-chat.js', 'app-tools.js', 'app-workspace.js', 'app-tasks.js', 'app-voice.js']
+def _read_app_js():
+    """Read all app-*.js split files and return concatenated content."""
+    parts = []
+    for _f in _APP_JS_SPLIT_FILES:
+        _p = ROOT / "static" / _f
+        if _p.exists():
+            parts.append(_p.read_text(encoding="utf-8"))
+    return "\n".join(parts)
 
 PASS = 0
 FAIL = 0
@@ -275,7 +285,7 @@ def test_chat_stream():
 def test_wiring():
     srv = server_code()
     al = src("app/agent_loop.py")
-    js = src("static/app.js")
+    js = _read_app_js()
     check("/api/tasks 转发 reasoning",
           '"type": "reasoning", "task_index": idx' in srv)
     check("摘要两处强制关 thinking",

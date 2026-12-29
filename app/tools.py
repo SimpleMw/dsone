@@ -63,6 +63,7 @@ from .config import TOOLS_CONFIG
 # permissions.py 不反向 import tools，避免循环依赖。
 from . import permissions as perms
 from . import bash_sandbox as sandbox
+from . import diag  # noqa: E402  诊断日志（吞异常留痕）
 
 # Windows 作业对象（Job Object）相关：把一条命令及其全部后代进程归入同一作业，
 # 无论子进程是否被 &/nohup 脱离父 shell，TerminateJobObject 都能一次性杀掉，且
@@ -354,8 +355,8 @@ def run_bash(
         def collect_output() -> tuple[str, str]:
             try:
                 proc.wait(timeout=5)
-            except Exception:  # noqa: BLE001
-                pass
+            except Exception as e:
+                diag.warn_exc("tools", "等待 bash 子进程退出超时/失败", e)
             return (_decode(_read_file_bytes(out_path)),
                     _decode(_read_file_bytes(err_path)))
 
@@ -391,7 +392,8 @@ def run_bash(
                 last_live = now
                 try:
                     push_live()
-                except Exception:  # noqa: BLE001  推送异常不影响命令执行
+                except Exception as e:  # noqa: BLE001
+                    diag.warn_exc("tools", "推送实时输出失败，降级关闭", e)
                     live_enabled = False
             elapsed = now - started
             if elapsed >= timeout:
@@ -410,15 +412,16 @@ def run_bash(
                 last_tick = elapsed
                 try:
                     on_progress(elapsed)
-                except Exception:
-                    on_progress = None  # 回调异常不再重试
+                except Exception as e:
+                    diag.debug("tools", "on_progress 回调异常，后续不再调用: %s", e)
+                    on_progress = None
             time.sleep(_POLL_INTERVAL)
         out, err = collect_output()
         if live_enabled:
             try:
                 push_live()
-            except Exception:  # noqa: BLE001
-                pass
+            except Exception as e:  # noqa: BLE001
+                diag.warn_exc("tools", "推送工具实时输出失败", e)
     except Exception as e:  # noqa: BLE001
         base["error"] = f"命令执行失败：{e}"
         base["stderr"] = base["error"]
@@ -494,7 +497,8 @@ def _read_pipe(pipe) -> str:
         return ""
     try:
         return _decode(pipe.read() or b"")
-    except Exception:
+    except Exception as e:
+        diag.warn_exc("tools", "读取管道输出失败", e)
         return ""
 
 
@@ -1366,8 +1370,8 @@ def run_websearch(
         if on_progress:
             try:
                 on_progress(time.monotonic() - started)
-            except Exception:  # noqa: BLE001
-                pass
+            except Exception as e:  # noqa: BLE001
+                diag.debug("tools", "on_progress 回调异常: %s", e)
         hits, err = _search_once(p, query, cfg, timeout, max_results)
         if hits:
             note = ""
@@ -1548,8 +1552,8 @@ def _html_to_text(html: str, base_url: str = "") -> str:
     try:
         parser.feed(html)
         parser.close()
-    except Exception:  # noqa: BLE001  页面结构畸形时也要尽量给出已解析的部分
-        pass
+    except Exception as e:  # noqa: BLE001
+        diag.warn_exc("tools", "HTML 解析器关闭异常（结果可能不完整）", e)
     return parser.result()
 
 
@@ -2700,8 +2704,8 @@ def run_memory(args: dict, cfg: dict) -> dict:
                 vs = VectorStore()
                 for l in dropped:
                     vs.delete(_memory_entry_id(topic, l))
-            except Exception:
-                pass
+            except Exception as e:
+                diag.warn_exc("memory", "记忆向量同步失败（删除已落盘条目）", e)
         # 向量层：新行 embed 入库（未就绪则跳过，不报错）
         try:
             from . import embedding
@@ -2711,8 +2715,8 @@ def run_memory(args: dict, cfg: dict) -> dict:
                 qv = embedding.embed([new_line])[0]
                 vectorstore.get_store().upsert(
                     _memory_entry_id(topic, new_line), topic, new_line, qv)
-        except Exception:
-            pass
+        except Exception as e:
+            diag.warn_exc("memory", "记忆向量写入失败（文本已落盘，向量检索会漏）", e)
         # L1 索引：tags 合并进元数据，刷新 index.md
         if tags:
             meta = _load_index_meta()
@@ -2769,8 +2773,8 @@ def run_memory(args: dict, cfg: dict) -> dict:
             for l in removed:
                 vs.delete(_memory_entry_id(topic, l))
             vdeleted = len(removed)
-        except Exception:
-            pass
+        except Exception as e:
+            diag.warn_exc("memory", "记忆向量删除失败（文本已落盘）", e)
         _generate_index()
         return {"ok": True, "removed": len(removed), "vec_deleted": vdeleted,
                 "lines": [l[:120] for l in removed]}

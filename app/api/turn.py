@@ -22,6 +22,7 @@ from ..agent_loop import run_agent_loop
 from ..agent_loop import TASK_MAX_CONTINUE
 from .. import memory_prefetch as _mp
 from ..tools import _TOOL_ORDER
+from .. import diag  # noqa: E402  诊断日志（吞异常留痕）
 
 # 语音模式（豆包式）L3 提示词：简短口语化、不输出代码/表格
 VOICE_MODE_PROMPT = (
@@ -91,7 +92,8 @@ def load_summary_state(folder: str) -> dict:
         with open(_summary_state_path(folder), encoding="utf-8") as f:
             data = json.load(f)
         return data if isinstance(data, dict) else {}
-    except Exception:  # noqa: BLE001
+    except Exception as e:
+        diag.warn_exc("turn", "解析请求体失败", e)
         return {}
 
 
@@ -106,8 +108,8 @@ def save_summary_state(folder: str, state: dict) -> None:
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump(payload, f, ensure_ascii=False, indent=2)
         os.replace(tmp, path)
-    except Exception:  # noqa: BLE001
-        pass
+    except Exception as e:
+        diag.warn_exc("turn", "原子写文件失败", e)
 
 
 def discard_summary_state(folder: str) -> None:
@@ -343,8 +345,8 @@ def run_turn(h: "Handler", turn: dict) -> None:
                         "events": list(obj.get("events") or [])[-200:],
                     },
                 })
-            except Exception:  # noqa: BLE001  回放数据落盘失败不阻断回合
-                pass
+            except Exception as e:  # noqa: BLE001
+                diag.warn_exc("turn", "回放数据落盘失败", e)
         if _ev_type == "done":
             # 结束状态落盘：truncated / finish_reason 以前只走 SSE 事件，
             # 刷新回放时 end_reason 仍是 completed，复盘查不出哪一轮被
@@ -374,8 +376,8 @@ def run_turn(h: "Handler", turn: dict) -> None:
                     "".join(assistant_parts),
                     session_url=_session_url(str(pmeta.get("path") if pmeta else folder),
                                             str(cur_session.get("id") or "")))
-            except Exception:  # noqa: BLE001  推送旁路不影响主流程
-                pass
+            except Exception as e:  # noqa: BLE001
+                diag.warn_exc("turn", "推送旁路失败", e)
         with chat_sse_lock:
             seq_counter[0] += 1
             _sse_put(obj)
@@ -849,8 +851,8 @@ def run_turn(h: "Handler", turn: dict) -> None:
                     session_url=_session_url(
                         str(pmeta.get("path") if pmeta else folder), sid),
                     timeout_seconds=approval_timeout)
-            except Exception:  # noqa: BLE001  推送失败不影响审批等待
-                pass
+            except Exception as e:  # noqa: BLE001
+                diag.warn_exc("turn", "推送审批卡片失败", e)
 
         if not turn.get("viewers"):
             # 无观看者（浏览器关着/未打开）：立即推，不再重复推。
@@ -1224,8 +1226,8 @@ def run_turn(h: "Handler", turn: dict) -> None:
             full, _ = tool_hist.decay_old_tool_results(full, cfg=disk_cfg)
         try:
             save_context(folder, full)
-        except Exception:
-            pass
+        except Exception as e:
+            diag.warn_exc("turn", "回合收尾落盘上下文失败（下一轮历史可能变短）", e)
         # 痕迹兜底：循环未正常结束（异常路径）时也写入已收集的部分
         if tool_trace or reasoning_buf:
             save_agent_history(folder, assistant_id, {

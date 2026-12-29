@@ -141,7 +141,7 @@ class _Embedder:
                     raise IOError(f"大小不符: {tmp.stat().st_size} != {expect}")
                 os.replace(tmp, fp)
             except Exception as e:
-                print(f"[embedding] 下载失败 {name}: {e}", flush=True)
+                diag.warn_exc("embedding", f"下载模型 {name} 失败", e)
                 return False
         return True
 
@@ -166,7 +166,7 @@ class _Embedder:
             self._ready = True
             print(f"[embedding] 就绪（输入: {self._input_names}）", flush=True)
         except Exception as e:
-            print(f"[embedding] 加载失败，保持 NotReady: {e}", flush=True)
+            diag.warn_exc("embedding", "模型加载失败，保持 NotReady", e)
             self._ready = False
 
     def is_ready(self) -> bool:
