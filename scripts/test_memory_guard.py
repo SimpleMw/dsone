@@ -57,14 +57,15 @@ check("预算内 guard 为 False", resolve(10000)[2], False)
 check("阈值前一刻仍不干预", resolve(21999)[0], "passthrough")
 
 print("== 两道阈值取小值，强制冻结摘要 ==")
-check("22000 token（绝对上限）触发 summary", resolve(22000)[0], "summary")
-check("安全阀 guard 为 True", resolve(22000)[2], True)
-ok("理由说明内存原因", "内存" in resolve(22000)[1])
+check("80000 token（绝对上限）触发 summary",
+      resolve(80000, profile={**LOCAL, "max_context": 262144})[0], "summary")
+check("安全阀 guard 为 True", resolve(80000, profile={**LOCAL, "max_context": 262144})[2], True)
+ok("理由说明内存原因", "内存" in resolve(80000, profile={**LOCAL, "max_context": 262144})[1])
 check("事故实测 38932 token 会触发", resolve(38932)[0], "summary")
 check("小窗口按比例更早触发",
       resolve(4000, profile={**LOCAL, "max_context": 10000})[0], "summary")
 check("超大窗口仍受绝对上限约束",
-      resolve(50000, profile={**LOCAL, "max_context": 262144})[0], "summary")
+      resolve(80000, profile={**LOCAL, "max_context": 262144})[0], "summary")
 check("用户显式 summary 不受影响", resolve(10000, cfg={"strategy": "summary"})[0], "summary")
 for strat in ("passthrough", "summary"):
     check(f"{strat} 同样受安全阀覆盖",
@@ -105,7 +106,7 @@ check("云端落盘缓存不受本机内存阀约束",
 check("探测失败（无 max_context）不误触发",
       resolve(38932, profile={"backend": "unknown"})[0], "passthrough")
 check("模块常量：窗口比例", cache_profile.MEMORY_GUARD_RATIO, 0.35)
-check("模块常量：绝对上限", cache_profile.MEMORY_GUARD_TOKENS, 22000)
+check("模块常量：绝对上限", cache_profile.MEMORY_GUARD_TOKENS, 80000)
 
 print("== 单一压缩阈值 compression_threshold ==")
 check("阈值 10000：10000 token 触发 summary",
@@ -117,17 +118,17 @@ check("阈值 10000：guard 为 True",
 check("阈值 10000：9999 token 不触发",
       resolve(9999, cfg={"strategy": "passthrough", "compression_threshold": 10000})[0],
       "passthrough")
-check("阈值 0：22000 token 不触发安全阀（只受硬上限约束）",
-      resolve(22000, cfg={"strategy": "passthrough", "compression_threshold": 0})[0],
+check("阈值 0：30000 token 不触发安全阀（只受硬上限约束）",
+      resolve(30000, cfg={"strategy": "passthrough", "compression_threshold": 0})[0],
       "passthrough")
 check("阈值 0：guard 为 False",
-      resolve(22000, cfg={"strategy": "passthrough", "compression_threshold": 0})[2],
+      resolve(30000, cfg={"strategy": "passthrough", "compression_threshold": 0})[2],
       False)
 check("阈值 0：硬上限仍生效",
       resolve(66000, cfg={"strategy": "passthrough", "compression_threshold": 0})[0],
       "truncate")
-check("未配 compression_threshold 回退默认 22000",
-      resolve(22000)[0], "summary")
+check("未配 compression_threshold 回退默认 80000（50000 触发）",
+      resolve(50000)[0], "summary")
 check("阈值 10000 + 显式 truncate：按用户方式压缩",
       resolve(10000, cfg={"strategy": "truncate", "compression_threshold": 10000})[0],
       "truncate")
@@ -145,11 +146,12 @@ check("非法阈值回退默认口径",
 print("== 端到端：完整历史被安全阀拦下 ==")
 msgs = [{"id": "sys", "role": "system", "content": "SYS"}] + [
     {"id": f"m{i}", "role": "user", "content": "这是一段用于测试上下文长度的历史内容" * 3}
-    for i in range(700)
+    for i in range(1500)
 ]
 # 用真实量级的窗口；太小会先撞上硬上限 truncate 而非安全阀 summary。
+# 1500 条消息估算约 8.7 万 token，窗口须明显大于安全阀阈值才走 summary 分支。
 real_window = {"backend": "llama.cpp", "match_mode": "slot_prefix",
-               "scope": "slot", "max_context": 65535}
+               "scope": "slot", "max_context": 262144}
 called = []
 
 

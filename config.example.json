@@ -7,16 +7,16 @@
     "reasoning_budget_tokens": 3072
   },
   "context": {
-    "compression_threshold": 22000,
+    "compression_threshold": 80000,
     "truncate": {
       "max_history_turns": 40,
-      "max_history_tokens": 16000,
+      "max_history_tokens": 60000,
       "reserve_response_tokens": 2048,
       "keep_head_turns": 4
     },
     "summary": {
       "trigger_turns": 30,
-      "trigger_tokens": 8000,
+      "trigger_tokens": 30000,
       "keep_recent_turns": 20,
       "summary_prompt": "请阅读下面的对话记录，用一段简洁、信息密度高的中文摘要提炼其中的关键事实、用户偏好、已完成的任务与待办事项，并保留对后续对话有用的细节；忽略寒暄与冗余内容。只输出摘要正文，不要加任何前缀或解释。",
       "summary_role": "system",

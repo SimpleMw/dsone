@@ -50,7 +50,7 @@ _TIMEOUT = 1.2  # 单个探测请求的超时（秒）；宁可降级也不能�
 # 可在 context_config 里传 memory_guard_ratio=0 关闭，或用
 # memory_guard_ratio / memory_guard_tokens 自定义两道阈值。
 MEMORY_GUARD_RATIO = 0.35
-MEMORY_GUARD_TOKENS = 22000
+MEMORY_GUARD_TOKENS = 80000
 
 
 def _root_of(api_base: str) -> str:

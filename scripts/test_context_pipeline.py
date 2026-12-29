@@ -347,7 +347,7 @@ check("compression_threshold + 显式 truncate 按用户方式压缩",
       (i_ctt["strategy"], i_ctt["guard"]), ("truncate", True))
 
 # 配置层（用内置默认值，不依赖 config.json 实际内容）
-check("默认压缩阈值", _DEFAULT_CONTEXT.get("compression_threshold"), 22000)
+check("默认压缩阈值", _DEFAULT_CONTEXT.get("compression_threshold"), 80000)
 check("默认策略", _DEFAULT_CONTEXT.get("strategy"), "passthrough")
 ok("默认 keep_head_turns", _DEFAULT_CONTEXT["truncate"].get("keep_head_turns") == 4)
 ok("cache_profile 覆盖段可读", isinstance(get_cache_profile_config(), dict))

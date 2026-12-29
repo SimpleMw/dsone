@@ -129,16 +129,16 @@ _DEFAULT_CONTEXT: dict[str, Any] = {
     # 单一压缩阈值（token 数，原「内存安全阀」阈值）：历史达到该值即触发
     # 压缩（方式由 strategy 决定），避免本机 KV 历史缓存撑爆内存。
     # 0 = 不限制，只保留后端窗口硬上限保护。
-    "compression_threshold": 22000,
+    "compression_threshold": 80000,
     "truncate": {
         "max_history_turns": 40,        # 历史条数最大值（非 system 消息），0 表示不限
-        "max_history_tokens": 16000,    # 历史 token 最大值，0 表示不限
+        "max_history_tokens": 60000,    # 历史 token 最大值，0 表示不限
         "reserve_response_tokens": 2048,  # 为模型回复预留的 token 预算
         "keep_head_turns": 4,          # L0 之后固定保留的最早消息条数（稳定锚）
     },
     "summary": {
         "trigger_turns": 30,            # 近期消息超过该条数则生成新分叉
-        "trigger_tokens": 8000,         # 或近期 token 超过该值则生成新分叉
+        "trigger_tokens": 30000,         # 或近期 token 超过该值则生成新分叉
         "keep_recent_turns": 20,        # 分叉时保留最近 N 条不压缩
         "summary_prompt": (
             "请阅读下面的对话记录，用一段简洁、信息密度高的中文摘要提炼其中的关键事实、"

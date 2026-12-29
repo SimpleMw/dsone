@@ -138,16 +138,16 @@ DEFAULT_CONTEXT_CONFIG: dict[str, Any] = {
     "strategy": "passthrough",
     # 单一压缩阈值（token 数，原「内存安全阀」阈值）：历史达到该值即触发
     # 压缩（方式由 strategy 决定）。0 = 不限制，只保留后端窗口硬上限保护。
-    "compression_threshold": 22000,
+    "compression_threshold": 80000,
     "truncate": {
         "max_history_turns": 40,
-        "max_history_tokens": 16000,
+        "max_history_tokens": 60000,
         "reserve_response_tokens": 2048,
         "keep_head_turns": 4,      # L0 之后固定保留的最早消息条数（稳定锚）
     },
     "summary": {
         "trigger_turns": 30,
-        "trigger_tokens": 8000,
+        "trigger_tokens": 30000,
         "keep_recent_turns": 20,
         "summary_prompt": (
             "请阅读下面的对话记录，用一段简洁、信息密度高的中文摘要提炼其中的关键事实、"
