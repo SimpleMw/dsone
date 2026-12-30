@@ -185,6 +185,37 @@ check("stall_enabled=false tool 结果无任何 stall 字段",
           for r in model_results(calls4) + results(ev4)))
 check("stall_enabled=false 模型调用次数与旧版一致", len(calls4) == 4, len(calls4))
 
+# ---------------- 4.5 连续无文件改动引导 ----------------
+# 只读探索（每轮不同命令、成功、无文件改动）→ streak 被 sig 变化清零，
+# 但 no_change_rounds 独立递增；达到阈值后注入 no_change_hint。
+read_ok = lambda cmd, n: {  # noqa: E731
+    "ok": True, "exit_code": 0, "stdout": f"read-{cmd}", "stderr": "", "env": "posix"}
+cmds_read = [f"cat file{i}.txt" for i in range(6)]
+ev_nc, calls_nc, exec_nc, _ = run_case(
+    max_rounds=8, bash_cfg={}, commands=cmds_read, result_fn=read_ok, tail="调研完成")
+mres_nc = model_results(calls_nc)
+check("只读探索不触发 stall_warning（streak 被 sig 变化清零）",
+      not any(e.get("type") == "stall_warning" for e in ev_nc))
+check("只读探索达到阈值后注入 no_change_hint",
+      any("只读探索提醒" in str(r.get("no_change_hint") or "") for r in mres_nc),
+      [list(r.keys()) for r in mres_nc[:3]])
+check("no_change_hint 不覆盖原有 hint",
+      all(r.get("hint") != "只读探索提醒" for r in mres_nc))
+# 阈值可调：no_change_threshold=2 时更早触发
+ev_nc2, calls_nc2, _, _ = run_case(
+    max_rounds=6, bash_cfg={"stall_no_change_threshold": 2},
+    commands=cmds_read[:5], result_fn=read_ok, tail="完成")
+mres_nc2 = model_results(calls_nc2)
+check("no_change_threshold=2 时第 2 轮即注入引导",
+      any("只读探索提醒" in str(r.get("no_change_hint") or "") for r in mres_nc2),
+      [r.get("no_change_hint") for r in mres_nc2])
+# 关掉总开关 → 无 no_change 字段
+ev_nc3, calls_nc3, _, _ = run_case(
+    max_rounds=6, bash_cfg={"stall_enabled": False},
+    commands=cmds_read[:5], result_fn=read_ok, tail="完成")
+check("stall_enabled=false 无 no_change_hint",
+      all("no_change_hint" not in r for r in model_results(calls_nc3)))
+
 # ---------------- 5. 纯函数与铁律 ----------------
 check("命令归一化抹掉时间戳",
       stall.command_key("echo 2026-11-19_14-22-52")

@@ -22,6 +22,7 @@ Agent 停滞检测与「进展驱动」预算（2026-11-19）。
     stall_extension_rounds     预算将尽且有进展时每次追加几轮（默认 8，0 = 关闭）
     stall_max_extensions       最多续期几次（默认 2）
     stall_hard_block_repeat    连续无进展更深时拦截与上一轮相同的命令
+    stall_no_change_threshold  连续 N 轮零文件改动（只读探索）→ 引导动手或给结论
 """
 from __future__ import annotations
 
@@ -35,6 +36,7 @@ DEFAULTS: dict[str, Any] = {
     "extension_rounds": 8,
     "max_extensions": 2,
     "hard_block_repeat": True,
+    "no_change_threshold": 4,
 }
 
 # 显式设定得很小的预算（单测 / 受限场景）不自动扩，保证 max_rounds=3 的
@@ -45,6 +47,7 @@ _RANGES = {
     "threshold": (1, 20),
     "extension_rounds": (0, 32),
     "max_extensions": (0, 8),
+    "no_change_threshold": (1, 20),
 }
 
 _TS_RE = re.compile(r"\d{4}-\d{2}-\d{2}[T _]\d{2}[:-]\d{2}[:-]\d{2}")
@@ -143,6 +146,7 @@ class StallTracker:
         self.cfg = resolve_config(cfg)
         self.streak = 0
         self.rounds = 0
+        self.no_change_rounds = 0
         self.last_keys: set[str] = set()
         self.last_success_sig = ""
 
@@ -160,6 +164,13 @@ class StallTracker:
             "禁止原样重试上一条命令；请换一类方案：改用 POSIX 写法、缩小路径或搜索范围、"
             "用 run_code 代替 shell、先读 stderr/error 定位根因，或信息不足时直接向用户说明并提问。"
             "若目标其实已达成，直接给出结论，不要再调用工具。"
+        )
+
+    def no_change_hint(self) -> str:
+        return (
+            f"【只读探索提醒】已连续 {self.no_change_rounds} 轮没有任何文件改动。"
+            "若只是在读取、搜索或查看，请尽快开始动手修改，或直接给出结论；"
+            "继续只读探索不会带来新进展。"
         )
 
     def observe(self, *, dispatch: list, results_by_id: dict,
@@ -188,6 +199,13 @@ class StallTracker:
         progress = (bool(changes) or bool(steered)
                     or (ok_any and sig != self.last_success_sig))
         self.streak = 0 if progress else self.streak + 1
+        # 「连续无文件改动」独立计数器：只读探索（grep/cat/sed 等）不产生
+        # changes，但 sig 变化会让 progress=True、streak 清零——旧口径下
+        # 纯读调研能无限续期却永远不动手。这里单独计数，不改 streak 口径。
+        if changes:
+            self.no_change_rounds = 0
+        else:
+            self.no_change_rounds += 1
         if ok_any:
             self.last_success_sig = sig
         repeated = [item[2] for item in dispatch
@@ -197,12 +215,17 @@ class StallTracker:
                     and command_key(item[2]) in self.last_keys]
         self.last_keys = keys
         warning = self.enabled and self.streak >= int(self.cfg["threshold"])
+        no_change = (self.enabled
+                     and self.no_change_rounds >= int(self.cfg["no_change_threshold"]))
         return {
             "progress": progress,
             "streak": self.streak,
             "warning": warning,
+            "no_change": no_change,
+            "no_change_rounds": self.no_change_rounds,
             "repeated": [str(c or "")[:120] for c in repeated[:3]],
             "hint": self.hint() if warning else "",
+            "no_change_hint": self.no_change_hint() if no_change else "",
         }
 
     def blocked_calls(self, dispatch: list) -> set[str]:

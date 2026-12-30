@@ -205,6 +205,7 @@ _DEFAULT_TOOLS: dict[str, Any] = {
         "stall_extension_rounds": 20,     # 预算将尽且有进展时每次追加的轮数（0 = 不续期）
         "stall_max_extensions": 10,       # 最多续期几次
         "stall_hard_block_repeat": True,  # 仍打转时拦下与上一轮完全相同的命令
+        "stall_no_change_threshold": 4,   # 连续 N 轮零文件改动 → 引导动手或给结论
         # 可选：启动期平台剖面 / 兼容桥接的内部兜底路径；留空 = 自动探测。
         # 这三个字段不在设置面板暴露输入框，需要指定时直接编辑 config.json；
         # Python / Java 等解释器统一在 tools.code.runtimes 里登记。
@@ -839,6 +840,7 @@ _TOOL_FIELD_SCHEMA: dict[str, dict[str, tuple[str, tuple[int, int] | tuple[str, 
         "stall_extension_rounds": ("int", (0, 100)),
         "stall_max_extensions": ("int", (0, 30)),
         "stall_hard_block_repeat": ("bool", None),
+        "stall_no_change_threshold": ("int", (1, 20)),
         "bash_path": ("str", None),
         "powershell_path": ("str", None),
         "python_path": ("str", None),

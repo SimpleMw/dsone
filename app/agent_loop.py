@@ -968,7 +968,8 @@ def run_agent_loop(
                                changes=changes, steered=steered_this_round)
                if stall_cfg["enabled"] else
                {"progress": False, "streak": 0, "warning": False,
-                "repeated": [], "hint": ""})
+                "no_change": False, "no_change_rounds": 0,
+                "repeated": [], "hint": "", "no_change_hint": ""})
         if obs["warning"]:
             warn_event = {"type": "stall_warning", "round": _round + 1,
                           "streak": obs["streak"], "repeated": obs["repeated"]}
@@ -982,6 +983,13 @@ def run_agent_loop(
                     r["stall_hint"] = obs["hint"]
                     if not r.get("hint"):
                         r["hint"] = obs["hint"]
+        # 连续无文件改动（只读探索）引导：与 stall_hint 同机制——只写进当轮
+        # tool 结果字段（新增 token，不动 L0 前缀），不改 streak / 续期 / 拦截。
+        if obs.get("no_change_hint"):
+            for r in results_by_id.values():
+                if isinstance(r, dict):
+                    r["no_change_hint"] = obs["no_change_hint"]
+
         # 有进展且预算将尽 → 先续期再算 rounds_left：否则模型在第 N 轮
         # 看到 0 会按提示词「接近 0 直接给结论」提前收尾，续期就白做了。
         # 续期门槛用「未触发停滞告警」而不是 streak == 0：纯读代码 / 纯搜索的轮次
