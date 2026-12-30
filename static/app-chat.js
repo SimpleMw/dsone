@@ -1494,12 +1494,17 @@ async function send() {
         // 语音对话模式（豆包式，仅 🎧 _voice.auto）：服务端强制关思考 + 工具收窄 + 简短口语化
         // 独立开关（自动发送 / 自动朗读）不触发 voice_mode，Agent 模式完整保留
         voice_mode: _voice.auto || undefined,
+        // 语音来源标记（⚡ 自动发送路径）：本轮消息来自语音识别时置位，
+        // 服务端注入同音纠错指引后由 send() 复位（一次性标记，不进指纹）
+        voice_from_voice: _voice.lastFromVoice || undefined,
         // MCP / Skills 各自的本会话独立开关：显式关掉时不挂对应工具（未设置 = 开）
         use_mcp: agentToolStates.mcp !== false,
         use_skills: agentToolStates.skills !== false,
       }),
       signal: controller.signal,
     });
+    // 语音来源标记是一次性的：请求体已组装，立即复位，避免污染下一次手动发送
+    _voice.lastFromVoice = false;
     try {
       // 服务重启自动重试：fetch 网络级失败（连接被拒/中断）且非用户主动停止时，
       // 按 3s/6s/12s… 退避重发（最多 5 次），期间状态行提示，用户无感。
@@ -2049,6 +2054,9 @@ function handleChunk(obj, bubble, acc) {
           const _inp = document.getElementById("input");
           if (_inp && !_voice.recording && tasks.size === 0 && !taskBusy) {
             _inp.value = _nxt;
+            // 排队出队的这条同样来自语音识别：补置一次性标记，否则排队消息
+            // 会丢掉同音纠错指引（入队时置的标记已被上一轮 send() 复位）
+            _voice.lastFromVoice = true;
             send();
           } else { _voice.autoQueue.unshift(_nxt); }
         }, 150);

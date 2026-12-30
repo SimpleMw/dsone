@@ -30,7 +30,18 @@ VOICE_MODE_PROMPT = (
     "1. 用简短口语化的中文回答，每次 1~3 句话，避免长段落、列表和分点；\n"
     "2. 不要输出代码块、表格或 Markdown 格式；\n"
     "3. 需要查证时直接调用工具，工具返回后用一句话简述结果；\n"
-    "4. 问题不适合语音（如需大段代码或详细文档）时，简短说明并提示用户切回文字模式。"
+    "4. 问题不适合语音（如需大段代码或详细文档）时，简短说明并提示用户切回文字模式；\n"
+    "5. 用户消息来自语音识别，可能存在同音错别字：先结合对话上下文自行纠正理解，"
+    "不要照错字字面执行；纠正后含义有重大歧义时，用一句话向用户确认。"
+)
+
+# 语音来源提示（⚡ 自动发送路径专用）：该路径不降级 Agent 模式（无 voice_mode），
+# 只补一条同音纠错指引——SenseVoice 对同音不同义的字/词偶发错识，
+# 让模型结合上下文自行纠正，而不是照错字字面执行。
+VOICE_ASR_NOTE = (
+    "【语音输入】本条用户消息来自语音识别，可能存在同音错别字："
+    "请结合对话上下文自行纠正理解，不要照错字字面执行；"
+    "纠正后含义有重大歧义时，先用一句话向用户确认。"
 )
 
 # 进行中的对话请求登记表：request_id -> threading.Event
@@ -551,6 +562,11 @@ def run_turn(h: "Handler", turn: dict) -> None:
     want_agent = bool(payload.get("use_tools"))
     # 语音模式（豆包式）：强制关思考 + 工具收窄到白名单 + 简短口语化提示
     voice_mode = bool(payload.get("voice_mode"))
+    # 语音来源标记（⚡ 自动发送路径：前端只发 voice_from_voice，不带 voice_mode，
+    # Agent 模式完整保留）：只注入同音纠错指引，不触发降级三件套。
+    # 注意：不进 compute_identity 指纹——该标记逐轮可变，进指纹会让语音会话
+    # 每轮 KV 全 miss；它只影响 L3 运行说明文本，与工具开关同级别处理。
+    voice_from_voice = bool(payload.get("voice_from_voice"))
     # 思考模式开关（前端「模型配置」勾选框，随请求携带）：None = 未携带，
     # 沿用全局 config 的 disable_thinking；True/False = 本轮显式覆盖。
     # 注意：该值在 compute_identity 指纹内，开关切换会让历史会话下一轮 KV 全 miss 一次。
@@ -989,6 +1005,8 @@ def run_turn(h: "Handler", turn: dict) -> None:
             runtime_blocks.append(guide.strip())
     if voice_mode:
         runtime_blocks.append(VOICE_MODE_PROMPT)
+    elif voice_from_voice:
+        runtime_blocks.append(VOICE_ASR_NOTE)
     if runtime_blocks:
         managed = append_runtime_context(
             managed, "\n\n".join(runtime_blocks), title=_runtime_header())
