@@ -36,6 +36,24 @@ function updateSessionUI() {
 // 归档会话不占常规列表；搜索命中归档会话时会自动展开，方便就地找回。
 const archivedOpen = new Set();
 
+// —— 会话批量删除模式：勾选框逐条选择，工作空间组头提供「全选 / 删除所选」 ——
+// 只存内存：刷新页面即退出批量模式，避免误删残留勾选。
+let batchMode = false;
+const batchSel = new Set();   // 勾选的会话键：ws.path + "\u0000" + sid
+
+function batchKey(wsPath, sid) { return wsPath + "\u0000" + sid; }
+function batchClear() { batchMode = false; batchSel.clear(); }
+
+// 当前工作空间里已勾选、且此刻仍可见（未被搜索过滤掉）的会话键
+function batchSelectedKeys(wsPath, visible) {
+  const keys = [];
+  for (const s of visible) {
+    const k = batchKey(wsPath, s.id);
+    if (batchSel.has(k)) keys.push(k);
+  }
+  return keys;
+}
+
 function sessionMatches(s, q) {
   if (!q) return true;
   return (s.name || "").toLowerCase().includes(q) ||
@@ -111,6 +129,25 @@ function renderTree() {
     cfg.title = "工作空间设置（重命名 / 删除 / 文件夹地址）";
     cfg.addEventListener("click", (e) => { e.stopPropagation(); openProjectConfig(ws.path); });
     acts.appendChild(add); acts.appendChild(cfg);
+    // 批量模式：组头内追加「全选 / 删除所选 / 完成」
+    if (batchMode) {
+      const batchBtns = el("span", "ws-batch");
+      const selAll = el("button", "mini", "全选");
+      selAll.title = "勾选当前显示的全部会话";
+      selAll.addEventListener("click", (e) => {
+        e.stopPropagation();
+        for (const s of [...liveHit, ...archHit]) batchSel.add(batchKey(ws.path, s.id));
+        renderTree();
+      });
+      const delSel = el("button", "mini danger", "删除所选");
+      delSel.title = "删除已勾选的会话";
+      delSel.addEventListener("click", (e) => { e.stopPropagation(); batchDelete(ws.path, liveHit, archHit); });
+      const done = el("button", "mini", "完成");
+      done.title = "退出批量删除模式";
+      done.addEventListener("click", (e) => { e.stopPropagation(); batchClear(); renderTree(); });
+      batchBtns.appendChild(selAll); batchBtns.appendChild(delSel); batchBtns.appendChild(done);
+      head.appendChild(batchBtns);
+    }
     head.appendChild(acts);
     head.addEventListener("click", () => {
       if (wsCollapsed.has(ws.path)) wsCollapsed.delete(ws.path);
@@ -123,6 +160,7 @@ function renderTree() {
       showCtxMenu(e.clientX, e.clientY, [
         { icon: "📂", label: "打开文件位置", onClick: () => revealPath(ws.path) },
         { icon: "➕", label: "新建会话", onClick: () => newSession(ws.path) },
+        { icon: "☑", label: "批量删除会话", onClick: () => { batchMode = true; batchSel.clear(); renderTree(); } },
         { icon: "⚙", label: "工作空间设置", onClick: () => openProjectConfig(ws.path) },
       ]);
     });
@@ -162,6 +200,19 @@ function renderSessionRow(ws, s, archived) {
     (archived ? " archived" : ""));
   item.dataset.id = s.id;
   item.dataset.ws = ws.path;
+  if (batchMode) {
+    const key = batchKey(ws.path, s.id);
+    const cb = el("input", "sess-check");
+    cb.type = "checkbox";
+    cb.checked = batchSel.has(key);
+    cb.addEventListener("click", (e) => e.stopPropagation());
+    cb.addEventListener("change", () => {
+      if (cb.checked) batchSel.add(key); else batchSel.delete(key);
+      renderTree();
+    });
+    item.appendChild(cb);
+    item.classList.add("batch");
+  }
   const line1 = el("div", "sess-line1");
   const name = el("span", "sess-name", s.name || "新会话");
   name.title = s.name || "新会话";
@@ -178,10 +229,19 @@ function renderSessionRow(ws, s, archived) {
   const del = el("button", "mini danger", "🗑"); del.title = "删除";
   del.addEventListener("click", (e) => { e.stopPropagation(); deleteSession(ws.path, s.id); });
   acts.appendChild(del);
-  item.appendChild(acts);
-  item.addEventListener("click", () => selectSession(ws.path, s.id));
+  if (!batchMode) item.appendChild(acts);
+  item.addEventListener("click", () => {
+    if (batchMode) {
+      const key = batchKey(ws.path, s.id);
+      if (batchSel.has(key)) batchSel.delete(key); else batchSel.add(key);
+      renderTree();
+      return;
+    }
+    selectSession(ws.path, s.id);
+  });
   item.addEventListener("contextmenu", (e) => {
     e.preventDefault(); e.stopPropagation();
+    if (batchMode) return;   // 批量模式下屏蔽单会话右键菜单
     showCtxMenu(e.clientX, e.clientY, [
       { icon: "📂", label: "打开文件位置", onClick: () => revealPath(ws.path, s.id) },
       { icon: "✎", label: "重命名", onClick: () => renameSession(ws.path, s.id) },
@@ -475,6 +535,37 @@ async function deleteSession(wsPath, sid) {
   } else {
     await refreshTree();
   }
+}
+
+// 批量删除：一次确认全部所选，逐个调用 /api/session/delete（复用单删接口，
+// 后端无需改动）；当前正在查看的会话若被删掉，最后统一走 loadTree 重新选择。
+async function batchDelete(wsPath, liveHit, archHit) {
+  const visible = [...liveHit, ...archHit];
+  const keys = batchSelectedKeys(wsPath, visible);
+  if (!keys.length) { toast("请先勾选要删除的会话"); return; }
+  const names = visible.filter((s) => keys.includes(batchKey(wsPath, s.id)))
+    .map((s) => s.name || "新会话");
+  const preview = names.length <= 5 ? names.join("、") :
+    names.slice(0, 5).join("、") + " 等 " + names.length + " 个";
+  if (!(await uiConfirm("删除所选 " + keys.length + " 个会话（含各自全部消息与产物文件）？此操作不可恢复。\n" + preview,
+      { title: "批量删除会话", danger: true }))) return;
+  let okCnt = 0, failCnt = 0;
+  const curDeleted = currentSession && currentProject && currentProject.path === wsPath;
+  for (const k of keys) {
+    const sid = k.slice(wsPath.length + 1);
+    if (curDeleted && currentSession.id === sid) currentSession = null;
+    try {
+      const data = await (await fetch("/api/session/delete", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ project: wsPath, id: sid }),
+      })).json();
+      if (data.ok) okCnt++; else failCnt++;
+    } catch (e) { failCnt++; }
+    batchSel.delete(k);
+  }
+  toast(failCnt ? ("批量删除完成：成功 " + okCnt + " 个，失败 " + failCnt + " 个")
+                : ("已删除 " + okCnt + " 个会话"));
+  await loadTree();   // 统一刷新（当前会话可能已被删，需要重新选择）
 }
 
 // ---- 工作空间设置面板（容器 = 文件夹地址；重命名 / 删除 / 指定地址打开） ----

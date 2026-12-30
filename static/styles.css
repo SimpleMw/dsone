@@ -902,6 +902,9 @@ textarea:focus { border-color: var(--accent); }
 }
 .mini:hover { background: #f7f9ff; border-color: rgba(79,124,255,.45); color: var(--accent); }
 .mini.danger:hover { background: rgba(220,38,38,.08); border-color: rgba(220,38,38,.45); color: var(--err); }
+.sess-item.batch { padding-left: 4px; }
+.sess-check { flex: none; width: 13px; height: 13px; margin: 0; cursor: pointer; accent-color: var(--accent); }
+.ws-batch { display: flex; gap: 4px; margin-left: auto; flex: none; }
 .sess-empty {
   margin: 4px 12px 4px 32px; padding: 9px 10px; text-align: center;
   color: var(--muted, #6b7280); font-size: 12px;
