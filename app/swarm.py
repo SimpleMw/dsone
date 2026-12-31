@@ -683,7 +683,8 @@ def _dispatch_async(group: dict, bb: Blackboard, stop_event,
 # ===================== 辩论循环 =====================
 
 def _debate_sides(group: dict) -> tuple[list[str], list[str]]:
-    """按成员 note 划分正反方。note 含"反"→反方，含"正"→正方，其余交替分配。
+    """分边：优先认 note 里的 [正方]/[反方] 标记，其次认「正方/反方」字样，
+    都没写则按勾选顺序交替分配。
 
     返回 (正方名单, 反方名单)。
     """
@@ -694,10 +695,12 @@ def _debate_sides(group: dict) -> tuple[list[str], list[str]]:
              for m in (group.get("members") or [])}
     for i, n in enumerate(names):
         note = notes.get(n) or ""
-        if "反" in note:
-            con.append(n)
-        elif "正" in note:
+        m2 = re.search(r"[\[\uff08(]\s*(正方|反方)\s*[\]\uff09)]", note)
+        side = m2.group(1) if m2 else ("正方" if "正方" in note else "反方" if "反方" in note else "")
+        if side == "正方":
             pro.append(n)
+        elif side == "反方":
+            con.append(n)
         else:
             (pro if i % 2 == 0 else con).append(n)
     if not pro:

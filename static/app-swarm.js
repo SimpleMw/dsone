@@ -118,6 +118,16 @@ function renderMemberCheckboxes() {
     dot.style.background = a.color;
     lab.appendChild(dot);
     lab.appendChild(el("span", null, a.name));
+    // 辩论模式分边下拉（默认隐藏，切到辩论时显示）
+    const sel = el("select", "side-select");
+    sel.dataset.agentId = a.id;
+    sel.style.display = "none";
+    const oAuto = el("option"); oAuto.value = ""; oAuto.textContent = "自动分边";
+    const oPro = el("option"); oPro.value = "正方"; oPro.textContent = "正方";
+    const oCon = el("option"); oCon.value = "反方"; oCon.textContent = "反方";
+    sel.appendChild(oAuto); sel.appendChild(oPro); sel.appendChild(oCon);
+    sel.onchange = () => { sel.style.display = selectedMode() === "debate" ? "" : "none"; };
+    lab.appendChild(sel);
     box.appendChild(lab);
   });
 }
@@ -209,6 +219,15 @@ async function createGroup() {
   const body = { name, member_ids: ids, goal, file_isolation: isolation,
                  mode };
   if (mode === "debate") {
+    const notes = {};
+    document.querySelectorAll(".side-select").forEach(sel => {
+      if (sel.value && sel.closest("label").querySelector("input:checked")) {
+        notes[sel.dataset.agentId] = "[" + sel.value + "]";
+      }
+    });
+    if (Object.keys(notes).length) body.member_notes = notes;
+  }
+  if (mode === "debate") {
     const topic = ($("gTopic") && $("gTopic").value.trim()) || "";
     if (!topic) { toast("辩论模式需要填写辩题", "warn"); return; }
     // 辩题作为群目标，补充要求拼在后面
@@ -239,6 +258,11 @@ function switchMode(mode) {
   if (radio) radio.checked = true;
   const opts = $("debateOpts");
   if (opts) opts.style.display = mode === "debate" ? "" : "none";
+  // 同步分边下拉可见性
+  document.querySelectorAll(".side-select").forEach(sel => {
+    sel.style.display = mode === "debate" ? "" : "none";
+    if (mode !== "debate") sel.value = "";
+  });
   // 辩论模式：需求框改当补充说明用，标签跟着变
   const goalLabel = $("gGoal") && $("gGoal").closest("label");
   if (goalLabel) {

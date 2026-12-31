@@ -125,6 +125,9 @@
   .swarm-list-row .sp { flex: 1; }
   .empty-hint { color: var(--muted); font-size: 13px; padding: 20px;
     text-align: center; }
+
+.side-select { margin-left:auto; font-size:12px; padding:1px 4px; border-radius:4px;
+  border:1px solid #555; background:#2a2a2a; color:#ddd; }
 </style>
 </head>
 <body>
@@ -218,7 +221,7 @@
       <input id="gTopic" placeholder="如：远程办公是否应该成为默认工作方式" />
       <label>发言轮次（2~20，正反交替）</label>
       <input id="gRounds" type="number" min="2" max="20" value="6" />
-      <div class="mode-hint">在成员备注里写「正方」或「反方」可指定立场；不写则按勾选顺序交替分配。</div>
+      <div class="mode-hint">勾选成员后用右侧下拉指定「正方 / 反方」；不选则按勾选顺序交替分配。</div>
     </div>
     <label>需求（发布给智能体的任务）</label>
     <textarea id="gGoal" placeholder="描述你要智能体们协同完成的需求"></textarea>
