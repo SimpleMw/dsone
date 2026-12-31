@@ -31,6 +31,10 @@ async function api(path, body) {
   };
   const r = await fetch(path, opt);
   const j = await r.json().catch(() => ({}));
+  if (r.status === 401) {
+    // token 缺失/失效：app-core 的 token 门会弹出，这里只给明确提示
+    throw new Error("访问 token 无效或缺失（401），请在弹出的 token 门中输入后重试");
+  }
   if (!r.ok || j.ok === false) throw new Error(j.error || ("HTTP " + r.status));
   return j;
 }

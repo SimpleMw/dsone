@@ -105,6 +105,18 @@
 </style>
 </head>
 <body>
+<!-- 访问 token 门：后端启用 CHAT_TOKEN 且本地 token 无效时显示（与 index.html 同款） -->
+<div class="token-gate" id="tokenGate" style="display:none">
+  <div class="token-gate-box">
+    <div class="token-gate-title">🔐 需要访问 token</div>
+    <p class="hint">dsone 服务已启用访问 token 校验。请输入 token（即启动服务时的 CHAT_TOKEN 环境变量值）后重试。</p>
+    <input class="token-gate-input" id="tokenInput" type="password" placeholder="输入访问 token" autocomplete="off">
+    <div class="token-gate-row">
+      <button class="btn" id="tokenOkBtn">连接</button>
+      <span class="token-gate-err" id="tokenErr"></span>
+    </div>
+  </div>
+</div>
 <div class="swarm-app">
   <div class="swarm-topbar">
     <a class="btn" href="/" style="text-decoration:none">← 返回</a>
@@ -178,6 +190,7 @@
   </div>
 </div>
 
+<script src="/app-core.js"></script>
 <script src="/app-swarm.js"></script>
 </body>
 </html>

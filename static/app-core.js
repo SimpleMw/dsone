@@ -8,7 +8,8 @@
   const input = document.getElementById("tokenInput");
   const err = document.getElementById("tokenErr");
   const okBtn = document.getElementById("tokenOkBtn");
-  if (!gate) return; // 页面结构变化时静默跳过
+  // 注意：即使页面没有 token 门（如 swarm.html 旧版），fetch/XHR 注入与
+  // ?token=*** 逻辑也必须生效——否则独立页面所有 /api/* 请求 401。
 
   // 给所有 fetch / XHR 请求统一注入 token（本前端无其它请求通道）
   const origFetch = window.fetch;
@@ -46,13 +47,19 @@
   } catch (e) { /* ignore */ }
 
   function showGate(msg) {
-    gate.style.display = "flex";
-    if (msg) err.textContent = msg;
-    try { input.focus(); } catch (e) { /* ignore */ }
+    if (gate) {
+      gate.style.display = "flex";
+      if (msg && err) err.textContent = msg;
+      try { input.focus(); } catch (e) { /* ignore */ }
+    } else if (msg) {
+      // 无门页面（如 swarm.html）：退化为 toast 提示
+      try { if (typeof toast === "function") toast(msg, "err"); } catch (e) { /* ignore */ }
+    }
   }
   function submit() {
+    if (!input) return;
     const t = (input.value || "").trim();
-    if (!t) { err.textContent = "请输入 token"; return; }
+    if (!t) { if (err) err.textContent = "请输入 token"; return; }
     localStorage.setItem(LS_KEY, t);
     location.reload();
   }
