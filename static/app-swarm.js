@@ -129,9 +129,10 @@ async function createGroup() {
     .map(x => x.value);
   if (!ids.length) { toast("至少勾选一个成员", "warn"); return; }
   if (!goal) { toast("需求不能为空", "warn"); return; }
+  const isolation = $("gIsolation") && $("gIsolation").checked;
   try {
     const j = await api("/api/swarm/group/create",
-      { name, member_ids: ids, goal });
+      { name, member_ids: ids, goal, file_isolation: isolation });
     $("groupModal").classList.remove("show");
     toast("群已创建，启动协同…");
     openGroup(j.group.id);
@@ -306,21 +307,66 @@ function pushMsg(m) {
   tl.scrollTop = tl.scrollHeight;
 }
 
-// ---------- 成果面板 ----------
+// ---------- 成果面板（黑板 + 任务） ----------
 async function refreshPanel() {
   if (!currentGroup) return;
   try {
-    const j = await api("/api/swarm/group?id=" + encodeURIComponent(currentGroup.id));
-    currentGroup = j.group;
-    // 黑板 + 任务从黑板文件读（group 详情不含黑板，这里用 run 事件累积即可；
-    // 简化：刷新群详情拿最新消息）
+    const j = await api("/api/swarm/group/blackboard?id="
+      + encodeURIComponent(currentGroup.id));
+    renderPanel(j.blackboard || {});
+  } catch (e) {
+    // 群任务尚未运行时黑板不存在，静默回退到消息流成果
     renderPanelFromGroup();
-  } catch (e) { /* 静默 */ }
+  }
+}
+
+function renderPanel(bb) {
+  renderBlackboard(bb.blackboard || {});
+  renderTasks(bb.tasks || {});
+}
+
+function renderBlackboard(kv) {
+  const box = $("bbList");
+  box.innerHTML = "";
+  const keys = Object.keys(kv).filter(k => kv[k]);
+  if (!keys.length) {
+    box.appendChild(el("div", "empty-hint", "暂无数据"));
+    return;
+  }
+  keys.forEach(k => {
+    const item = el("div", "bb-item");
+    item.appendChild(el("div", "bb-key", k));
+    item.appendChild(el("div", "bb-val", String(kv[k]).slice(0, 200)));
+    box.appendChild(item);
+  });
+}
+
+function renderTasks(tasks) {
+  const taskList = $("taskList");
+  taskList.innerHTML = "";
+  const ids = Object.keys(tasks);
+  if (!ids.length) {
+    taskList.appendChild(el("div", "empty-hint", "暂无任务"));
+    return;
+  }
+  ids.forEach(tid => {
+    const t = tasks[tid] || {};
+    const item = el("div", "task-item");
+    const st = t.status || "pending";
+    const badge = el("span", "st st-" + st, st);
+    item.appendChild(badge);
+    const title = t.title || t.instruction || tid;
+    item.appendChild(el("span", null, " " + String(title).slice(0, 60)));
+    if (t.assignee) item.appendChild(el("span", "task-assignee", " → " + t.assignee));
+    taskList.appendChild(item);
+    if (t.result) {
+      item.appendChild(el("div", "task-result", String(t.result).slice(0, 300)));
+    }
+  });
 }
 
 function renderPanelFromGroup() {
-  // 黑板数据在编排黑板文件里，群详情接口暂不含；
-  // 一期先展示任务成果（消息流里的 result），黑板面板留二期。
+  // 回退：黑板接口不可用时，从消息流提取成果
   const taskList = $("taskList");
   taskList.innerHTML = "";
   const results = (currentGroup.messages || []).filter(m => m.kind === "result");

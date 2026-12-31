@@ -64,6 +64,16 @@
   .st-done { background: rgba(81,207,102,.2); color: var(--ok); }
   .st-running { background: rgba(79,140,255,.2); color: var(--accent); }
   .st-error { background: rgba(255,107,107,.2); color: var(--err); }
+  .st-pending { background: rgba(255,255,255,.08); color: var(--muted); }
+  .st-aborted { background: rgba(252,196,25,.2); color: var(--warn, #fcc419); }
+  .task-assignee { color: var(--muted); font-size: 11px; }
+  .task-result { margin-top: 4px; color: var(--muted); font-size: 11px;
+    line-height: 1.5; white-space: pre-wrap; word-break: break-word; }
+  .bb-item { font-size: 12px; padding: 6px 8px; border-radius: 6px;
+    margin-bottom: 6px; background: rgba(255,255,255,.03); }
+  .bb-key { color: var(--accent); font-weight: 600; font-size: 11px;
+    margin-bottom: 2px; word-break: break-all; }
+  .bb-val { color: var(--text, #ddd); line-height: 1.5; word-break: break-word; }
   /* 底部输入 */
   .swarm-inputbar { display: flex; gap: 8px; padding: 10px 16px;
     border-top: 1px solid var(--border); background: var(--panel); }
@@ -157,6 +167,10 @@
     <div id="memberCheckboxes"></div>
     <label>需求（发布给智能体的任务）</label>
     <textarea id="gGoal" placeholder="描述你要智能体们协同完成的需求"></textarea>
+    <label class="agent-check" style="margin-top:10px">
+      <input type="checkbox" id="gIsolation" />
+      <span>文件隔离（成员 bash 在群专属目录执行，互不踩文件）</span>
+    </label>
     <div style="margin-top:14px; display:flex; gap:8px">
       <button class="btn primary" id="btnCreateGroup">创建并启动</button>
       <button class="btn" id="btnCloseGroup">取消</button>

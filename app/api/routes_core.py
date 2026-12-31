@@ -235,6 +235,8 @@ def do_GET(self):
         self._handle_swarm_groups_get()
     elif p.path == "/api/swarm/group":
         self._handle_swarm_group_get(p)
+    elif p.path == "/api/swarm/group/blackboard":
+        self._handle_swarm_group_blackboard(p)
     elif p.path.startswith("/api/"):
         self.send_error(404, "Not Found")
     else:

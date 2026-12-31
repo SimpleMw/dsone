@@ -102,7 +102,8 @@ def _handle_group_create(self):
             [str(x) for x in member_ids],
             coordinator_id=payload.get("coordinator_id"),
             goal=str(payload.get("goal") or ""),
-            member_notes=payload.get("member_notes") or {})
+            member_notes=payload.get("member_notes") or {},
+            file_isolation=bool(payload.get("file_isolation")))
     except ValueError as e:
         self._json_error(400, str(e))
         return
@@ -130,6 +131,20 @@ def _handle_group_get(self):
         self._json_error(404, "群不存在")
         return
     self._json(200, {"ok": True, "group": group})
+
+
+def _handle_group_blackboard(self):
+    from urllib.parse import urlparse, parse_qs
+    qs = parse_qs(urlparse(self.path).query or "")
+    gid = str((qs.get("id") or [""])[0]).strip()
+    if not gid:
+        self._json_error(400, "id 必填")
+        return
+    bb = swarm.get_blackboard(gid)
+    if bb is None:
+        self._json_error(404, "群黑板不存在（群任务尚未运行）")
+        return
+    self._json(200, {"ok": True, "blackboard": bb})
 
 
 def _handle_group_join(self):

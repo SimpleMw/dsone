@@ -346,6 +346,10 @@ class Handler(BaseHTTPRequestHandler):
         from .api import routes_swarm
         return routes_swarm._handle_group_join(self)
 
+    def _handle_swarm_group_blackboard(self, parsed_path):
+        from .api import routes_swarm
+        return routes_swarm._handle_group_blackboard(self)
+
     # ---------- Agent 痕迹：读取（供前端刷新后回放） ----------
     def _handle_agent_history_get(self, parsed_path):
         from .api import routes_history

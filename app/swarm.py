@@ -126,6 +126,8 @@ _lock = threading.Lock()
 _agent_locks: dict[str, dict[str, threading.Lock]] = {}
 _running: dict[str, dict] = {}
 _running_lock = threading.Lock()
+# 用户插话队列：gid -> list[str]。join_group 入队，协调者下一轮消费。
+_pending_joins: dict[str, list[str]] = {}
 
 
 def _swarm_root() -> str:
@@ -228,7 +230,8 @@ def get_group(gid: str) -> dict | None:
 def create_group(name: str, member_ids: list[str], *,
                  coordinator_id: str | None = None,
                  goal: str = "",
-                 member_notes: dict[str, str] | None = None) -> dict:
+                 member_notes: dict[str, str] | None = None,
+                 file_isolation: bool = False) -> dict:
     reg = {a["id"]: a for a in list_agents()}
     members = []
     notes = member_notes or {}
@@ -247,6 +250,7 @@ def create_group(name: str, member_ids: list[str], *,
         "id": gid, "name": name or "协同群",
         "members": members, "coordinator": coord_name,
         "goal": goal, "status": "idle",
+        "file_isolation": bool(file_isolation),
         "created_at": time.time(), "messages": [], "round": 0,
     }
     with _lock:
@@ -291,6 +295,33 @@ def _append_msg(group: dict, *, sender: str, kind: str, content: str,
 
 
 # ===================== 黑板与消息投递 =====================
+
+def _group_workdir(gid: str) -> str:
+    """群专属工作目录（文件隔离开启时成员 bash 的 cwd）。
+
+    路径：~/.dsone/swarm/work/{gid}/，每个群一个独立目录，避免多群成员
+    互相踩文件。目录惰性创建。
+    """
+    d = os.path.join(_swarm_root(), "work", gid)
+    os.makedirs(d, exist_ok=True)
+    return d
+
+
+def get_blackboard(gid: str) -> dict | None:
+    """读群黑板快照，供前端成果面板渲染（tasks + 键值 + 状态）。"""
+    path = os.path.join(ws_data_dir(PROJECTS_ROOT), "orchestration",
+                        "swarm-" + gid + ".json")
+    data = _read_json(path, None)
+    if data is None:
+        return None
+    return {
+        "status": data.get("status"),
+        "summary": data.get("summary"),
+        "updated_at": data.get("updated_at"),
+        "tasks": data.get("tasks") or {},
+        "blackboard": data.get("blackboard") or {},
+    }
+
 
 def _blackboard_for(gid: str, sse: Callable[[dict], None]) -> Blackboard:
     path = os.path.join(ws_data_dir(PROJECTS_ROOT), "orchestration",
@@ -349,10 +380,10 @@ def _member_tools() -> list[dict]:
 
 
 def _member_context(group: dict, bb: Blackboard, name: str,
-                    instruction: str) -> list[dict]:
+                    instruction: str, cwd: str | None = None) -> list[dict]:
     agents = _agents_by_name(group)
     me = agents.get(name) or {}
-    msgs: list[dict] = [{"role": "system", "content": (
+    system_prompt = (
         "你是智能体协同群「" + str(group.get("name") or "") + "」的成员「"
         + name + "」。" + str(me.get("persona") or DEFAULT_AGENT_PERSONA)
         + "\n\n协同规则：\n"
@@ -360,7 +391,12 @@ def _member_context(group: dict, bb: Blackboard, name: str,
         "- 完成的工作成果用 bb_write 写入共享黑板（键名 kebab-case），"
         "其他成员启动时会自动看到，不要让别人重复劳动；\n"
         "- 需要其他成员的数据或澄清时，用 swarm_mention @ 对方；\n"
-        "- 最终把结论作为回复输出，简洁、结论先行。")}]
+        "- 最终把结论作为回复输出，简洁、结论先行。")
+    if cwd:
+        system_prompt += (
+            "\n\n【文件隔离】本群已开启文件隔离，你的 bash 命令默认在专属目录 "
+            + str(cwd) + " 内执行；产出的文件请放在该目录，不要写绝对路径到别处。")
+    msgs: list[dict] = [{"role": "system", "content": system_prompt}]
     msgs.append({"role": "user", "content": (
         "【群任务需求】\n" + str(group.get("goal") or "")
         + "\n\n【你的任务】\n" + instruction),
@@ -397,7 +433,6 @@ def _member_context(group: dict, bb: Blackboard, name: str,
             + "、".join(peers)), "include_in_context": True})
     return msgs
 
-
 def _run_member(group: dict, bb: Blackboard, name: str,
                 instruction: str, task_id: str,
                 stop_event, sse: Callable[[dict], None]) -> str:
@@ -430,7 +465,9 @@ def _run_member(group: dict, bb: Blackboard, name: str,
 
         content = ""
         try:
-            msgs = _member_context(group, bb, name, instruction)
+            # 文件隔离：每群独立 cwd，成员 bash 在群专属目录里跑
+            cwd = _group_workdir(gid) if group.get("file_isolation") else None
+            msgs = _member_context(group, bb, name, instruction, cwd=cwd)
             agents = _agents_by_name(group)
             a = agents.get(name) or {}
             mcfg = dict(cfg_mod.DEFAULT_CONFIG)
@@ -442,7 +479,8 @@ def _run_member(group: dict, bb: Blackboard, name: str,
                 sse=sse, tools=_member_tools(),
                 bash_cfg=dict(cfg_mod.TOOLS_CONFIG.get("bash") or {}),
                 model=model, max_rounds=DEFAULT_MAX_ROUNDS,
-                steering=mb, custom_handler=_member_handler) or ""
+                steering=mb, custom_handler=_member_handler,
+                cwd=cwd) or ""
         except Exception as e:  # noqa: BLE001
             content = ""
             bb.upsert_task(task_id, status="error", error=str(e))
@@ -614,16 +652,16 @@ def run_group(gid: str, *, sse: Callable[[dict], None],
     summary = ""
     status = "done"
     try:
-        pending_extra = ""
         for rnd in range(1, MAX_ROUNDS + 1):
             if stop.is_set():
                 status = "aborted"
                 break
             group["round"] = rnd
             _save_group(group)
+            # 每轮开始前消费用户插话队列（运行中插入的插话下一轮生效）
+            user_extra = _drain_joins(gid)
             action = _coordinator_step(group, bb, stop, sse,
-                                       user_extra=pending_extra)
-            pending_extra = ""
+                                       user_extra=user_extra)
             if action.startswith("finish:"):
                 summary = action[7:]
                 break
@@ -665,8 +703,25 @@ def stop_group(gid: str) -> bool:
 
 
 def join_group(gid: str, content: str) -> bool:
+    """用户插话：落群消息流，并加入待处理队列。
+
+    协调者下一轮 _coordinator_step 会把队列里的插话拼进 user_extra，
+    从而「自动带上用户插话」；若群任务未运行，插话只落消息流，下次启动时
+    通过群聊最近消息可见。
+    """
     group = get_group(gid)
     if not group:
         return False
     _append_msg(group, sender="用户", kind="user", content=content)
+    with _lock:
+        _pending_joins.setdefault(gid, []).append(content)
     return True
+
+
+def _drain_joins(gid: str) -> str:
+    """取出并清空某群的待处理插话，拼成一段文本（空则返回 ""）。"""
+    with _lock:
+        items = _pending_joins.pop(gid, [])
+    if not items:
+        return ""
+    return "；".join(str(x).strip() for x in items if str(x).strip())
