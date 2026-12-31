@@ -420,7 +420,8 @@ function handleSwarmEvent(o) {
       break;
     case "swarm_dispatch":
       setMemberBusy(o.assignee, true);
-      pushMsg({ sender: currentGroup ? currentGroup.coordinator : "协调者",
+      pushMsg({ sender: isDebateGroup(currentGroup) ? "主持人"
+                : (currentGroup ? currentGroup.coordinator : "协调者"),
                 kind: "dispatch", content: "派发任务给 " + o.assignee + "："
                 + o.instruction, mentions: [o.assignee] });
       break;

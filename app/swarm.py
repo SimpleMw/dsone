@@ -661,7 +661,8 @@ def _coordinator_step(group: dict, bb: Blackboard, stop_event,
 
 
 def _dispatch_async(group: dict, bb: Blackboard, stop_event,
-                    sse: Callable[[dict], None], d: dict) -> None:
+                    sse: Callable[[dict], None], d: dict,
+                    sender: str | None = None) -> None:
     gid = group["id"]
 
     def _worker():
@@ -671,7 +672,7 @@ def _dispatch_async(group: dict, bb: Blackboard, stop_event,
     t = threading.Thread(target=_worker, daemon=True,
                          name="swarm-" + d["assignee"])
     t.start()
-    _append_msg(group, sender=group.get("coordinator") or "协调者",
+    _append_msg(group, sender=sender or group.get("coordinator") or "协调者",
                 kind="dispatch",
                 content="派发任务给 " + d["assignee"] + "："
                         + d["instruction"][:200],
@@ -844,7 +845,7 @@ def _debate_host_step(group: dict, bb: Blackboard, stop_event,
         if stop_event.is_set():
             break
         if d["action"] == "dispatch":
-            _dispatch_async(group, bb, stop_event, sse, d)
+            _dispatch_async(group, bb, stop_event, sse, d, sender="主持人")
         elif d["action"] == "speak":
             _append_msg(group, sender=group.get("coordinator") or "主持人",
                         kind="speech", content=d["content"])
@@ -913,7 +914,7 @@ def _run_debate(group: dict, bb: Blackboard, stop_event,
                            assignee=name, instruction=instruction)
             _dispatch_async(group, bb, stop_event, sse,
                             {"assignee": name, "instruction": instruction,
-                             "task_id": task_id})
+                             "task_id": task_id}, sender="主持人")
         _debate_wait_speech(group, bb, stop_event, before)
     # 轮次跑满 → 请主持人裁决
     group["round"] = len(schedule) + 1
