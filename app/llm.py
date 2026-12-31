@@ -16,6 +16,8 @@ from __future__ import annotations
 import re
 from typing import Any
 
+from . import diag
+
 try:
     from smolagents import OpenAIServerModel
 except ImportError as exc:  # pragma: no cover

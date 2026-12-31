@@ -342,6 +342,10 @@ class Handler(BaseHTTPRequestHandler):
         from .api import routes_swarm
         return routes_swarm._handle_group_stop(self)
 
+    def _handle_swarm_member_control(self):
+        from .api import routes_swarm
+        return routes_swarm._handle_member_control(self)
+
     def _handle_swarm_group_join(self):
         from .api import routes_swarm
         return routes_swarm._handle_group_join(self)

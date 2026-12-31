@@ -222,12 +222,26 @@ class Blackboard:
                     yield
 
     def _read(self) -> dict:
+        empty = {"tasks": {}, "events": [], "status": "running",
+                 "summary": None, "updated_at": 0, "blackboard": {}}
         try:
             with open(self.path, "r", encoding="utf-8") as f:
                 return json.load(f)
         except (FileNotFoundError, json.JSONDecodeError):
-            return {"tasks": {}, "events": [], "status": "running",
-                    "summary": None, "updated_at": 0, "blackboard": {}}
+            return empty
+        except PermissionError:
+            # Windows：os.replace 替换瞬间 / 杀软扫描会短暂独占目标文件，
+            # 读侧偶发 PermissionError：短暂重试，仍失败按空黑板处理不炸线程
+            for _ in range(5):
+                time.sleep(0.05)
+                try:
+                    with open(self.path, "r", encoding="utf-8") as f:
+                        return json.load(f)
+                except (FileNotFoundError, json.JSONDecodeError):
+                    return empty
+                except PermissionError:
+                    continue
+            return empty
 
     def _write(self, data: dict) -> None:
         data["updated_at"] = time.time()
@@ -236,7 +250,19 @@ class Blackboard:
                                 threading.get_ident())
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump(data, f, ensure_ascii=False, indent=1)
-        os.replace(tmp, self.path)
+        for attempt in range(6):
+            try:
+                os.replace(tmp, self.path)
+                return
+            except PermissionError:
+                # Windows：目标文件被杀软/索引器/另一实例短暂独占，退避重试
+                time.sleep(0.05 * (attempt + 1))
+        else:
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+            raise
 
     def snapshot(self) -> dict:
         with self._guard():
@@ -301,6 +327,43 @@ class Blackboard:
             self.event("worker:" + agent if agent else "bb",
                        "blackboard_append", key)
             return True
+
+    def set_member_status(self, name: str, status: str,
+                          note: str = "") -> bool:
+        """写成员状态（黑板 members 段）。hand（举手）由协调者处理后清除。"""
+        name = str(name or "").strip()
+        if not name:
+            return False
+        with self._guard():
+            data = self._read()
+            mem = data.setdefault("members", {})
+            mem[name] = {"status": str(status), "note": str(note)[:200],
+                         "t": time.time()}
+            self._write(data)
+        self.event("agent:" + name, "member-status",
+                   str(status) + ("：" + str(note)[:100] if note else ""))
+        return True
+
+    def member_status(self, name: str) -> dict:
+        with self._guard():
+            data = self._read()
+            return (data.get("members") or {}).get(str(name or "").strip()) \
+                or {"status": "idle", "note": "", "t": 0}
+
+    def clear_member_hand(self, name: str) -> bool:
+        """清除举手状态（协调者/主持人处理后调用）。"""
+        name = str(name or "").strip()
+        with self._guard():
+            data = self._read()
+            mem = data.get("members") or {}
+            cur = mem.get(name) or {}
+            if cur.get("status") != "hand":
+                return False
+            cur["status"] = "idle"
+            mem[name] = cur
+            data["members"] = mem
+            self._write(data)
+        return True
 
     def set_status(self, status: str, summary: str | None = None) -> None:
         with self._guard():

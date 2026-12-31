@@ -4,7 +4,7 @@
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
 <title>dsone · 协同作战室</title>
-<link rel="stylesheet" href="/styles.css" />
+<link rel="stylesheet" href="/styles.css?v=20261231i" />
 <style>
   /* ===== swarm 页专属样式（复用 styles.css 的变量与 .btn） ===== */
   body { margin: 0; background: var(--bg); color: var(--text);
@@ -39,8 +39,9 @@
     padding: 0 4px; flex-shrink: 0; }
   .group-row:hover .g-del { visibility: visible; }
   .group-row .g-del:hover { color: #ff6b6b; }
-  .mode-pick { display: flex; gap: 8px; }
-  .mode-opt { flex: 1; border: 1px solid var(--border); border-radius: 8px;
+  .mode-pick { display: flex; gap: 8px; flex-wrap: wrap; }
+  .mode-opt { flex: 1 1 140px; min-width: 140px;
+    border: 1px solid var(--border); border-radius: 8px;
     padding: 8px 10px; cursor: pointer; display: flex; flex-direction: column;
     gap: 3px; font-size: 12px; transition: border-color .15s; }
   .mode-opt:hover { border-color: var(--accent); }
@@ -53,7 +54,23 @@
     line-height: 1.5; }
   .member-dot { width: 10px; height: 10px; border-radius: 50%; flex-shrink: 0; }
   .member-dot.busy { box-shadow: 0 0 0 3px rgba(81,207,102,.3); }
+  .coord-tag { margin-left:6px; font-size:11px; padding:1px 6px; border-radius:8px;
+    background:rgba(79,140,255,.18); color:#4f8cff; border:1px solid rgba(79,140,255,.4); }
   .member-dot.idle { opacity: .4; }
+  .member-ctrl { display: inline-flex; gap: 3px; margin-left: 6px; }
+  .member-ctrl .btn.mini { padding: 0 5px; font-size: 11px; line-height: 16px; }
+  .member-status.st-paused { color: #fcc419; border: 1px solid rgba(252,196,25,.4); }
+  .member-status.st-cancelled { color: #ff6b6b; border: 1px solid rgba(255,107,107,.4); }
+  .member-status.st-speaking { color: #51cf66; border: 1px solid rgba(81,207,102,.4); }
+  .member-status { font-size: 11px; padding: 1px 7px; border-radius: 9px;
+    margin-left: 6px; flex-shrink: 0; white-space: nowrap;
+    max-width: 150px; overflow: hidden; text-overflow: ellipsis; }
+  .member-status.st-busy { background: rgba(81,207,102,.15); color: #51cf66; }
+  .member-status.st-blocked { background: rgba(255,107,107,.15); color: #ff6b6b; }
+  .member-status.st-done { background: rgba(79,140,255,.15); color: #4f8cff; }
+  .member-status.st-hand { background: rgba(252,196,25,.18); color: #fcc419;
+    animation: hand-pulse 1.2s ease-in-out infinite; }
+  @keyframes hand-pulse { 0%,100% { opacity: 1; } 50% { opacity: .55; } }
   /* 中：时间线 */
   .swarm-timeline { flex: 1; overflow-y: auto; padding: 16px 20px; }
   .swarm-goal { background: var(--panel); border: 1px solid var(--border);
@@ -90,6 +107,8 @@
   .st-pending { background: rgba(255,255,255,.08); color: var(--muted); }
   .st-aborted { background: rgba(252,196,25,.2); color: var(--warn, #fcc419); }
   .task-assignee { color: var(--muted); font-size: 11px; }
+  .task-meta { color: var(--muted); font-size: 11px; margin-left: 6px; }
+  .task-meta.err { color: var(--err); }
   .task-result { margin-top: 4px; color: var(--muted); font-size: 11px;
     line-height: 1.5; white-space: pre-wrap; word-break: break-word; }
   .bb-item { font-size: 12px; padding: 6px 8px; border-radius: 6px;
@@ -127,7 +146,7 @@
     text-align: center; }
 
 .side-select { margin-left:auto; font-size:12px; padding:1px 4px; border-radius:4px;
-  border:1px solid #555; background:#2a2a2a; color:#ddd; }
+  border:1px solid var(--border); background:var(--bg); color:var(--text); }
 </style>
 </head>
 <body>
@@ -159,7 +178,8 @@
       <h3>协同群</h3>
       <div id="groupList"><div class="empty-hint">还没有群，点右上「＋ 新建群」</div></div>
       <h3 style="margin-top:14px">群成员</h3>
-      <div class="empty-hint">尚未进入群</div>
+      <div id="memberBox"></div>
+      <div class="empty-hint" id="memberEmpty">尚未进入群</div>
     </div>
     <div class="swarm-timeline" id="timeline">
       <div class="empty-hint">选择或新建一个协同群，发布需求后智能体们会在这里协同作战。</div>
@@ -173,7 +193,8 @@
   </div>
 
   <div class="swarm-inputbar">
-    <textarea id="joinInput" placeholder="你可以随时插话，协调者下一轮会看到（Enter 发送）"></textarea>
+    <textarea id="joinInput" placeholder="你可以随时插话，或用 @所有人 召集全体成员（Enter 发送）"></textarea>
+    <button class="btn" id="btnMentionAll" title="在插话里插入 @所有人，向全体成员点名">@所有人</button>
     <button class="btn primary" id="btnJoin">发送</button>
   </div>
 </div>
@@ -205,6 +226,11 @@
     <input id="gName" placeholder="如：竞品调研" />
     <label>选择成员（勾选）</label>
     <div id="memberCheckboxes"></div>
+    <div id="coordRow">
+      <label>协调者 / 主持人（留空 = 主智能体）</label>
+      <select id="gCoordinator"></select>
+      <div class="mode-hint">负责拆解需求、派活、收尾裁决的智能体；默认用「主智能体」，不占成员名额。</div>
+    </div>
     <label>协同模式</label>
     <div class="mode-pick" id="gMode">
       <label class="mode-opt active" data-mode="coordinate">
@@ -215,12 +241,29 @@
         <input type="radio" name="gMode" value="debate" />
         <b>辩论对抗</b><span>正反方按轮次轮流发言，主持人收尾裁决</span>
       </label>
+      <label class="mode-opt" data-mode="free">
+        <input type="radio" name="gMode" value="free" />
+        <b>自由讨论</b><span>无主持人、无先后，成员随时自由发言互相 @</span>
+      </label>
+    </div>
+    <div id="coordOpts">
+      <label>最大调度轮数（1~30，协调者据此拆解与收尾）</label>
+      <input id="gMaxRounds" type="number" min="1" max="30" value="12" />
+    </div>
+    <div id="freeOpts" style="display:none">
+      <label>每人最多发言次数（1~20）</label>
+      <input id="gFreeTurns" type="number" min="1" max="20" value="3" />
+      <div class="mode-hint">成员自主发言，被 @ 会立即回应；不设主持人与轮次表，可随时点「停止」结束。</div>
     </div>
     <div id="debateOpts" style="display:none">
       <label>辩题（成员据此展开辩论）</label>
       <input id="gTopic" placeholder="如：远程办公是否应该成为默认工作方式" />
       <label>发言轮次（2~20，正反交替）</label>
       <input id="gRounds" type="number" min="2" max="20" value="6" />
+      <label class="agent-check" style="margin-top:8px">
+        <input type="checkbox" id="gFreeSpeech" checked />
+        <span>最后增加自由发言环节（主持人掌控节奏，可 @所有人 / 自由 @ 对方质询）</span>
+      </label>
       <div class="mode-hint">勾选成员后用右侧下拉指定「正方 / 反方」；不选则按勾选顺序交替分配。</div>
     </div>
     <label>需求（发布给智能体的任务）</label>
@@ -237,6 +280,6 @@
 </div>
 
 <script src="/app-core.js"></script>
-<script src="/app-swarm.js"></script>
+<script src="/app-swarm.js?v=20261231i"></script>
 </body>
 </html>

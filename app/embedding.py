@@ -12,6 +12,8 @@ from __future__ import annotations
 import os
 import threading
 import urllib.request
+
+from . import diag
 from pathlib import Path
 
 import numpy as np

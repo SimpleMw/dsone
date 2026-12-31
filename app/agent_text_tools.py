@@ -146,7 +146,13 @@ def _extract_text_tool_calls(content: str) -> list[dict]:
                     data = json.loads(body)
                     name = str(data.get("name") or "")
                     raw = data.get("arguments")
-                    args = raw if isinstance(raw, dict) else _parse_arguments(raw)
+                    if isinstance(raw, dict):
+                        args = raw
+                    else:
+                        # 延迟导入：agent_tools_exec 在模块级 import 本模块，
+                        # 反向模块级 import 会成环；调用时两模块均已加载。
+                        from .agent_tools_exec import _parse_arguments
+                        args = _parse_arguments(raw)
                 except (TypeError, ValueError):
                     name, args = "", {}
             if not name and name_on_open:

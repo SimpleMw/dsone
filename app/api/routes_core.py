@@ -347,5 +347,7 @@ def do_POST(self):
         self._handle_swarm_group_stop()
     elif path == "/api/swarm/group/join":
         self._handle_swarm_group_join()
+    elif path == "/api/swarm/member/control":
+        self._handle_swarm_member_control()
     else:
         self.send_error(404, "Not Found")

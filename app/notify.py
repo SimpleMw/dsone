@@ -41,6 +41,8 @@ import json
 import threading
 import time
 
+from . import diag
+
 try:
     import requests
 except ImportError:  # requests 是项目既有依赖（llm.py 用），这里防御性兜底

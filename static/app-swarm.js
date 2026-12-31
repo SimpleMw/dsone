@@ -17,6 +17,14 @@ function esc(s) {
     .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
     .replace(/"/g, "&quot;");
 }
+function attrEsc(s) {
+  return String(s == null ? "" : s)
+    .replace(/\\/g, "\\\\").replace(/"/g, '\\"');
+}
+function regEsc(s) {
+  return String(s == null ? "" : s)
+    .replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
 function toast(msg, level) {
   level = level || "ok";
   const t = el("div", "toast toast-" + level, msg);
@@ -78,19 +86,57 @@ function renderAgentList() {
       $("agModel").value = a.model_id || "";
       $("agName").dataset.editId = a.id;
     };
-    const del = el("button", "btn mini danger", "删除");
-    del.onclick = async () => {
-      if (!confirm("删除智能体「" + a.name + "」？")) return;
-      try { await api("/api/swarm/agent/delete", { id: a.id });
-            toast("已删除"); loadAgents(); }
-      catch (e) { toast(e.message, "err"); }
-    };
-    row.appendChild(edit); row.appendChild(del);
+    if (a.id === "agent-main") {
+      const tag = el("span", "coord-tag", "主智能体");
+      row.appendChild(tag);
+    } else {
+      const del = el("button", "btn mini danger", "删除");
+      del.onclick = async () => {
+        if (!confirm("删除智能体「" + a.name + "」？")) return;
+        try { await api("/api/swarm/agent/delete", { id: a.id });
+              toast("已删除"); loadAgents(); }
+        catch (e) { toast(e.message, "err"); }
+      };
+      row.appendChild(del);
+    }
+    row.appendChild(edit);
     box.appendChild(row);
   });
 }
 
+function renderCoordinatorSelect() {
+  const sel = $("gCoordinator");
+  if (!sel) return;
+  sel.innerHTML = "";
+  const def = el("option");
+  def.value = ""; def.textContent = "主智能体（默认）";
+  sel.appendChild(def);
+  agentCache.forEach(a => {
+    // 第一项「主智能体（默认）」已代表 agent-main，避免下拉重复
+    if (a.id === "agent-main") return;
+    const o = el("option");
+    o.value = a.id; o.textContent = a.name;
+    sel.appendChild(o);
+  });
+  sel.onchange = () => syncSideSelects();
+}
+
+function syncSideSelects() {
+  const mode = selectedMode();
+  const coord = $("gCoordinator") && $("gCoordinator").value;
+  document.querySelectorAll(".side-select").forEach(sel => {
+    const lab = sel.closest("label");
+    const cb = lab && lab.querySelector("input");
+    const isHost = sel.dataset.isHost === "1"
+      || (coord && sel.dataset.agentId === coord);
+    const show = mode === "debate" && cb && cb.checked && !isHost;
+    sel.style.display = show ? "" : "none";
+    if (!show) sel.value = "";
+  });
+}
+
 function renderMemberCheckboxes() {
+  renderCoordinatorSelect();
   const box = $("memberCheckboxes");
   box.innerHTML = "";
   if (!agentCache.length) {
@@ -121,12 +167,14 @@ function renderMemberCheckboxes() {
     // 辩论模式分边下拉（默认隐藏，切到辩论时显示）
     const sel = el("select", "side-select");
     sel.dataset.agentId = a.id;
+    sel.dataset.isHost = a.id === "agent-main" ? "1" : "";
     sel.style.display = "none";
     const oAuto = el("option"); oAuto.value = ""; oAuto.textContent = "自动分边";
     const oPro = el("option"); oPro.value = "正方"; oPro.textContent = "正方";
     const oCon = el("option"); oCon.value = "反方"; oCon.textContent = "反方";
     sel.appendChild(oAuto); sel.appendChild(oPro); sel.appendChild(oCon);
-    sel.onchange = () => { sel.style.display = selectedMode() === "debate" ? "" : "none"; };
+    sel.onchange = () => syncSideSelects();
+    cb.onchange = () => syncSideSelects();
     lab.appendChild(sel);
     box.appendChild(lab);
   });
@@ -171,7 +219,8 @@ function renderGroupList(groups) {
     const row = el("div", "group-row");
     if (currentGroup && g.id === currentGroup.id) row.classList.add("active");
     row.appendChild(el("span", "g-name",
-      (g.mode === "debate" ? "⚔️ " : "🐝 ") + (g.name || "协同群")));
+      (g.mode === "debate" ? "⚔️ " : isFreeGroup(g) ? "💬 " : "🐝 ")
+      + (g.name || "协同群")));
     row.appendChild(el("span", "g-status",
       GROUP_STATUS_TEXT[g.status] || g.status || ""));
     const del = el("span", "g-del", "✕");
@@ -187,6 +236,7 @@ async function deleteGroup(g) {
   if (!confirm("确定删除群「" + (g.name || "") + "」？消息记录会一并删除。")) return;
   try {
     await api("/api/swarm/group/delete", { id: g.id });
+    delete statusCacheByGroup[g.id];
     if (currentGroup && currentGroup.id === g.id) {
       currentGroup = null;
       stopStream();
@@ -218,6 +268,18 @@ async function createGroup() {
   const mode = selectedMode();
   const body = { name, member_ids: ids, goal, file_isolation: isolation,
                  mode };
+  const coordSel = $("gCoordinator");
+  if (mode !== "free" && coordSel && coordSel.value) {
+    body.coordinator_id = coordSel.value;
+  }
+  if (mode === "free") {
+    body.free_turns = Math.max(1, Math.min(20,
+      parseInt(($("gFreeTurns") && $("gFreeTurns").value) || "3", 10) || 3));
+    body.free_interval = 3;
+  } else if (mode === "coordinate") {
+    body.max_rounds = Math.max(1, Math.min(30,
+      parseInt(($("gMaxRounds") && $("gMaxRounds").value) || "12", 10) || 12));
+  }
   if (mode === "debate") {
     const notes = {};
     document.querySelectorAll(".side-select").forEach(sel => {
@@ -234,11 +296,13 @@ async function createGroup() {
     body.goal = goal ? topic + "\n\n【补充要求】" + goal : topic;
     body.rounds = Math.max(2, Math.min(20,
       parseInt(($("gRounds") && $("gRounds").value) || "6", 10) || 6));
+    body.free_speech = !($("gFreeSpeech") && !$("gFreeSpeech").checked);
   }
   try {
     const j = await api("/api/swarm/group/create", body);
     $("groupModal").classList.remove("show");
-    toast("群已创建，启动协同…");
+    toast(mode === "free" ? "自由讨论群已创建，成员开始自由发言…"
+                          : "群已创建，启动协同…");
     openGroup(j.group.id, { autoRun: true });
   } catch (e) { toast(e.message, "err"); }
 }
@@ -258,23 +322,35 @@ function switchMode(mode) {
   if (radio) radio.checked = true;
   const opts = $("debateOpts");
   if (opts) opts.style.display = mode === "debate" ? "" : "none";
-  // 同步分边下拉可见性
-  document.querySelectorAll(".side-select").forEach(sel => {
-    sel.style.display = mode === "debate" ? "" : "none";
-    if (mode !== "debate") sel.value = "";
-  });
+  const freeOpts = $("freeOpts");
+  if (freeOpts) freeOpts.style.display = mode === "free" ? "" : "none";
+  const coordOpts = $("coordOpts");
+  if (coordOpts) coordOpts.style.display = mode === "coordinate" ? "" : "none";
+  // 自由讨论无主持人，隐藏协调者选择
+  const coordRow = $("coordRow");
+  if (coordRow) coordRow.style.display = mode === "free" ? "none" : "";
+  // 同步分边下拉可见性（仅已勾选、非主持人的成员）
+  syncSideSelects();
   // 辩论模式：需求框改当补充说明用，标签跟着变
   const goalLabel = $("gGoal") && $("gGoal").closest("label");
   if (goalLabel) {
     goalLabel.textContent = mode === "debate"
       ? "补充要求（可空，如「要求引用具体数据」）"
+      : mode === "free" ? "讨论议题（发布给全体成员）"
       : "需求（发布给智能体的任务）";
   }
   const goalInput = $("gGoal");
   if (goalInput) {
     goalInput.placeholder = mode === "debate"
       ? "可空：对辩论的额外要求"
+      : mode === "free" ? "描述大家要自由讨论的议题"
       : "描述你要智能体们协同完成的需求";
+  }
+  const joinInput = $("joinInput");
+  if (joinInput) {
+    joinInput.placeholder = mode === "free"
+      ? "随时插话参与讨论：@某位成员 只唤醒它，@所有人 唤醒全体（Enter 发送）"
+      : "你可以随时插话，或用 @所有人 召集全体成员（Enter 发送）";
   }
 }
 
@@ -294,9 +370,26 @@ async function openGroup(gid, opts) {
 function renderGroup() {
   const g = currentGroup;
   if (!g) return;
+  // 重绘成员行后，按本群最近一次已知状态恢复徽章（不跨群复用）
+  const cache = statusCache();
+  setTimeout(() => {
+    Object.keys(cache).forEach(nm => {
+      const st = cache[nm];
+      if (st && st.status && st.status !== "idle") {
+        setMemberStatus(nm, st.status, st.note || "");
+      }
+    });
+  }, 0);
   $("swarmTitle").textContent =
-    (isDebateGroup(g) ? "⚔️ " : "🐝 ") + (g.name || "协同群");
+    (isDebateGroup(g) ? "⚔️ " : isFreeGroup(g) ? "💬 " : "🐝 ")
+    + (g.name || "协同群");
   setStatus(g.status);
+  const joinInput = $("joinInput");
+  if (joinInput) {
+    joinInput.placeholder = isFreeGroup(g)
+      ? "随时插话参与讨论：@某位成员 只唤醒它，@所有人 唤醒全体（Enter 发送）"
+      : "你可以随时插话，或用 @所有人 召集全体成员（Enter 发送）";
+  }
   // 成员栏
   const ml = $("memberList");
   let memBox = $("memberBox");
@@ -306,6 +399,9 @@ function renderGroup() {
     ml.appendChild(memBox);
   }
   memBox.innerHTML = "";
+  const me = $("memberEmpty");
+  if (me) me.style.display = (g.members || []).length ? "none" : "";
+  const coordName = g.coordinator || "";
   (g.members || []).forEach(m => {
     const row = el("div", "member-row");
     const dot = el("span", "member-dot idle");
@@ -313,18 +409,50 @@ function renderGroup() {
     dot.dataset.agent = m.name;
     row.appendChild(dot);
     row.appendChild(el("span", null, m.name));
-    ml.appendChild(row);
+    if (coordName && !isFreeGroup(g) && m.name === coordName) {
+      const tag = el("span", "coord-tag",
+        isDebateGroup(g) ? "主持人" : "协调者");
+      row.appendChild(tag);
+    }
+    // 成员控制按钮：暂停/继续/取消（仅群运行中可用）
+    const running = g.status === "running";
+    if (running) {
+      const ctrl = el("span", "member-ctrl");
+      const mkBtn = (label, action, cls) => {
+        const b = el("button", "btn mini " + (cls || ""), label);
+        b.onclick = async (ev) => {
+          ev.stopPropagation();
+          try {
+            await api("/api/swarm/member/control",
+                      { id: g.id, agent: m.name, action: action });
+          } catch (e) { /* 忽略 */ }
+        };
+        return b;
+      };
+      ctrl.appendChild(mkBtn("⏸", "pause"));
+      ctrl.appendChild(mkBtn("▶", "resume"));
+      ctrl.appendChild(mkBtn("⏹", "cancel", "danger"));
+      row.appendChild(ctrl);
+    }
+    memBox.appendChild(row);
   });
   // 时间线
   const tl = $("timeline");
   tl.innerHTML = "";
   if (g.goal) tl.appendChild(el("div", "swarm-goal", g.goal));
-  (g.messages || []).forEach(m => tl.appendChild(renderMsg(m)));
+  // 历史消息里的 kind=status 是程序启动提示，不是成员输出，不渲染
+  (g.messages || []).forEach(m => {
+    if (m.kind !== "status") tl.appendChild(renderMsg(m));
+  });
   tl.scrollTop = tl.scrollHeight;
 }
 
 function isDebateGroup(g) {
   return !!(g && g.mode === "debate");
+}
+
+function isFreeGroup(g) {
+  return !!(g && g.mode === "free");
 }
 
 function renderMsg(m) {
@@ -337,12 +465,29 @@ function renderMsg(m) {
   if (m.kind === "result") bub.classList.add("result");
   if (m.kind === "summary") bub.classList.add("summary");
   bub.appendChild(el("div", "sender", m.sender + " · " + kindLabel(m.kind)));
-  let content = esc(m.content);
-  // @提及高亮
-  (m.mentions || []).forEach(n => {
-    content = content.replace(new RegExp("@" + esc(n), "g"),
-      '<span class="mention-tag">@' + esc(n) + "</span>");
+  let raw = String(m.content == null ? "" : m.content);
+  // @提及高亮：先转义正则元字符，在原文上替换成占位符再统一 esc，
+  // 避免名字含 . ( [ 等字符时正则抛错或误匹配
+  const mentions = (m.mentions || []).map(x => String(x || "")).filter(Boolean);
+  const hasAll = mentions.includes("所有人");
+  if (hasAll) {
+    ["@所有人", "@全体", "@大家", "@all", "@ALL", "@All"].forEach(tok => {
+      raw = raw.replace(new RegExp(regEsc(tok), "g"), "\u0000" + tok + "\u0000");
+    });
+  }
+  mentions.forEach(name => {
+    if (!name || name === "所有人") return;
+    const re = new RegExp("@" + regEsc(name), "g");
+    if (re.test(raw)) {
+      raw = raw.replace(re, "\u0000@" + name + "\u0000");
+    } else if (!hasAll) {
+      // @所有人 的消息不再逐个补成员标签，避免刷屏
+      raw += " \u0000@" + name + "\u0000";
+    }
   });
+  const content = esc(raw).replace(
+    /\u0000@([^\u0000]+)\u0000/g,
+    (_, nm) => '<span class="mention-tag">@' + esc(nm) + "</span>");
   const body = el("div");
   body.innerHTML = content;
   bub.appendChild(body);
@@ -352,7 +497,7 @@ function renderMsg(m) {
 
 function kindLabel(k) {
   return ({ status: "状态", result: "成果", mention: "@提及",
-            dispatch: "派发", speech: "发言", summary: "总结",
+            dispatch: "派发", notice: "主持", speech: "发言", summary: "总结",
             user: "用户插话", error: "错误" })[k] || k;
 }
 
@@ -362,14 +507,51 @@ function setStatus(st) {
   s.style.display = "";
   s.className = "swarm-status " + (st === "running" ? "running"
     : (st === "done" ? "done" : ""));
-  s.textContent = ({ running: "协同中", done: "已完成", aborted: "已停止",
-                     exhausted: "轮次用尽", error: "出错" })[st] || st;
+  s.textContent = (st === "running" && isFreeGroup(currentGroup)
+    ? "讨论中"
+    : ({ running: "协同中", done: "已完成", aborted: "已停止",
+        exhausted: "轮次用尽", error: "出错" })[st] || st);
   $("btnStop").style.display = st === "running" ? "" : "none";
 }
 
+const MEMBER_STATUS_LABEL = { idle: "空闲", busy: "执行中", blocked: "受阻",
+                              done: "已完成", hand: "举手", paused: "已暂停",
+                              cancelled: "已取消", speaking: "发言中" };
+
 function setMemberBusy(name, busy) {
-  const dot = document.querySelector('.member-dot[data-agent="' + name + '"]');
+  const dot = document.querySelector(
+    '.member-dot[data-agent="' + attrEsc(name) + '"]');
   if (dot) dot.className = "member-dot " + (busy ? "busy" : "idle");
+}
+
+// 成员状态缓存：gid -> {name: {status, note}}，按群隔离，成员行重绘后恢复徽章
+const statusCacheByGroup = {};
+function statusCache() {
+  if (!currentGroup) return {};
+  if (!statusCacheByGroup[currentGroup.id]) statusCacheByGroup[currentGroup.id] = {};
+  return statusCacheByGroup[currentGroup.id];
+}
+
+// 成员状态徽章：挂在 .member-row（不是 10px 的圆点）名字后面，空闲不显示
+function setMemberStatus(name, status, note) {
+  statusCache()[name] = { status: status, note: note || "" };
+  const dot = document.querySelector(
+    '.member-dot[data-agent="' + attrEsc(name) + '"]');
+  const row = dot ? dot.closest(".member-row") : null;
+  if (!row) return;
+  let badge = row.querySelector(".member-status");
+  const label = MEMBER_STATUS_LABEL[status] || status;
+  if (!status || status === "idle") {
+    if (badge) badge.remove();
+    return;
+  }
+  if (!badge) {
+    badge = el("span", "member-status");
+    row.appendChild(badge);
+  }
+  badge.className = "member-status st-" + status;
+  badge.textContent = label + (note ? "（" + note + "）" : "");
+  badge.title = note || "";
 }
 
 // ---------- SSE 流 ----------
@@ -413,6 +595,10 @@ async function runGroup(gid) {
 }
 
 function handleSwarmEvent(o) {
+  if (o.type === "member_status") {
+    setMemberStatus(o.agent, o.status, o.note || "");
+    return;
+  }
   const tl = $("timeline");
   switch (o.type) {
     case "swarm_start":
@@ -420,22 +606,31 @@ function handleSwarmEvent(o) {
       break;
     case "swarm_dispatch":
       setMemberBusy(o.assignee, true);
-      pushMsg({ sender: isDebateGroup(currentGroup) ? "主持人"
-                : (currentGroup ? currentGroup.coordinator : "协调者"),
-                kind: "dispatch", content: "派发任务给 " + o.assignee + "："
-                + o.instruction, mentions: [o.assignee] });
+      if (isDebateGroup(currentGroup)) {
+        pushMsg({ sender: "主持人", kind: "notice",
+                  content: "请 @" + o.assignee + " 发言。",
+                  mentions: [o.assignee] });
+      } else {
+        pushMsg({ sender: currentGroup ? currentGroup.coordinator : "协调者",
+                  kind: "dispatch",
+                  content: "派发任务给 @" + o.assignee + "："
+                  + o.instruction, mentions: [o.assignee] });
+      }
       break;
     case "swarm_member_start":
       setMemberBusy(o.agent, true);
       break;
     case "swarm_member_done":
       setMemberBusy(o.agent, false);
-      pushMsg({ sender: o.agent, kind: o.kind || "result", content: o.content });
+      pushMsg({ sender: o.agent, kind: o.kind || "result",
+                content: o.content, mentions: o.mentions || [] });
       refreshPanel();
       break;
     case "swarm_member_error":
       setMemberBusy(o.agent, false);
-      pushMsg({ sender: o.agent, kind: "error", content: o.error });
+      pushMsg({ id: o.message_id, sender: o.agent, kind: "error",
+                content: o.error });
+      refreshPanel();
       break;
     case "swarm_message":
       if (o.message) pushMsg(o.message);
@@ -453,8 +648,9 @@ function handleSwarmEvent(o) {
 }
 
 function pushMsg(m) {
-  if (!currentGroup) return;
+  if (!currentGroup || !m || m.kind === "status") return;
   currentGroup.messages = currentGroup.messages || [];
+  if (m.id && currentGroup.messages.some(x => x.id === m.id)) return;
   currentGroup.messages.push(m);
   const tl = $("timeline");
   tl.appendChild(renderMsg(m));
@@ -510,8 +706,17 @@ function renderTasks(tasks) {
     const badge = el("span", "st st-" + st, st);
     item.appendChild(badge);
     const title = t.title || t.instruction || tid;
-    item.appendChild(el("span", null, " " + String(title).slice(0, 60)));
+    const titleEl = el("span", null, " " + String(title).slice(0, 60));
+    titleEl.title = String(t.instruction || title);
+    item.appendChild(titleEl);
     if (t.assignee) item.appendChild(el("span", "task-assignee", " → " + t.assignee));
+    if (t.depends_on && t.depends_on.length) {
+      item.appendChild(el("span", "task-meta",
+        " ⏳ 依赖 " + t.depends_on.length + " 项"));
+    }
+    if (t.error) {
+      item.appendChild(el("span", "task-meta err", " ⚠ " + String(t.error).slice(0, 80)));
+    }
     taskList.appendChild(item);
     if (t.result) {
       item.appendChild(el("div", "task-result", String(t.result).slice(0, 300)));
@@ -524,7 +729,9 @@ function renderPanelFromGroup() {
   const taskList = $("taskList");
   taskList.innerHTML = "";
   const results = (currentGroup.messages || []).filter(m =>
-    m.kind === "result" || (isDebateGroup(currentGroup) && m.kind === "speech"));
+    (isDebateGroup(currentGroup) || isFreeGroup(currentGroup))
+      ? (m.kind === "speech" || m.kind === "result")
+      : m.kind === "result");
   if (!results.length) {
     taskList.appendChild(el("div", "empty-hint", "暂无成果"));
     return;
@@ -572,6 +779,13 @@ function init() {
     });
   }
   $("btnJoin").onclick = joinGroup;
+  if ($("btnMentionAll")) $("btnMentionAll").onclick = () => {
+    const inp = $("joinInput");
+    if (!inp.value.includes("@所有人")) {
+      inp.value = (inp.value ? inp.value + " " : "") + "@所有人 ";
+    }
+    inp.focus();
+  };
   $("btnStop").onclick = stopGroup;
   $("joinInput").addEventListener("keydown", e => {
     if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); joinGroup(); }

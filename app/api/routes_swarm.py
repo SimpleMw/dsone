@@ -5,7 +5,7 @@
   POST /api/swarm/agent/save      新增/更新智能体
   POST /api/swarm/agent/delete    删除智能体
   GET  /api/swarm/groups          群列表
-  POST /api/swarm/group/create    建群（mode=coordinate|debate, rounds=N）
+  POST /api/swarm/group/create    建群（mode=coordinate|debate|free, rounds=N）
   POST /api/swarm/group/delete    删群
   GET  /api/swarm/group           群详情（含消息流）
   POST /api/swarm/group/run       启动群任务（SSE 流式推送协同过程）
@@ -77,7 +77,11 @@ def _handle_agent_delete(self):
     if "_parse_error" in payload:
         self._json_error(400, "JSON 解析失败：" + payload["_parse_error"])
         return
-    ok = swarm.delete_agent(str(payload.get("id") or ""))
+    try:
+        ok = swarm.delete_agent(str(payload.get("id") or ""))
+    except ValueError as e:
+        self._json_error(400, str(e))
+        return
     self._json(200, {"ok": ok})
 
 
@@ -105,7 +109,12 @@ def _handle_group_create(self):
             member_notes=payload.get("member_notes") or {},
             file_isolation=bool(payload.get("file_isolation")),
             mode=str(payload.get("mode") or "coordinate"),
-            rounds=int(payload.get("rounds") or 6))
+            rounds=int(payload.get("rounds") or 6),
+            free_speech=payload.get("free_speech"),
+            free_rounds=payload.get("free_rounds"),
+            free_turns=payload.get("free_turns"),
+            free_interval=payload.get("free_interval"),
+            max_rounds=payload.get("max_rounds"))
     except ValueError as e:
         self._json_error(400, str(e))
         return
@@ -161,6 +170,22 @@ def _handle_group_join(self):
         return
     ok = swarm.join_group(gid, content)
     self._json(200, {"ok": ok})
+
+
+def _handle_member_control(self):
+    """用户侧成员控制：pause / resume / cancel 某个正在运行的成员。"""
+    payload = self._read_json()
+    if "_parse_error" in payload:
+        self._json_error(400, "JSON 解析失败：" + payload["_parse_error"])
+        return
+    gid = str(payload.get("id") or "")
+    name = str(payload.get("agent") or "").strip()
+    action = str(payload.get("action") or "").strip()
+    if not name or not action:
+        self._json_error(400, "agent 与 action 不能为空")
+        return
+    result = swarm.member_control(gid, name, action)
+    self._json(200 if result.get("ok") else 400, result)
 
 
 def _handle_group_stop(self):
