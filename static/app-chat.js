@@ -1663,28 +1663,30 @@ function showTruncNote(bubble, text) {
 // ===================== 语音：自动发送 / 自动朗读 / 语音对话模式 =====================
 // 2026-12-02 解耦：原「语音对话模式」一个开关捆绑三件事（自动发送 + 自动朗读 +
 // 服务端 voice_mode 降级：关思考/收窄工具）。拆成三个独立开关：
-//   · _voice.autoSend  输入区「⚡ 自动发送」：ASR 断句后直接发送，不发 voice_mode，
+//   · _voice.autoSend  语音自动发送：ASR 断句后直接发送，不发 voice_mode，
 //                      Agent 模式（工具/思考）完整保留；
-//   · _voice.autoRead  顶栏「🔊 自动朗读」：回复完成自动朗读（任何来源的回复都读）；
-//   · _voice.auto      原「🎧 语音对话模式」保留：三件事一起开（含 voice_mode 降级）。
+//   · _voice.autoRead  回复自动朗读：回复完成自动朗读（任何来源的回复都读）；
+//   · _voice.auto      🎧 语音对话模式：三件事一起开（含 voice_mode 降级）。
 // 两个独立开关持久化到 localStorage（刷新后保留，默认关）；🎧 是本会话总模式，
 // 不落盘，开启时两个独立开关视为「生效中」一起高亮，退出后恢复各自偏好。
-// 注意：initVoiceAutoToggles() 必须在文件末尾 const _voice 定义之后调用；_voice 是
+// 2026-12-30：「⚙ 设置 → 语音」面板新增开关区（回复自动朗读 / 语音自动发送 /
+// 🎧 语音对话模式），与顶栏三个开关按钮共用 _paintVoiceToggles() 绘制，状态一致。
+// 注意：initVoiceAutoToggles() 必须在 const _voice 定义之后调用；_voice 是
 // const，提前访问会触发暂时性死区（TDZ）报错，直接中断整个 app.js 的顶层执行。
-function _paintVoiceToggle(b, on) {
-  if (!b) return;
-  b.classList.toggle("on", on);
-  b.style.background = on ? "#1d4ed8" : "";
-  b.style.color = on ? "#fff" : "";
-}
 function _voicePref(k, on) {
   try { localStorage.setItem("dsone_voice_" + k, on ? "1" : "0"); } catch (e) {}
 }
 function _readVoicePref(k) {
   try { return localStorage.getItem("dsone_voice_" + k) === "1"; } catch (e) { return false; }
 }
-// 三个按钮统一绘制：🎧 开启时两个独立开关按「生效中」高亮，避免显示与实际行为矛盾。
-// 只读 _voice，不改 localStorage 里的独立偏好。
+function _paintVoiceToggle(b, on) {
+  if (!b) return;
+  b.classList.toggle("on", on);
+  b.style.background = on ? "#1d4ed8" : "";
+  b.style.color = on ? "#fff" : "";
+}
+// 顶栏三按钮 + 设置面板开关区统一绘制：🎧 开启时两个独立开关按「生效中」勾选/高亮，
+// 避免显示与实际行为矛盾。只读 _voice，不改 localStorage 里的独立偏好。
 function _paintVoiceToggles() {
   const sendOn = _voice.auto || _voice.autoSend;
   const readOn = _voice.auto || _voice.autoRead;
@@ -1703,6 +1705,12 @@ function _paintVoiceToggles() {
   if (va) va.title = _voice.auto
     ? "语音对话模式：开（再点退出）"
     : "语音对话模式：关（点一下开启：自动发送 + 自动朗读 + 轻量对话）";
+  const chk1 = document.getElementById("voiceAutoReadChk");
+  const chk2 = document.getElementById("voiceAutoSendChk");
+  const chk3 = document.getElementById("voiceModeChk");
+  if (chk1) chk1.checked = readOn;
+  if (chk2) chk2.checked = sendOn;
+  if (chk3) chk3.checked = _voice.auto;
 }
 function setVoiceAutoSend(on) {
   _voice.autoSend = !!on;
@@ -1728,11 +1736,18 @@ function initVoiceAutoToggles() {
   if (sb) sb.addEventListener("click", () => setVoiceAutoSend(!_voice.autoSend));
   const rb = document.getElementById("voiceAutoReadBtn");
   if (rb) rb.addEventListener("click", () => setVoiceAutoRead(!_voice.autoRead));
+  // 设置面板里的三个开关（与顶栏按钮共用同一组 setter / 绘制函数）
+  const pr = document.getElementById("voiceAutoReadChk");
+  if (pr) pr.addEventListener("change", () => setVoiceAutoRead(pr.checked));
+  const ps = document.getElementById("voiceAutoSendChk");
+  if (ps) ps.addEventListener("change", () => setVoiceAutoSend(ps.checked));
+  const pm = document.getElementById("voiceModeChk");
+  if (pm) pm.addEventListener("change", () => setVoiceAuto(pm.checked));
   _paintVoiceToggles();
 }
 const _voiceAutoBtn = document.getElementById("voiceAutoBtn");
 if (_voiceAutoBtn) _voiceAutoBtn.addEventListener("click", () => setVoiceAuto(!_voice.auto));
-// initVoiceAutoToggles() 的调用放在 const _voice 定义之后（本文件语音段），见上方说明。
+// initVoiceAutoToggles() 的调用放在 const _voice 定义之后（app-voice.js），见上方说明。
 
 // ===================== SSE 消费（/api/chat 与 /api/chat/stream 共用） =====================
 // 回合与连接解耦后，/api/chat 的本连接只是第一个"观看者"；刷新后重连走

@@ -689,10 +689,10 @@ _VOICE_DEFAULTS: dict[str, Any] = {
     "vad_min_silence": 0.30,    # 段尾静音多久封段（秒）
     "vad_min_speech": 0.15,     # 短于此的语音段视为噪声（秒）
     "tts_threads": 4,
-    "tts_sid": 47,          # 默认音色：47=zf_xiaoxiao 中文女声（中文女声 45~48，详见 README）
     # 默认用 Matcha zh-en 修复版：离线、中英混读、首帧最快。模型未放置时
-    # 可在设置面板切回 auto / edge（在线）或 kokoro（本地 24k）。
-    "tts_engine": "matcha",  # auto=edge 优先失败回退本地; edge=仅在线; kokoro/matcha/melo=仅本地
+    # 可在设置面板切回 auto / edge（在线）或 melo（本地 44.1k）。
+    # （Kokoro 引擎已于 2026-12-30 移除；tts_sid 字段废弃，旧配置会被忽略。）
+    "tts_engine": "matcha",  # auto=edge 优先失败回退本地; edge=仅在线; matcha/melo=仅本地
     "tts_edge_voice": "zh-CN-XiaoxiaoNeural",  # edge-tts 音色（晓晓）
     "tts_speed": 1.0,
     "tts_chunk_chars": 40,      # 送进引擎的单个文本块长度（增量朗读首句延迟，实测 30~40 最佳）
@@ -716,9 +716,8 @@ def get_voice_config() -> dict[str, Any]:
 # 允许前端「语音」面板编辑的 voice 字段白名单：(类型, 取值范围 / 枚举 / None)。
 # 不在表内的字段一律拒绝，避免把模型目录、线程数等敏感项从界面写坏。
 _VOICE_FIELD_SCHEMA: dict[str, tuple[str, tuple[int, int] | tuple[str, ...] | None]] = {
-    "tts_engine": ("enum", ("auto", "edge", "kokoro", "matcha", "melo")),
+    "tts_engine": ("enum", ("auto", "edge", "matcha", "melo")),
     "tts_edge_voice": ("str", None),
-    "tts_sid": ("int", (1, 256)),
     "tts_speed": ("float", (0.5, 2.0)),
     "mode": ("bool", None),
 }
