@@ -305,6 +305,47 @@ class Handler(BaseHTTPRequestHandler):
         from .api import routes_voice
         return routes_voice._handle_tts(self)
 
+    # ---------- Swarm 多智能体协同群聊 ----------
+    def _handle_swarm_agents_get(self):
+        from .api import routes_swarm
+        return routes_swarm._handle_agents_get(self)
+
+    def _handle_swarm_agent_save(self):
+        from .api import routes_swarm
+        return routes_swarm._handle_agent_save(self)
+
+    def _handle_swarm_agent_delete(self):
+        from .api import routes_swarm
+        return routes_swarm._handle_agent_delete(self)
+
+    def _handle_swarm_groups_get(self):
+        from .api import routes_swarm
+        return routes_swarm._handle_groups_get(self)
+
+    def _handle_swarm_group_create(self):
+        from .api import routes_swarm
+        return routes_swarm._handle_group_create(self)
+
+    def _handle_swarm_group_delete(self):
+        from .api import routes_swarm
+        return routes_swarm._handle_group_delete(self)
+
+    def _handle_swarm_group_get(self, parsed_path):
+        from .api import routes_swarm
+        return routes_swarm._handle_group_get(self)
+
+    def _handle_swarm_group_run(self):
+        from .api import routes_swarm
+        return routes_swarm._handle_group_run(self)
+
+    def _handle_swarm_group_stop(self):
+        from .api import routes_swarm
+        return routes_swarm._handle_group_stop(self)
+
+    def _handle_swarm_group_join(self):
+        from .api import routes_swarm
+        return routes_swarm._handle_group_join(self)
+
     # ---------- Agent 痕迹：读取（供前端刷新后回放） ----------
     def _handle_agent_history_get(self, parsed_path):
         from .api import routes_history

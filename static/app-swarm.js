@@ -1,0 +1,374 @@
+/* dsone 协同作战室（swarm）前端逻辑。
+ * 独立页面，不依赖 app-core/app-chat（避免顶层 DOM 初始化报错），
+ * 自带轻量工具函数。SSE 消费沿用 fetch stream + \n\n 切块模式。
+ */
+"use strict";
+
+// ---------- 轻量工具 ----------
+function $(id) { return document.getElementById(id); }
+function el(tag, cls, text) {
+  const e = document.createElement(tag);
+  if (cls) e.className = cls;
+  if (text != null) e.textContent = text;
+  return e;
+}
+function esc(s) {
+  return String(s == null ? "" : s)
+    .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
+}
+function toast(msg, level) {
+  level = level || "ok";
+  const t = el("div", "toast toast-" + level, msg);
+  document.body.appendChild(t);
+  setTimeout(() => t.remove(), level === "err" ? 5000 : 2500);
+}
+async function api(path, body) {
+  const opt = body == null ? {} : {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  };
+  const r = await fetch(path, opt);
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok || j.ok === false) throw new Error(j.error || ("HTTP " + r.status));
+  return j;
+}
+
+// ---------- 全局状态 ----------
+let currentGroup = null;      // 当前打开的群详情
+let agentCache = [];          // 智能体注册表缓存
+let esReader = null;          // 当前 SSE reader（切群/停止时取消）
+const agentColorByName = {};  // 名字 -> 颜色
+
+// ---------- 智能体管理 ----------
+async function loadAgents() {
+  try {
+    const j = await api("/api/swarm/agents");
+    agentCache = j.agents || [];
+    agentCache.forEach(a => { agentColorByName[a.name] = a.color; });
+    renderAgentList();
+    renderMemberCheckboxes();
+  } catch (e) { toast("加载智能体失败：" + e.message, "err"); }
+}
+
+function renderAgentList() {
+  const box = $("agentList");
+  box.innerHTML = "";
+  if (!agentCache.length) {
+    box.appendChild(el("div", "empty-hint", "还没有智能体，下面新增一个"));
+    return;
+  }
+  agentCache.forEach(a => {
+    const row = el("div", "swarm-list-row");
+    const dot = el("span", "member-dot");
+    dot.style.background = a.color;
+    row.appendChild(dot);
+    row.appendChild(el("span", null, a.name));
+    const sp = el("span", "sp");
+    row.appendChild(sp);
+    const edit = el("button", "btn mini", "编辑");
+    edit.onclick = () => {
+      $("agName").value = a.name;
+      $("agPersona").value = a.persona || "";
+      $("agModel").value = a.model_id || "";
+      $("agName").dataset.editId = a.id;
+    };
+    const del = el("button", "btn mini danger", "删除");
+    del.onclick = async () => {
+      if (!confirm("删除智能体「" + a.name + "」？")) return;
+      try { await api("/api/swarm/agent/delete", { id: a.id });
+            toast("已删除"); loadAgents(); }
+      catch (e) { toast(e.message, "err"); }
+    };
+    row.appendChild(edit); row.appendChild(del);
+    box.appendChild(row);
+  });
+}
+
+function renderMemberCheckboxes() {
+  const box = $("memberCheckboxes");
+  box.innerHTML = "";
+  if (!agentCache.length) {
+    box.appendChild(el("div", "empty-hint", "请先在「智能体管理」里创建智能体"));
+    return;
+  }
+  agentCache.forEach(a => {
+    const lab = el("label", "agent-check");
+    const cb = el("input");
+    cb.type = "checkbox"; cb.value = a.id;
+    lab.appendChild(cb);
+    const dot = el("span", "member-dot");
+    dot.style.background = a.color;
+    lab.appendChild(dot);
+    lab.appendChild(el("span", null, a.name));
+    box.appendChild(lab);
+  });
+}
+
+async function saveAgent() {
+  const name = $("agName").value.trim();
+  if (!name) { toast("名字不能为空", "warn"); return; }
+  try {
+    await api("/api/swarm/agent/save", {
+      id: $("agName").dataset.editId || "",
+      name, persona: $("agPersona").value, model_id: $("agModel").value.trim(),
+    });
+    $("agName").dataset.editId = "";
+    $("agName").value = ""; $("agPersona").value = ""; $("agModel").value = "";
+    toast("智能体已保存");
+    loadAgents();
+  } catch (e) { toast(e.message, "err"); }
+}
+
+// ---------- 群 ----------
+async function createGroup() {
+  const name = $("gName").value.trim();
+  const goal = $("gGoal").value.trim();
+  const ids = Array.from(document.querySelectorAll("#memberCheckboxes input:checked"))
+    .map(x => x.value);
+  if (!ids.length) { toast("至少勾选一个成员", "warn"); return; }
+  if (!goal) { toast("需求不能为空", "warn"); return; }
+  try {
+    const j = await api("/api/swarm/group/create",
+      { name, member_ids: ids, goal });
+    $("groupModal").classList.remove("show");
+    toast("群已创建，启动协同…");
+    openGroup(j.group.id);
+  } catch (e) { toast(e.message, "err"); }
+}
+
+async function openGroup(gid) {
+  stopStream();
+  try {
+    const j = await api("/api/swarm/group?id=" + encodeURIComponent(gid));
+    currentGroup = j.group;
+    renderGroup();
+    runGroup(gid);
+  } catch (e) { toast("打开群失败：" + e.message, "err"); }
+}
+
+function renderGroup() {
+  const g = currentGroup;
+  if (!g) return;
+  $("swarmTitle").textContent = "🐝 " + (g.name || "协同群");
+  setStatus(g.status);
+  // 成员栏
+  const ml = $("memberList");
+  ml.innerHTML = "<h3>群成员</h3>";
+  (g.members || []).forEach(m => {
+    const row = el("div", "member-row");
+    const dot = el("span", "member-dot idle");
+    dot.style.background = agentColorByName[m.name] || "#888";
+    dot.dataset.agent = m.name;
+    row.appendChild(dot);
+    row.appendChild(el("span", null, m.name));
+    ml.appendChild(row);
+  });
+  // 时间线
+  const tl = $("timeline");
+  tl.innerHTML = "";
+  if (g.goal) tl.appendChild(el("div", "swarm-goal", g.goal));
+  (g.messages || []).forEach(m => tl.appendChild(renderMsg(m)));
+  tl.scrollTop = tl.scrollHeight;
+}
+
+function renderMsg(m) {
+  const wrap = el("div", "swarm-msg");
+  const av = el("div", "swarm-avatar", (m.sender || "?").slice(0, 1));
+  av.style.background = agentColorByName[m.sender] || "#666";
+  wrap.appendChild(av);
+  const bub = el("div", "swarm-bubble");
+  if (m.kind === "mention") bub.classList.add("mention");
+  if (m.kind === "result") bub.classList.add("result");
+  if (m.kind === "summary") bub.classList.add("summary");
+  bub.appendChild(el("div", "sender", m.sender + " · " + kindLabel(m.kind)));
+  let content = esc(m.content);
+  // @提及高亮
+  (m.mentions || []).forEach(n => {
+    content = content.replace(new RegExp("@" + esc(n), "g"),
+      '<span class="mention-tag">@' + esc(n) + "</span>");
+  });
+  const body = el("div");
+  body.innerHTML = content;
+  bub.appendChild(body);
+  wrap.appendChild(bub);
+  return wrap;
+}
+
+function kindLabel(k) {
+  return ({ status: "状态", result: "成果", mention: "@提及",
+            dispatch: "派发", speech: "发言", summary: "总结",
+            user: "用户插话", error: "错误" })[k] || k;
+}
+
+function setStatus(st) {
+  const s = $("swarmStatus");
+  if (!st || st === "idle") { s.style.display = "none"; return; }
+  s.style.display = "";
+  s.className = "swarm-status " + (st === "running" ? "running"
+    : (st === "done" ? "done" : ""));
+  s.textContent = ({ running: "协同中", done: "已完成", aborted: "已停止",
+                     exhausted: "轮次用尽", error: "出错" })[st] || st;
+  $("btnStop").style.display = st === "running" ? "" : "none";
+}
+
+function setMemberBusy(name, busy) {
+  const dot = document.querySelector('.member-dot[data-agent="' + name + '"]');
+  if (dot) dot.className = "member-dot " + (busy ? "busy" : "idle");
+}
+
+// ---------- SSE 流 ----------
+function stopStream() {
+  if (esReader) { try { esReader.cancel(); } catch (e) {} esReader = null; }
+}
+
+async function runGroup(gid) {
+  stopStream();
+  setStatus("running");
+  let resp;
+  try {
+    resp = await fetch("/api/swarm/group/run", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ id: gid }),
+    });
+  } catch (e) { toast("连接失败：" + e.message, "err"); return; }
+  if (!resp.ok || !resp.body) { toast("启动失败 HTTP " + resp.status, "err");
+    setStatus("error"); return; }
+  esReader = resp.body.getReader();
+  const dec = new TextDecoder();
+  let buf = "";
+  try {
+    while (true) {
+      const { done, value } = await esReader.read();
+      if (done) break;
+      buf += dec.decode(value, { stream: true });
+      let idx;
+      while ((idx = buf.indexOf("\n\n")) >= 0) {
+        const chunk = buf.slice(0, idx); buf = buf.slice(idx + 2);
+        const line = chunk.split("\n").find(l => l.startsWith("data:"));
+        if (!line) continue;
+        let obj;
+        try { obj = JSON.parse(line.slice(5)); } catch (e) { continue; }
+        handleSwarmEvent(obj);
+      }
+    }
+  } catch (e) { /* 连接断开 */ }
+  finally { esReader = null; }
+}
+
+function handleSwarmEvent(o) {
+  const tl = $("timeline");
+  switch (o.type) {
+    case "swarm_start":
+      (o.members || []).forEach(n => setMemberBusy(n, false));
+      break;
+    case "swarm_dispatch":
+      setMemberBusy(o.assignee, true);
+      pushMsg({ sender: currentGroup ? currentGroup.coordinator : "协调者",
+                kind: "dispatch", content: "派发任务给 " + o.assignee + "："
+                + o.instruction, mentions: [o.assignee] });
+      break;
+    case "swarm_member_start":
+      setMemberBusy(o.agent, true);
+      break;
+    case "swarm_member_done":
+      setMemberBusy(o.agent, false);
+      pushMsg({ sender: o.agent, kind: "result", content: o.content });
+      refreshPanel();
+      break;
+    case "swarm_member_error":
+      setMemberBusy(o.agent, false);
+      pushMsg({ sender: o.agent, kind: "error", content: o.error });
+      break;
+    case "swarm_message":
+      if (o.message) pushMsg(o.message);
+      break;
+    case "swarm_done":
+      setStatus(o.status);
+      if (o.summary) pushMsg({ sender: currentGroup ? currentGroup.coordinator
+                : "协调者", kind: "summary", content: o.summary });
+      refreshPanel();
+      break;
+    case "swarm_error":
+      toast("协同出错：" + o.error, "err");
+      break;
+  }
+}
+
+function pushMsg(m) {
+  if (!currentGroup) return;
+  currentGroup.messages = currentGroup.messages || [];
+  currentGroup.messages.push(m);
+  const tl = $("timeline");
+  tl.appendChild(renderMsg(m));
+  tl.scrollTop = tl.scrollHeight;
+}
+
+// ---------- 成果面板 ----------
+async function refreshPanel() {
+  if (!currentGroup) return;
+  try {
+    const j = await api("/api/swarm/group?id=" + encodeURIComponent(currentGroup.id));
+    currentGroup = j.group;
+    // 黑板 + 任务从黑板文件读（group 详情不含黑板，这里用 run 事件累积即可；
+    // 简化：刷新群详情拿最新消息）
+    renderPanelFromGroup();
+  } catch (e) { /* 静默 */ }
+}
+
+function renderPanelFromGroup() {
+  // 黑板数据在编排黑板文件里，群详情接口暂不含；
+  // 一期先展示任务成果（消息流里的 result），黑板面板留二期。
+  const taskList = $("taskList");
+  taskList.innerHTML = "";
+  const results = (currentGroup.messages || []).filter(m => m.kind === "result");
+  if (!results.length) {
+    taskList.appendChild(el("div", "empty-hint", "暂无成果"));
+    return;
+  }
+  results.forEach(m => {
+    const item = el("div", "task-item");
+    item.appendChild(el("span", "st st-done", m.sender));
+    item.appendChild(document.createTextNode(" " + m.content.slice(0, 80)));
+    taskList.appendChild(item);
+  });
+}
+
+// ---------- 用户插话 ----------
+async function joinGroup() {
+  const text = $("joinInput").value.trim();
+  if (!text || !currentGroup) return;
+  $("joinInput").value = "";
+  try {
+    await api("/api/swarm/group/join", { id: currentGroup.id, content: text });
+    pushMsg({ sender: "用户", kind: "user", content: text });
+  } catch (e) { toast(e.message, "err"); }
+}
+
+async function stopGroup() {
+  if (!currentGroup) return;
+  try { await api("/api/swarm/group/stop", { id: currentGroup.id });
+        toast("已发送停止"); }
+  catch (e) { toast(e.message, "err"); }
+}
+
+// ---------- 初始化 ----------
+function init() {
+  $("btnAgents").onclick = () => { loadAgents();
+    $("agentsModal").classList.add("show"); };
+  $("btnCloseAgents").onclick = () => $("agentsModal").classList.remove("show");
+  $("btnSaveAgent").onclick = saveAgent;
+  $("btnNewGroup").onclick = () => { loadAgents();
+    $("groupModal").classList.add("show"); };
+  $("btnCloseGroup").onclick = () => $("groupModal").classList.remove("show");
+  $("btnCreateGroup").onclick = createGroup;
+  $("btnJoin").onclick = joinGroup;
+  $("btnStop").onclick = stopGroup;
+  $("joinInput").addEventListener("keydown", e => {
+    if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); joinGroup(); }
+  });
+  loadAgents();
+}
+document.addEventListener("DOMContentLoaded", init);

@@ -215,6 +215,7 @@ def run_agent_loop(
     force_disable_thinking: bool = False,
     worker_sender: str | None = None,
     worker_bb=None,
+    custom_handler=None,
 ) -> str:
     """
     执行一轮带工具调用的对话，返回最终答案文本（可能为空，如被中断）。
@@ -742,7 +743,7 @@ def run_agent_loop(
                        if stall_cfg["enabled"] else set())
 
         def _exec_one(tc, arguments, command, call_id, task_index=None,
-              _wsender=None, _wbb=None) -> dict:
+              _wsender=None, _wbb=None, _ch=None) -> dict:
             started = time.monotonic()
             bad = (_parse_error_result(arguments)
                    or _placeholder_arguments_result(tc["name"], arguments)
@@ -779,7 +780,8 @@ def run_agent_loop(
                                        task_index=task_index,
                                        skills_ctx=skills_ctx,
                                        worker_sender=_wsender,
-                                       worker_bb=_wbb)
+                                       worker_bb=_wbb,
+                                       custom_handler=_ch)
             except Exception as exc:  # noqa: BLE001
                 # 并行 _worker 里线程内异常原本只打到 stderr，结果缺失、
                 # SSE 与日志都不配对，模型还会看到虚假的「未执行」。
@@ -802,7 +804,8 @@ def run_agent_loop(
                 results_by_id[call_id] = _exec_one(tc, arguments, command, call_id,
                                                   task_index=task_index,
                                                   _wsender=worker_sender,
-                                                  _wbb=worker_bb)
+                                                  _wbb=worker_bb,
+                                                  _ch=custom_handler)
             else:
                 # 并行工具调用：模型一次性返回多个独立命令 → 并发执行，各自独立收发结果。
                 # 任意一条被前端单独取消（/api/cancel 带 task_index / call_id）时，
@@ -813,7 +816,8 @@ def run_agent_loop(
                 def _worker(tc, arguments, command, call_id) -> None:  # noqa: E301
                     r = _exec_one(tc, arguments, command, call_id,
                                   task_index=task_index,
-                                  _wsender=worker_sender, _wbb=worker_bb)
+                                  _wsender=worker_sender, _wbb=worker_bb,
+                                  _ch=custom_handler)
                     with rlock:
                         results_by_id[call_id] = r
 

@@ -394,8 +394,21 @@ def _execute_tool(name: str, arguments: dict, bash_cfg: dict | None,
                   task_index: int | None = None,
                   skills_ctx: dict | None = None,
                   worker_sender: str | None = None,
-                  worker_bb=None) -> dict:
-    """按名称分发执行工具（run_bash / websearch / webfetch / load_skill / MCP）。"""
+                  worker_bb=None,
+                  custom_handler=None) -> dict:
+    """按名称分发执行工具（run_bash / websearch / webfetch / load_skill / MCP）。
+
+    custom_handler: 可选 callable(name, arguments) -> dict | None。非 None 且
+    返回非 None 时，优先于内置分发执行（swarm 的 swarm_plan / swarm_mention
+    等专属工具走这里，不污染内置工具表）。返回 None 则继续走内置分发。
+    """
+    if custom_handler is not None:
+        try:
+            r = custom_handler(name, arguments)
+        except Exception as e:  # noqa: BLE001
+            r = {"ok": False, "error": "custom_handler 异常：" + str(e)}
+        if r is not None:
+            return r
     if mcp_client.is_discovery_tool(name):
         # 按需发现：list 列工具 / describe 查参数 / call 调真实 MCP 工具。
         # 无论元工具被父循环还是子任务调用，都走同一入口。

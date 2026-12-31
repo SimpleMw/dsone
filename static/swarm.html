@@ -1,0 +1,169 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>dsone · 协同作战室</title>
+<link rel="stylesheet" href="/styles.css" />
+<style>
+  /* ===== swarm 页专属样式（复用 styles.css 的变量与 .btn） ===== */
+  body { margin: 0; background: var(--bg); color: var(--text);
+         font-family: system-ui, -apple-system, "Segoe UI", sans-serif; }
+  .swarm-app { display: flex; flex-direction: column; height: 100vh; }
+  .swarm-topbar { display: flex; align-items: center; gap: 10px;
+    padding: 10px 16px; border-bottom: 1px solid var(--border);
+    background: var(--panel); }
+  .swarm-topbar .title { font-weight: 600; font-size: 15px; }
+  .swarm-topbar .sp { flex: 1; }
+  .swarm-status { font-size: 12px; padding: 2px 10px; border-radius: 10px;
+    background: rgba(79,140,255,.15); color: var(--accent); }
+  .swarm-status.running { background: rgba(81,207,102,.15); color: var(--ok); }
+  .swarm-status.done { background: rgba(150,150,150,.15); color: var(--muted); }
+  .swarm-body { display: flex; flex: 1; min-height: 0; }
+  /* 左：成员栏 */
+  .swarm-members { width: 200px; border-right: 1px solid var(--border);
+    padding: 12px; overflow-y: auto; background: var(--panel); }
+  .swarm-members h3 { font-size: 12px; color: var(--muted); margin: 8px 0;
+    text-transform: uppercase; }
+  .member-row { display: flex; align-items: center; gap: 8px; padding: 6px 8px;
+    border-radius: 8px; font-size: 13px; }
+  .member-row:hover { background: rgba(255,255,255,.04); }
+  .member-dot { width: 10px; height: 10px; border-radius: 50%; flex-shrink: 0; }
+  .member-dot.busy { box-shadow: 0 0 0 3px rgba(81,207,102,.3); }
+  .member-dot.idle { opacity: .4; }
+  /* 中：时间线 */
+  .swarm-timeline { flex: 1; overflow-y: auto; padding: 16px 20px; }
+  .swarm-goal { background: var(--panel); border: 1px solid var(--border);
+    border-radius: 10px; padding: 12px 16px; margin-bottom: 16px;
+    font-size: 14px; white-space: pre-wrap; }
+  .swarm-msg { display: flex; gap: 10px; margin-bottom: 14px; }
+  .swarm-avatar { width: 32px; height: 32px; border-radius: 8px; flex-shrink: 0;
+    display: flex; align-items: center; justify-content: center;
+    font-size: 13px; font-weight: 600; color: #fff; }
+  .swarm-bubble { background: var(--panel); border: 1px solid var(--border);
+    border-radius: 10px; padding: 8px 12px; max-width: 75%; font-size: 13px;
+    white-space: pre-wrap; word-break: break-word; }
+  .swarm-bubble .sender { font-size: 11px; color: var(--muted); margin-bottom: 3px; }
+  .swarm-bubble.mention { border-color: var(--accent); }
+  .swarm-bubble.result { border-left: 3px solid var(--ok); }
+  .swarm-bubble.summary { border-left: 3px solid var(--accent);
+    background: rgba(79,140,255,.08); }
+  .swarm-bubble .mention-tag { color: var(--accent); font-weight: 600; }
+  /* 右：成果面板 */
+  .swarm-panel { width: 280px; border-left: 1px solid var(--border);
+    padding: 12px; overflow-y: auto; background: var(--panel); }
+  .swarm-panel h3 { font-size: 12px; color: var(--muted); margin: 10px 0 6px; }
+  .bb-item { background: rgba(255,255,255,.03); border: 1px solid var(--border);
+    border-radius: 8px; padding: 8px 10px; margin-bottom: 8px; font-size: 12px; }
+  .bb-item .bb-key { color: var(--accent); font-weight: 600; margin-bottom: 4px; }
+  .bb-item .bb-val { color: var(--text); white-space: pre-wrap;
+    max-height: 120px; overflow-y: auto; }
+  .task-item { font-size: 12px; padding: 6px 8px; border-radius: 6px;
+    margin-bottom: 6px; background: rgba(255,255,255,.03); }
+  .task-item .st { font-size: 11px; padding: 1px 6px; border-radius: 8px; }
+  .st-done { background: rgba(81,207,102,.2); color: var(--ok); }
+  .st-running { background: rgba(79,140,255,.2); color: var(--accent); }
+  .st-error { background: rgba(255,107,107,.2); color: var(--err); }
+  /* 底部输入 */
+  .swarm-inputbar { display: flex; gap: 8px; padding: 10px 16px;
+    border-top: 1px solid var(--border); background: var(--panel); }
+  .swarm-inputbar textarea { flex: 1; resize: none; height: 40px;
+    background: var(--bg); color: var(--text); border: 1px solid var(--border);
+    border-radius: 8px; padding: 8px 12px; font-size: 13px; }
+  /* 弹层（建群 / 智能体管理） */
+  .swarm-modal { position: fixed; inset: 0; background: rgba(0,0,0,.5);
+    display: none; align-items: center; justify-content: center; z-index: 100; }
+  .swarm-modal.show { display: flex; }
+  .swarm-modal-card { background: var(--panel); border: 1px solid var(--border);
+    border-radius: 12px; padding: 20px; width: 480px; max-height: 80vh;
+    overflow-y: auto; }
+  .swarm-modal-card h2 { margin: 0 0 14px; font-size: 16px; }
+  .swarm-modal-card label { display: block; font-size: 12px; color: var(--muted);
+    margin: 10px 0 4px; }
+  .swarm-modal-card input, .swarm-modal-card textarea, .swarm-modal-card select {
+    width: 100%; box-sizing: border-box; background: var(--bg); color: var(--text);
+    border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px;
+    font-size: 13px; }
+  .swarm-modal-card textarea { resize: vertical; min-height: 60px; }
+  .agent-check { display: flex; align-items: center; gap: 8px; padding: 6px 0;
+    font-size: 13px; }
+  .swarm-list-row { display: flex; align-items: center; gap: 8px;
+    padding: 8px; border-bottom: 1px solid var(--border); font-size: 13px; }
+  .swarm-list-row .sp { flex: 1; }
+  .empty-hint { color: var(--muted); font-size: 13px; padding: 20px;
+    text-align: center; }
+</style>
+</head>
+<body>
+<div class="swarm-app">
+  <div class="swarm-topbar">
+    <a class="btn" href="/" style="text-decoration:none">← 返回</a>
+    <div class="title" id="swarmTitle">🐝 协同作战室</div>
+    <span class="swarm-status" id="swarmStatus" style="display:none"></span>
+    <div class="sp"></div>
+    <button class="btn" id="btnAgents">👥 智能体管理</button>
+    <button class="btn primary" id="btnNewGroup">＋ 新建群</button>
+    <button class="btn" id="btnStop" style="display:none">⏹ 停止</button>
+  </div>
+
+  <div class="swarm-body">
+    <div class="swarm-members" id="memberList">
+      <h3>群成员</h3>
+      <div class="empty-hint">尚未进入群</div>
+    </div>
+    <div class="swarm-timeline" id="timeline">
+      <div class="empty-hint">选择或新建一个协同群，发布需求后智能体们会在这里协同作战。</div>
+    </div>
+    <div class="swarm-panel" id="resultPanel">
+      <h3>📋 共享黑板</h3>
+      <div id="bbList"><div class="empty-hint">暂无数据</div></div>
+      <h3>✅ 任务成果</h3>
+      <div id="taskList"><div class="empty-hint">暂无任务</div></div>
+    </div>
+  </div>
+
+  <div class="swarm-inputbar">
+    <textarea id="joinInput" placeholder="你可以随时插话，协调者下一轮会看到（Enter 发送）"></textarea>
+    <button class="btn primary" id="btnJoin">发送</button>
+  </div>
+</div>
+
+<!-- 智能体管理弹层 -->
+<div class="swarm-modal" id="agentsModal">
+  <div class="swarm-modal-card">
+    <h2>👥 智能体管理</h2>
+    <div id="agentList"></div>
+    <h2 style="margin-top:18px">新增 / 编辑智能体</h2>
+    <label>名字</label>
+    <input id="agName" placeholder="如：前端工程师" />
+    <label>人设提示词</label>
+    <textarea id="agPersona" placeholder="这个角色是谁、擅长什么、说话风格"></textarea>
+    <label>模型（留空=默认）</label>
+    <input id="agModel" placeholder="model_id" />
+    <div style="margin-top:14px; display:flex; gap:8px">
+      <button class="btn primary" id="btnSaveAgent">保存智能体</button>
+      <button class="btn" id="btnCloseAgents">关闭</button>
+    </div>
+  </div>
+</div>
+
+<!-- 新建群弹层 -->
+<div class="swarm-modal" id="groupModal">
+  <div class="swarm-modal-card">
+    <h2>＋ 新建协同群</h2>
+    <label>群名称</label>
+    <input id="gName" placeholder="如：竞品调研" />
+    <label>选择成员（勾选）</label>
+    <div id="memberCheckboxes"></div>
+    <label>需求（发布给智能体的任务）</label>
+    <textarea id="gGoal" placeholder="描述你要智能体们协同完成的需求"></textarea>
+    <div style="margin-top:14px; display:flex; gap:8px">
+      <button class="btn primary" id="btnCreateGroup">创建并启动</button>
+      <button class="btn" id="btnCloseGroup">取消</button>
+    </div>
+  </div>
+</div>
+
+<script src="/app-swarm.js"></script>
+</body>
+</html>

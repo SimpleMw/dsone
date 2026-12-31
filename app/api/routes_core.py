@@ -229,6 +229,12 @@ def do_GET(self):
         self._handle_chat_stream(p)
     elif p.path == "/api/events":
         self._handle_events(p)
+    elif p.path == "/api/swarm/agents":
+        self._handle_swarm_agents_get()
+    elif p.path == "/api/swarm/groups":
+        self._handle_swarm_groups_get()
+    elif p.path == "/api/swarm/group":
+        self._handle_swarm_group_get(p)
     elif p.path.startswith("/api/"):
         self.send_error(404, "Not Found")
     else:
@@ -325,5 +331,19 @@ def do_POST(self):
         self._handle_asr()
     elif path == "/api/tts":
         self._handle_tts()
+    elif path == "/api/swarm/agent/save":
+        self._handle_swarm_agent_save()
+    elif path == "/api/swarm/agent/delete":
+        self._handle_swarm_agent_delete()
+    elif path == "/api/swarm/group/create":
+        self._handle_swarm_group_create()
+    elif path == "/api/swarm/group/delete":
+        self._handle_swarm_group_delete()
+    elif path == "/api/swarm/group/run":
+        self._handle_swarm_group_run()
+    elif path == "/api/swarm/group/stop":
+        self._handle_swarm_group_stop()
+    elif path == "/api/swarm/group/join":
+        self._handle_swarm_group_join()
     else:
         self.send_error(404, "Not Found")
