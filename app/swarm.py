@@ -69,6 +69,40 @@ COORDINATOR_SYSTEM = """你是这个智能体协同群的协调者（coordinator
 - 成员在群里 @ 你求助时，及时回应或调整任务；
 - 所有任务完成且结果可用时，调用 finish 收尾，summary 写最终结论。"""
 
+# ===================== 辩论模式（mode="debate"）=====================
+# 与协调者模式的区别：主持人不派活，只主持开场 / 轮次推进 / 收尾裁决；
+# 成员按轮次轮流发言（正方→反方→…），发言落群消息流 kind="speech"。
+
+DEBATE_HOST_SYSTEM = """你是这个智能体辩论群的主持人（moderator）。你不参与辩论、不表达立场，
+只负责三件事：开场、推进轮次、收尾裁决。
+
+你必须调用 swarm_plan 工具表达下一步动作（每次调用一次）：
+- swarm_plan(action="speak", content="...")：开场时宣布辩题、规则与轮次安排。
+- swarm_plan(action="dispatch", assignee="成员名", instruction="...")：
+  让指定成员发言（推进轮次）。instruction 必须写清：
+  ① 该成员本轮的立场（正方立论 / 反方驳论 / 总结陈词等）；
+  ② 要求它先读群聊最近消息，针对对方上一轮观点做出回应，不许自说自话；
+  ③ 要求它用 bb_write 把本轮核心论点写入黑板（键名如 pro-r2 / con-r2）。
+- swarm_plan(action="finish", summary="...")：辩论结束，给出最终裁决总结。
+
+规则：
+- 开场只做一次；之后每轮只派一个成员发言，不要一次派多人；
+- 派活前先看群聊最近消息：判断当前轮到谁、上一轮观点是否已被回应；
+- 轮次达到上限、或双方观点已充分交锋时，调用 finish 收尾，
+  summary 写清双方核心论点、胜负判断与理由；
+- 不要重复派发同一成员同一轮次的发言。"""
+
+DEBATE_MEMBER_RULES = """
+
+【辩论模式规则】
+- 你是辩手，不是执行者：不要派活、不要跑长任务，本轮只做一件事——发言；
+- 先读群聊最近消息，明确针对对方上一轮的具体观点做回应，不许自说自话；
+- 发言要求：结论先行 -> 2~3 条核心论据（尽量带事实/数据）-> 点出对方论证的漏洞；
+- 长度控制在 400 字以内，不要复述对方原话；
+- 发言结束后用 bb_write 把本轮核心论点写入共享黑板
+  （正方用 pro-r{轮次}，反方用 con-r{轮次}），便于主持人裁决。"""
+
+
 # ===================== 工具 schema =====================
 
 SWARM_PLAN_TOOL_SCHEMA = {
@@ -227,11 +261,18 @@ def get_group(gid: str) -> dict | None:
     return _read_json(_group_path(gid), None)
 
 
+def is_debate(group: dict | None) -> bool:
+    """群是否为辩论模式（mode="debate"）。旧群无该字段 -> 协调者模式。"""
+    return bool(group) and str(group.get("mode") or "") == "debate"
+
+
 def create_group(name: str, member_ids: list[str], *,
                  coordinator_id: str | None = None,
                  goal: str = "",
                  member_notes: dict[str, str] | None = None,
-                 file_isolation: bool = False) -> dict:
+                 file_isolation: bool = False,
+                 mode: str = "coordinate",
+                 rounds: int = 6) -> dict:
     reg = {a["id"]: a for a in list_agents()}
     members = []
     notes = member_notes or {}
@@ -251,6 +292,8 @@ def create_group(name: str, member_ids: list[str], *,
         "members": members, "coordinator": coord_name,
         "goal": goal, "status": "idle",
         "file_isolation": bool(file_isolation),
+        "mode": "debate" if str(mode or "") == "debate" else "coordinate",
+        "rounds": max(2, min(int(rounds or 6), 20)),
         "created_at": time.time(), "messages": [], "round": 0,
     }
     with _lock:
@@ -259,6 +302,7 @@ def create_group(name: str, member_ids: list[str], *,
         data.setdefault("groups", {})[gid] = {
             "id": gid, "name": group["name"],
             "status": "idle", "created_at": group["created_at"],
+            "mode": group["mode"], "rounds": group["rounds"],
         }
         _write_json(path, data)
         _write_json(_group_path(gid), group)
@@ -383,22 +427,29 @@ def _member_context(group: dict, bb: Blackboard, name: str,
                     instruction: str, cwd: str | None = None) -> list[dict]:
     agents = _agents_by_name(group)
     me = agents.get(name) or {}
-    system_prompt = (
-        "你是智能体协同群「" + str(group.get("name") or "") + "」的成员「"
-        + name + "」。" + str(me.get("persona") or DEFAULT_AGENT_PERSONA)
-        + "\n\n协同规则：\n"
-        "- 群消息流里其他成员的发言与 @ 是你的协作上下文；\n"
-        "- 完成的工作成果用 bb_write 写入共享黑板（键名 kebab-case），"
-        "其他成员启动时会自动看到，不要让别人重复劳动；\n"
-        "- 需要其他成员的数据或澄清时，用 swarm_mention @ 对方；\n"
-        "- 最终把结论作为回复输出，简洁、结论先行。")
+    if is_debate(group):
+        system_prompt = (
+            "你是智能体辩论群「" + str(group.get("name") or "") + "」的辩手「"
+            + name + "」。" + str(me.get("persona") or DEFAULT_AGENT_PERSONA)
+            + DEBATE_MEMBER_RULES)
+    else:
+        system_prompt = (
+            "你是智能体协同群「" + str(group.get("name") or "") + "」的成员「"
+            + name + "」。" + str(me.get("persona") or DEFAULT_AGENT_PERSONA)
+            + "\n\n协同规则：\n"
+            "- 群消息流里其他成员的发言与 @ 是你的协作上下文；\n"
+            "- 完成的工作成果用 bb_write 写入共享黑板（键名 kebab-case），"
+            "其他成员启动时会自动看到，不要让别人重复劳动；\n"
+            "- 需要其他成员的数据或澄清时，用 swarm_mention @ 对方；\n"
+            "- 最终把结论作为回复输出，简洁、结论先行。")
     if cwd:
         system_prompt += (
             "\n\n【文件隔离】本群已开启文件隔离，你的 bash 命令默认在专属目录 "
             + str(cwd) + " 内执行；产出的文件请放在该目录，不要写绝对路径到别处。")
     msgs: list[dict] = [{"role": "system", "content": system_prompt}]
+    head = "【辩题】" if is_debate(group) else "【群任务需求】"
     msgs.append({"role": "user", "content": (
-        "【群任务需求】\n" + str(group.get("goal") or "")
+        head + "\n" + str(group.get("goal") or "")
         + "\n\n【你的任务】\n" + instruction),
         "include_in_context": True})
     snap = bb.snapshot()
@@ -442,10 +493,12 @@ def _run_member(group: dict, bb: Blackboard, name: str,
     with lock:
         if stop_event.is_set():
             return ""
+        debate = is_debate(group)
         sse({"type": "swarm_member_start", "group": gid,
              "agent": name, "task": instruction[:200]})
         _append_msg(group, sender=name, kind="status",
-                    content="开始执行任务：" + instruction[:150])
+                    content=("准备发言：" if debate else "开始执行任务：")
+                            + instruction[:150])
         bb.upsert_task(task_id, title=instruction[:60], status="running",
                        instruction=instruction)
         tid = gid + ":" + name
@@ -495,7 +548,9 @@ def _run_member(group: dict, bb: Blackboard, name: str,
             bb.upsert_task(task_id, status="aborted")
         elif content:
             bb.upsert_task(task_id, status="done", result=content)
-            _append_msg(group, sender=name, kind="result", content=content)
+            _append_msg(group, sender=name,
+                        kind="speech" if debate else "result",
+                        content=content)
             sse({"type": "swarm_member_done", "group": gid,
                  "agent": name, "task_id": task_id,
                  "content": content[:2000]})
@@ -625,6 +680,257 @@ def _dispatch_async(group: dict, bb: Blackboard, stop_event,
          "instruction": d["instruction"]})
 
 
+# ===================== 辩论循环 =====================
+
+def _debate_sides(group: dict) -> tuple[list[str], list[str]]:
+    """按成员 note 划分正反方。note 含"反"→反方，含"正"→正方，其余交替分配。
+
+    返回 (正方名单, 反方名单)。
+    """
+    pro: list[str] = []
+    con: list[str] = []
+    names = [str(m.get("name")) for m in (group.get("members") or [])]
+    notes = {str(m.get("name")): str(m.get("note") or "")
+             for m in (group.get("members") or [])}
+    for i, n in enumerate(names):
+        note = notes.get(n) or ""
+        if "反" in note:
+            con.append(n)
+        elif "正" in note:
+            pro.append(n)
+        else:
+            (pro if i % 2 == 0 else con).append(n)
+    if not pro:
+        pro = names[:1]
+    if not con:
+        con = [n for n in names if n not in pro] or names[-1:]
+    return pro, con
+
+
+def _debate_schedule(group: dict) -> list[tuple[str, str]]:
+    """生成发言轮次表：[(成员名, 立场说明), ...]，长度 = 群 rounds 设置。
+
+    排法：先正反各一轮立论，之后按「正方→反方」交替补充论证 / 驳论，
+    直到用满 rounds。成员多于 2 人时按名单顺序轮流上场。
+    """
+    pro, con = _debate_sides(group)
+    total = max(2, int(group.get("rounds") or 6))
+    order: list[tuple[str, str]] = []
+    pi = ci = 0
+    rnd = 0  # 0 基轮次：第 0 轮立论，第 1 轮驳论，之后补充论证
+    while len(order) < total:
+        if pi < len(pro):
+            order.append((pro[pi], _side_stage(rnd, "正方")))
+            pi += 1
+        if len(order) >= total:
+            break
+        if ci < len(con):
+            order.append((con[ci], _side_stage(rnd, "反方")))
+            ci += 1
+        # 双方名单都用尽后，循环复用最后一位继续加轮（保持正反交替）
+        elif pro and con:
+            pi = 0
+            ci = 0
+            rnd += 1
+            continue
+        else:
+            break
+        rnd += 1
+    return order[:total]
+
+
+def _side_stage(rnd: int, side: str) -> str:
+    """立场阶段标签：第 0 轮=立论，第 1 轮=驳论，之后=补充论证。"""
+    if rnd <= 0:
+        return side + "·立论"
+    if rnd == 1:
+        return side + "·驳论"
+    return side + "·补充论证"
+
+
+def _debate_host_context(group: dict, bb: Blackboard,
+                         user_extra: str = "") -> list[dict]:
+    snap = bb.snapshot()
+    kv_lines = ["- " + str(k) + "：" + str(v)[:400]
+                for k, v in (snap.get("blackboard") or {}).items() if v]
+    speeches = [m for m in (group.get("messages") or [])
+                if m.get("kind") in ("speech", "result")]
+    recent = (group.get("messages") or [])[-12:]
+    schedule = _debate_schedule(group)
+    sched_txt = "\n".join(
+        "第 %d 轮：%s（%s）" % (i + 1, n, side)
+        for i, (n, side) in enumerate(schedule))
+    msgs: list[dict] = [
+        {"role": "system", "content": DEBATE_HOST_SYSTEM},
+        {"role": "user", "content": (
+            "【辩题】\n" + str(group.get("goal") or "")
+            + "\n\n【正方】" + "、".join(_debate_sides(group)[0])
+            + "\n【反方】" + "、".join(_debate_sides(group)[1])
+            + "\n\n【轮次安排（共 %d 轮，当前第 %d 轮）】\n" % (
+                len(schedule), int(group.get("round") or 1)) + sched_txt
+            + "\n\n【已发言记录】\n" + ("\n".join(
+                "[" + str(m.get("sender")) + "] " + str(m.get("content"))[:200]
+                for m in speeches[-8:]) or "（尚无）")
+            + "\n\n【群聊最近消息】\n" + ("\n".join(
+                "[" + str(m.get("sender")) + "] " + str(m.get("content"))[:250]
+                for m in recent) or "（空）")
+            + "\n\n【黑板论点】\n" + ("\n".join(kv_lines) or "（空）"))},
+    ]
+    if user_extra:
+        msgs.append({"role": "user",
+                     "content": "【用户插话】" + user_extra,
+                     "include_in_context": True})
+    return msgs
+
+
+def _debate_host_step(group: dict, bb: Blackboard, stop_event,
+                      sse: Callable[[dict], None],
+                      user_extra: str = "") -> str:
+    """主持人一步：返回 "finish:总结" / "none"（已派发言）/ "retry"。"""
+    gid = group["id"]
+    decisions: list[dict] = []
+
+    def host_sse(obj: dict) -> None:
+        o = dict(obj)
+        o["group"] = gid
+        sse(o)
+
+    def _host_handler(nm: str, args: dict) -> dict | None:
+        if nm != "swarm_plan":
+            return None
+        action = str(args.get("action") or "")
+        if action == "speak":
+            content = str(args.get("content") or "").strip()
+            if content:
+                decisions.append({"action": "speak", "content": content})
+            return {"ok": True, "message": "发言已记录"}
+        if action == "dispatch":
+            assignee = str(args.get("assignee") or "").strip()
+            instruction = str(args.get("instruction") or "").strip()
+            if not instruction:
+                return {"ok": False, "error": "instruction 不能为空"}
+            if assignee not in _agents_by_name(group):
+                return {"ok": False, "error": "辩手不存在：" + assignee}
+            task_id = "debate-" + uuid.uuid4().hex[:6]
+            bb.upsert_task(task_id, title="发言：" + assignee,
+                           status="pending", assignee=assignee,
+                           instruction=instruction)
+            decisions.append({"action": "dispatch", "assignee": assignee,
+                              "instruction": instruction, "task_id": task_id})
+            return {"ok": True, "message": "已请 " + assignee + " 发言"}
+        if action == "finish":
+            decisions.append({"action": "finish",
+                              "summary": str(args.get("summary") or "")})
+            return {"ok": True, "message": "收尾中"}
+        return {"ok": False, "error": "未知 action：" + action}
+
+    try:
+        mcfg = dict(cfg_mod.DEFAULT_CONFIG)
+        model = _build_model(mcfg)
+        msgs = _debate_host_context(group, bb, user_extra)
+        run_agent_loop(msgs, config=mcfg, stop_event=stop_event,
+                       sse=host_sse, tools=[SWARM_PLAN_TOOL_SCHEMA],
+                       model=model, max_rounds=4,
+                       custom_handler=_host_handler)
+    except Exception as e:  # noqa: BLE001
+        sse({"type": "swarm_error", "group": gid, "error": str(e)})
+    if not decisions:
+        return "retry"
+    for d in decisions:
+        if stop_event.is_set():
+            break
+        if d["action"] == "dispatch":
+            _dispatch_async(group, bb, stop_event, sse, d)
+        elif d["action"] == "speak":
+            _append_msg(group, sender=group.get("coordinator") or "主持人",
+                        kind="speech", content=d["content"])
+            sse({"type": "swarm_message", "group": gid,
+                 "message": group["messages"][-1]})
+        elif d["action"] == "finish":
+            return "finish:" + str(d.get("summary") or "")
+    return "none"
+
+
+class _DebateDone(Exception):
+    """辩论循环正常结束的信号：借 run_group 的 finally 统一收尾落盘。"""
+
+
+def _debate_wait_speech(group: dict, bb: Blackboard, stop_event,
+                        before_count: int, timeout: float = 600) -> bool:
+    """等本轮辩手发言落盘（消息数增长或任务终态）。返回是否等到。"""
+    deadline = time.time() + timeout
+    while time.time() < deadline and not stop_event.is_set():
+        if len(group.get("messages") or []) > before_count:
+            return True
+        snap = bb.snapshot()
+        for t in (snap.get("tasks") or {}).values():
+            if t.get("status") in ("done", "error", "aborted"):
+                return True
+        time.sleep(ROUND_INTERVAL)
+    return False
+
+
+def _run_debate(group: dict, bb: Blackboard, stop_event,
+                sse: Callable[[dict], None]) -> tuple[str, str]:
+    """辩论主循环。返回 (status, summary)。"""
+    schedule = _debate_schedule(group)
+    for idx, (name, side) in enumerate(schedule, start=1):
+        if stop_event.is_set():
+            return "aborted", ""
+        group["round"] = idx
+        _save_group(group)
+        user_extra = _drain_joins(group["id"])
+        before = len(group.get("messages") or [])
+        # 主持人决策（开场 / 派发言 / 收尾）
+        for _ in range(3):
+            if stop_event.is_set():
+                return "aborted", ""
+            action = _debate_host_step(group, bb, stop_event, sse,
+                                       user_extra=user_extra)
+            user_extra = ""
+            if action.startswith("finish:"):
+                return "done", action[7:]
+            if action == "none":
+                break
+            # retry：主持人没给动作，再问一次
+        # 主持人没派发言 → 按轮次表兜底直接请当前辩手发言
+        if not any(m.get("kind") == "dispatch" for m in
+                   (group.get("messages") or [])[before:]):
+            # 兜底同样走 _dispatch_async，消息流里留「主持人请 X 发言」痕迹
+            instruction = (
+                "你是本场辩论的「" + side + "」辩手。请就辩题发表第 "
+                + str(idx) + " / " + str(len(schedule)) + " 轮发言："
+                "先读群聊最近消息，针对对方上一轮观点做回应，"
+                "结论先行 + 2~3 条论据，400 字以内；"
+                "发言后用 bb_write 写入黑板（正方 pro-r" + str(idx)
+                + "，反方 con-r" + str(idx) + "）。")
+            task_id = "debate-" + uuid.uuid4().hex[:6]
+            bb.upsert_task(task_id, title="发言：" + name, status="pending",
+                           assignee=name, instruction=instruction)
+            _dispatch_async(group, bb, stop_event, sse,
+                            {"assignee": name, "instruction": instruction,
+                             "task_id": task_id})
+        _debate_wait_speech(group, bb, stop_event, before)
+    # 轮次跑满 → 请主持人裁决
+    group["round"] = len(schedule) + 1
+    _save_group(group)
+    for _ in range(2):
+        if stop_event.is_set():
+            return "aborted", ""
+        action = _debate_host_step(
+            group, bb, stop_event, sse,
+            "轮次已用尽，请给出最终裁决：双方核心论点、胜负判断与理由。")
+        if action.startswith("finish:"):
+            return "done", action[7:]
+        if action == "none":
+            break
+    speeches = [m for m in (group.get("messages") or [])
+                if m.get("kind") in ("speech", "result")]
+    tail = "\n".join("[" + str(m.get("sender")) + "] "
+                      + str(m.get("content"))[:200] for m in speeches[-4:])
+    return "done", "辩论已结束（共 %d 轮）。\n" % len(schedule) + tail
+
+
 # ===================== 群任务主循环 =====================
 
 MAX_ROUNDS = 8
@@ -648,10 +954,16 @@ def run_group(gid: str, *, sse: Callable[[dict], None],
     sse({"type": "swarm_start", "group": gid,
          "goal": group.get("goal"),
          "members": [m.get("name") for m in (group.get("members") or [])],
-         "coordinator": group.get("coordinator")})
+         "coordinator": group.get("coordinator"),
+         "mode": group.get("mode") or "coordinate"})
     summary = ""
     status = "done"
     try:
+        if is_debate(group):
+            status, summary = _run_debate(group, bb, stop, sse)
+            if stop.is_set() and status == "done":
+                status = "aborted"
+            raise _DebateDone
         for rnd in range(1, MAX_ROUNDS + 1):
             if stop.is_set():
                 status = "aborted"
@@ -676,6 +988,8 @@ def run_group(gid: str, *, sse: Callable[[dict], None],
                 time.sleep(ROUND_INTERVAL)
         else:
             status = "exhausted"
+    except _DebateDone:
+        pass
     except Exception as e:  # noqa: BLE001
         status = "error"
         sse({"type": "swarm_error", "group": gid, "error": str(e)})

@@ -39,6 +39,18 @@
     padding: 0 4px; flex-shrink: 0; }
   .group-row:hover .g-del { visibility: visible; }
   .group-row .g-del:hover { color: #ff6b6b; }
+  .mode-pick { display: flex; gap: 8px; }
+  .mode-opt { flex: 1; border: 1px solid var(--border); border-radius: 8px;
+    padding: 8px 10px; cursor: pointer; display: flex; flex-direction: column;
+    gap: 3px; font-size: 12px; transition: border-color .15s; }
+  .mode-opt:hover { border-color: var(--accent); }
+  .mode-opt.active { border-color: var(--accent);
+    background: rgba(79,140,255,.10); }
+  .mode-opt input { display: none; }
+  .mode-opt b { font-size: 13px; }
+  .mode-opt span { color: var(--muted); line-height: 1.45; }
+  .mode-hint { color: var(--muted); font-size: 11px; margin-top: 4px;
+    line-height: 1.5; }
   .member-dot { width: 10px; height: 10px; border-radius: 50%; flex-shrink: 0; }
   .member-dot.busy { box-shadow: 0 0 0 3px rgba(81,207,102,.3); }
   .member-dot.idle { opacity: .4; }
@@ -190,6 +202,24 @@
     <input id="gName" placeholder="如：竞品调研" />
     <label>选择成员（勾选）</label>
     <div id="memberCheckboxes"></div>
+    <label>协同模式</label>
+    <div class="mode-pick" id="gMode">
+      <label class="mode-opt active" data-mode="coordinate">
+        <input type="radio" name="gMode" value="coordinate" checked />
+        <b>协同作战</b><span>群主拆解需求、派活给成员并行执行</span>
+      </label>
+      <label class="mode-opt" data-mode="debate">
+        <input type="radio" name="gMode" value="debate" />
+        <b>辩论对抗</b><span>正反方按轮次轮流发言，主持人收尾裁决</span>
+      </label>
+    </div>
+    <div id="debateOpts" style="display:none">
+      <label>辩题（成员据此展开辩论）</label>
+      <input id="gTopic" placeholder="如：远程办公是否应该成为默认工作方式" />
+      <label>发言轮次（2~20，正反交替）</label>
+      <input id="gRounds" type="number" min="2" max="20" value="6" />
+      <div class="mode-hint">在成员备注里写「正方」或「反方」可指定立场；不写则按勾选顺序交替分配。</div>
+    </div>
     <label>需求（发布给智能体的任务）</label>
     <textarea id="gGoal" placeholder="描述你要智能体们协同完成的需求"></textarea>
     <label class="agent-check" style="margin-top:10px">

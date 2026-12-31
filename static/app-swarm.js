@@ -149,6 +149,7 @@ async function loadGroups() {
 }
 
 function renderGroupList(groups) {
+  // 辩论群名称前加 ⚔️ 便于区分
   const box = $("groupList");
   box.innerHTML = "";
   if (!groups.length) {
@@ -159,7 +160,8 @@ function renderGroupList(groups) {
   groups.forEach(g => {
     const row = el("div", "group-row");
     if (currentGroup && g.id === currentGroup.id) row.classList.add("active");
-    row.appendChild(el("span", "g-name", g.name || "协同群"));
+    row.appendChild(el("span", "g-name",
+      (g.mode === "debate" ? "⚔️ " : "🐝 ") + (g.name || "协同群")));
     row.appendChild(el("span", "g-status",
       GROUP_STATUS_TEXT[g.status] || g.status || ""));
     const del = el("span", "g-del", "✕");
@@ -199,15 +201,57 @@ async function createGroup() {
     return;
   }
   if (!ids.length) { toast("至少勾选一个成员", "warn"); return; }
-  if (!goal) { toast("需求不能为空", "warn"); return; }
+  if (!goal && selectedMode() !== "debate") {
+    toast("需求不能为空", "warn"); return;
+  }
   const isolation = $("gIsolation") && $("gIsolation").checked;
+  const mode = selectedMode();
+  const body = { name, member_ids: ids, goal, file_isolation: isolation,
+                 mode };
+  if (mode === "debate") {
+    const topic = ($("gTopic") && $("gTopic").value.trim()) || "";
+    if (!topic) { toast("辩论模式需要填写辩题", "warn"); return; }
+    // 辩题作为群目标，补充要求拼在后面
+    body.goal = goal ? topic + "\n\n【补充要求】" + goal : topic;
+    body.rounds = Math.max(2, Math.min(20,
+      parseInt(($("gRounds") && $("gRounds").value) || "6", 10) || 6));
+  }
   try {
-    const j = await api("/api/swarm/group/create",
-      { name, member_ids: ids, goal, file_isolation: isolation });
+    const j = await api("/api/swarm/group/create", body);
     $("groupModal").classList.remove("show");
     toast("群已创建，启动协同…");
     openGroup(j.group.id, { autoRun: true });
   } catch (e) { toast(e.message, "err"); }
+}
+
+function selectedMode() {
+  const box = $("gMode");
+  const act = box && box.querySelector(".mode-opt.active");
+  return (act && act.dataset.mode) || "coordinate";
+}
+
+function switchMode(mode) {
+  const box = $("gMode");
+  if (!box) return;
+  box.querySelectorAll(".mode-opt").forEach(o =>
+    o.classList.toggle("active", o.dataset.mode === mode));
+  const radio = box.querySelector('input[value="' + mode + '"]');
+  if (radio) radio.checked = true;
+  const opts = $("debateOpts");
+  if (opts) opts.style.display = mode === "debate" ? "" : "none";
+  // 辩论模式：需求框改当补充说明用，标签跟着变
+  const goalLabel = $("gGoal") && $("gGoal").closest("label");
+  if (goalLabel) {
+    goalLabel.textContent = mode === "debate"
+      ? "补充要求（可空，如「要求引用具体数据」）"
+      : "需求（发布给智能体的任务）";
+  }
+  const goalInput = $("gGoal");
+  if (goalInput) {
+    goalInput.placeholder = mode === "debate"
+      ? "可空：对辩论的额外要求"
+      : "描述你要智能体们协同完成的需求";
+  }
 }
 
 async function openGroup(gid, opts) {
@@ -226,7 +270,8 @@ async function openGroup(gid, opts) {
 function renderGroup() {
   const g = currentGroup;
   if (!g) return;
-  $("swarmTitle").textContent = "🐝 " + (g.name || "协同群");
+  $("swarmTitle").textContent =
+    (isDebateGroup(g) ? "⚔️ " : "🐝 ") + (g.name || "协同群");
   setStatus(g.status);
   // 成员栏
   const ml = $("memberList");
@@ -252,6 +297,10 @@ function renderGroup() {
   if (g.goal) tl.appendChild(el("div", "swarm-goal", g.goal));
   (g.messages || []).forEach(m => tl.appendChild(renderMsg(m)));
   tl.scrollTop = tl.scrollHeight;
+}
+
+function isDebateGroup(g) {
+  return !!(g && g.mode === "debate");
 }
 
 function renderMsg(m) {
@@ -490,6 +539,12 @@ function init() {
     $("groupModal").classList.add("show"); };
   $("btnCloseGroup").onclick = () => $("groupModal").classList.remove("show");
   $("btnCreateGroup").onclick = createGroup;
+  const modeBox = $("gMode");
+  if (modeBox) {
+    modeBox.querySelectorAll(".mode-opt").forEach(o => {
+      o.onclick = () => switchMode(o.dataset.mode);
+    });
+  }
   $("btnJoin").onclick = joinGroup;
   $("btnStop").onclick = stopGroup;
   $("joinInput").addEventListener("keydown", e => {

@@ -5,7 +5,7 @@
   POST /api/swarm/agent/save      新增/更新智能体
   POST /api/swarm/agent/delete    删除智能体
   GET  /api/swarm/groups          群列表
-  POST /api/swarm/group/create    建群
+  POST /api/swarm/group/create    建群（mode=coordinate|debate, rounds=N）
   POST /api/swarm/group/delete    删群
   GET  /api/swarm/group           群详情（含消息流）
   POST /api/swarm/group/run       启动群任务（SSE 流式推送协同过程）
@@ -103,7 +103,9 @@ def _handle_group_create(self):
             coordinator_id=payload.get("coordinator_id"),
             goal=str(payload.get("goal") or ""),
             member_notes=payload.get("member_notes") or {},
-            file_isolation=bool(payload.get("file_isolation")))
+            file_isolation=bool(payload.get("file_isolation")),
+            mode=str(payload.get("mode") or "coordinate"),
+            rounds=int(payload.get("rounds") or 6))
     except ValueError as e:
         self._json_error(400, str(e))
         return
