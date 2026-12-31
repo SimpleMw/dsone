@@ -436,6 +436,9 @@ def _execute_tool(name: str, arguments: dict, bash_cfg: dict | None,
     if name == "run_bash":
         command = str(arguments.get("command") or "")
         cfg = dict(bash_cfg or {})
+        # 工作空间根（server 注入到 bash_cfg["_workspace_root"]）：决定进程登记
+        # 写进哪个工作空间的持久化文件，多工作空间并发时互不串扰。
+        ws_root = (bash_cfg or {}).get("_workspace_root")
         timeout = arguments.get("timeout")
         if isinstance(timeout, int) and timeout > 0:
             cfg["timeout_seconds"] = timeout
@@ -447,7 +450,8 @@ def _execute_tool(name: str, arguments: dict, bash_cfg: dict | None,
                         on_live=on_live,
                         call_id=call_id, req_id=req_id, task_index=task_index,
                         command_type=(str(ctype) if ctype else None),
-                        shell=(str(shell_alias) if shell_alias else None))
+                        shell=(str(shell_alias) if shell_alias else None),
+                        workspace=ws_root)
     if name == "run_code":
         # 复用 bash_cfg（权限 / 黑名单 / diff 根 / 审批回调都在里面），只把
         # 代码工具自己的超时与输出上限覆盖上去；执行内核仍是 run_bash。

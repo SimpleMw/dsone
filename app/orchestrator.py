@@ -34,8 +34,11 @@ except ImportError:  # pragma: no cover - POSIX 兜底
 
 from .llm import (_build_completion_kwargs, _create_with_fallback,
                   UNFINISHED_ANSWER_PLACEHOLDER)
-from .agent_loop import (run_agent_loop, save_agent_history,
+from .agent_loop import (run_agent_loop,
                          DEFAULT_MAX_ROUNDS, _is_unfinished_answer)
+# save_agent_history 定义在 workspace.py；agent_loop 只是 import 它，
+# 显式 from .agent_loop import save_agent_history 会 ImportError。
+from .workspace import save_agent_history
 from . import steering as steer_mod
 from . import worker_msgs
 from . import tool_history as tool_hist
