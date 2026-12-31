@@ -137,6 +137,57 @@ async function saveAgent() {
   } catch (e) { toast(e.message, "err"); }
 }
 
+// ---------- 群列表 ----------
+const GROUP_STATUS_TEXT = { idle: "待启动", running: "协同中", done: "已完成",
+  aborted: "已停止", exhausted: "轮次用尽", error: "出错" };
+
+async function loadGroups() {
+  try {
+    const j = await api("/api/swarm/groups");
+    renderGroupList(j.groups || []);
+  } catch (e) { toast("加载群列表失败：" + e.message, "err"); }
+}
+
+function renderGroupList(groups) {
+  const box = $("groupList");
+  box.innerHTML = "";
+  if (!groups.length) {
+    box.appendChild(el("div", "empty-hint", "还没有群，点右上「＋ 新建群」"));
+    return;
+  }
+  groups.sort((a, b) => (b.created_at || 0) - (a.created_at || 0));
+  groups.forEach(g => {
+    const row = el("div", "group-row");
+    if (currentGroup && g.id === currentGroup.id) row.classList.add("active");
+    row.appendChild(el("span", "g-name", g.name || "协同群"));
+    row.appendChild(el("span", "g-status",
+      GROUP_STATUS_TEXT[g.status] || g.status || ""));
+    const del = el("span", "g-del", "✕");
+    del.title = "删除此群";
+    del.onclick = (ev) => { ev.stopPropagation(); deleteGroup(g); };
+    row.appendChild(del);
+    row.onclick = () => openGroup(g.id);
+    box.appendChild(row);
+  });
+}
+
+async function deleteGroup(g) {
+  if (!confirm("确定删除群「" + (g.name || "") + "」？消息记录会一并删除。")) return;
+  try {
+    await api("/api/swarm/group/delete", { id: g.id });
+    if (currentGroup && currentGroup.id === g.id) {
+      currentGroup = null;
+      stopStream();
+      $("swarmTitle").textContent = "🐝 协同作战室";
+      setStatus("idle");
+      $("memberBox").innerHTML = "";
+      $("timeline").innerHTML = '<div class="empty-hint">选择或新建一个协同群，发布需求后智能体们会在这里协同作战。</div>';
+    }
+    toast("群已删除");
+    loadGroups();
+  } catch (e) { toast("删除失败：" + e.message, "err"); }
+}
+
 // ---------- 群 ----------
 async function createGroup() {
   const name = $("gName").value.trim();
@@ -155,17 +206,20 @@ async function createGroup() {
       { name, member_ids: ids, goal, file_isolation: isolation });
     $("groupModal").classList.remove("show");
     toast("群已创建，启动协同…");
-    openGroup(j.group.id);
+    openGroup(j.group.id, { autoRun: true });
   } catch (e) { toast(e.message, "err"); }
 }
 
-async function openGroup(gid) {
+async function openGroup(gid, opts) {
   stopStream();
+  opts = opts || {};
   try {
     const j = await api("/api/swarm/group?id=" + encodeURIComponent(gid));
     currentGroup = j.group;
     renderGroup();
-    runGroup(gid);
+    loadGroups();
+    // 从群列表打开 = 只读查看历史；opts.autoRun 仅新建群时用
+    if (opts.autoRun) runGroup(gid);
   } catch (e) { toast("打开群失败：" + e.message, "err"); }
 }
 
@@ -176,7 +230,13 @@ function renderGroup() {
   setStatus(g.status);
   // 成员栏
   const ml = $("memberList");
-  ml.innerHTML = "<h3>群成员</h3>";
+  let memBox = $("memberBox");
+  if (!memBox) {
+    memBox = el("div");
+    memBox.id = "memberBox";
+    ml.appendChild(memBox);
+  }
+  memBox.innerHTML = "";
   (g.members || []).forEach(m => {
     const row = el("div", "member-row");
     const dot = el("span", "member-dot idle");
@@ -436,5 +496,6 @@ function init() {
     if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); joinGroup(); }
   });
   loadAgents();
+  loadGroups();
 }
 document.addEventListener("DOMContentLoaded", init);
