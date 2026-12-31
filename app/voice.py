@@ -1,4 +1,4 @@
-"""本地语音能力：SenseVoice 识别（ASR）+ 朗读（TTS，在线 / Kokoro / Matcha / Melo）。
+"""本地语音能力：SenseVoice 识别（ASR）+ 朗读（TTS，在线 / Matcha / Melo）。
 
 设计要点（2026-11-28 重构，2026-12-03 扩展多本地引擎）
   * 断句交给 Silero VAD（models/voice/silero_vad.onnx），不再用固定阈值能量法；
@@ -6,20 +6,18 @@
   * ASR 输入统一 float32 / 32768 归一化数组（sherpa_onnx 的约定格式），
     不再把 int16 列表 .tolist() 进去。
   * TTS 后端由 voice.tts_engine 选择，默认 matcha：edge / auto 走在线，
-    kokoro / matcha / melo 走本地 sherpa-onnx。三者共用同一套逐句流式 WAV
+    matcha / melo 走本地 sherpa-onnx。两者共用同一套逐句流式 WAV
     帧协议，采样率由引擎实际 sample_rate 写入 WAV 头，前端 decodeAudioData
-    自适应。
-  * Kokoro 用完整配置：三语言 lexicon + 中文 date/number/phone FST +
-    dict_dir + num_threads，中英混读、数字、电话、日期读法才正确。
+    自适应。（Kokoro 引擎已于 2026-12-30 移除：音质不满意，音色由
+    matcha / melo / edge 提供。）
   * Matcha（matcha-icefall-zh-en，16kHz）中文音质好且首帧约 0.05s，但官方
     转换包只带中文 lexicon，英文单词会被当 OOV 跳过；这里额外挂上
     lexicon-us-en.txt（IPA 音素集与它的 tokens 兼容）才真正支持中英混读。
     标贝 22k 版音素集只有中文拼音，无法用同样办法补英文。
   * Matcha / Melo 的中文数字日期 FST 覆盖不全，送引擎前把阿拉伯数字归一
     成汉字读法（2026 年 12 月 3 日 → 二零二六年十二月三日）。
-  * 默认音色是 47 = zf_xiaoxiao（中文女声）。原默认 0 = af_alloy 是美式
-    女声拿来讲中文，语气生硬；中文候选 sid 45~48 可通过 voice.tts_sid 切换。
-    Matcha / Melo 都是单音色模型，忽略 sid 强制用 0。
+  * Matcha / Melo 都是单音色模型，音色由模型本身决定；edge 音色在
+    voice.tts_edge_voice 选择。
   * 朗读走「逐句流式」：generate 的 callback 每产出一句就 yield 一个独立 WAV
     帧，服务端边合成边发，前端边收边播，首句延迟从「整段等完」降到 1~2s。
     不再用 tts_max_chars 把长回答直接截断丢掉后半段。
@@ -29,7 +27,6 @@
 
 模型目录（默认 models/voice/，config.json 的 voice.model_dir 可覆写）：
   sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17/   ASR
-  kokoro-int8-multi-lang-v1_0/                          TTS（Kokoro，54 音色）
   matcha-zh-en/                                         TTS（Matcha 中英，16k）
   melo-zh-en/                                           TTS（MeloTTS 中英，44.1k）
   silero_vad.onnx                                       VAD（断句）
@@ -55,7 +52,6 @@ PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DEFAULT_VOICE_DIR = os.path.join(PROJECT_ROOT, "models", "voice")
 
 SV_DIRNAME = "sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17"
-KOKORO_DIRNAME = "kokoro-int8-multi-lang-v1_0"
 MATCHA_DIRNAME = "matcha-zh-en"
 MELO_DIRNAME = "melo-zh-en"
 MATCHA_VOCODER = "vocos-16khz-univ.onnx"
@@ -63,44 +59,8 @@ MATCHA_VOCODER = "vocos-16khz-univ.onnx"
 MATCHA_EN_LEXICON = "lexicon-us-en.txt"
 VAD_FILENAME = "silero_vad.onnx"
 
-# Kokoro v1.0 voices.bin 的 sid → 音色名映射（54 个）。
-# 用官方 voices/*.pt 的 style embedding 与 voices.bin 逐块比对校验过：
-# 前 53 个按目录名字母序，em_santa 在 v1.0 补录时被追加到 53。
-VOICE_NAMES: tuple[str, ...] = (
-    "af_alloy", "af_aoede", "af_bella", "af_heart", "af_jessica",
-    "af_kore", "af_nicole", "af_nova", "af_river", "af_sarah", "af_sky",
-    "am_adam", "am_echo", "am_eric", "am_fenrir", "am_liam", "am_michael",
-    "am_onyx", "am_puck", "am_santa",
-    "bf_alice", "bf_emma", "bf_isabella", "bf_lily",
-    "bm_daniel", "bm_fable", "bm_george", "bm_lewis",
-    "ef_dora", "em_alex", "ff_siwis",
-    "hf_alpha", "hf_beta", "hm_omega", "hm_psi",
-    "if_sara", "im_nicola",
-    "jf_alpha", "jf_gongitsune", "jf_nezumi", "jf_tebukuro", "jm_kumo",
-    "pf_dora", "pm_alex", "pm_santa",
-    "zf_xiaobei", "zf_xiaoni", "zf_xiaoxiao", "zf_xiaoyi",
-    "zm_yunjian", "zm_yunxi", "zm_yunxia", "zm_yunyang",
-    "em_santa",
-)
-DEFAULT_TTS_SID = 47          # zf_xiaoxiao：中文女声，吐字清楚、语调自然
-# 中文候选（4 女 + 4 男），供 /api/voice 暴露给前端 / 用户挑选（45~52）。
-# sid 必须严格对应 VOICE_NAMES 下标：54 个音色，有效范围 0~53；
-# 越界值在 tts_stream 里会被 clamp 到 53（em_santa 英文男声），别在 UI 里给出。
-ZH_VOICES: tuple[tuple[int, str, str], ...] = (
-    (47, "zf_xiaoxiao", "晓晓 · 中文女声（默认）"),
-    (46, "zf_xiaoni", "晓妮 · 中文女声"),
-    (45, "zf_xiaobei", "晓贝 · 中文女声"),
-    (48, "zf_xiaoyi", "晓伊 · 中文女声"),
-    (49, "zm_yunjian", "云健 · 中文男声"),
-    (50, "zm_yunxi", "云希 · 中文男声"),
-    (51, "zm_yunxia", "云夏 · 中文男声"),
-    (52, "zm_yunyang", "云扬 · 中文男声"),
-)
-# 兼容旧引用：只要 4 个中文女声
-ZH_FEMALE_VOICES = ZH_VOICES[:4]
-
 _SR = 16000              # ASR 采样率
-_TTS_DEFAULT_SR = 24000  # Kokoro 输出采样率
+_TTS_DEFAULT_SR = 24000  # 本地 TTS 输出采样率兜底（Matcha 16k / Melo 44.1k）
 _VAD_WINDOW = 512        # Silero VAD 窗口（样本数）
 _PAD_BEFORE = 0.20       # 段前保留 200ms，防首字被切
 _PAD_AFTER = 0.25        # 段后保留 250ms，防尾字被切
@@ -111,15 +71,20 @@ _MAX_TTS_FRAME = 20 * 1024 * 1024
 
 
 def _tts_engine() -> str:
-    """TTS 后端：edge / auto（在线）、kokoro / matcha / melo（本地 sherpa-onnx）。"""
+    """TTS 后端：edge / auto（在线）、matcha / melo（本地 sherpa-onnx）。
+
+    旧配置里的 kokoro 已移除，统一落到 matcha。
+    """
     e = str(get_voice_config().get("tts_engine") or "auto").strip().lower()
-    return e if e in ("edge", "kokoro", "auto", "matcha", "melo") else "auto"
+    if e == "kokoro":
+        return "matcha"
+    return e if e in ("edge", "auto", "matcha", "melo") else "auto"
 
 
 def _local_model() -> str:
-    """实际要加载的本地模型；edge/auto 的在线失败回退仍用 Kokoro。"""
+    """实际要加载的本地模型；edge/auto 的在线失败回退用 Matcha。"""
     e = _tts_engine()
-    return e if e in ("matcha", "melo") else "kokoro"
+    return e if e in ("matcha", "melo") else "matcha"
 
 
 def _edge_voice() -> str:
@@ -130,7 +95,7 @@ def _edge_voice() -> str:
 def _edge_chunk_wav(chunk: str, voice: str, speed: float) -> bytes:
     """edge-tts 在线合成单个文本块 → 24kHz 16bit 单声道 WAV 字节。
 
-    edge-tts 出 MP3，用 miniaudio（内置 minimp3）解成 PCM，与 Kokoro 路径
+    edge-tts 出 MP3，用 miniaudio（内置 minimp3）解成 PCM，与本地路径
     共用同一 WAV 帧协议，前端无感知。speed 1.0 = 原速，映射到 rate ±N%。
     """
     import asyncio
@@ -276,35 +241,45 @@ def _cfg_float(key: str, default: float) -> float:
         return default
 
 
-def default_sid() -> int:
-    """配置里的默认音色；缺配置时用中文女声，不退回 af_alloy。"""
-    raw = get_voice_config().get("tts_sid")
-    try:
-        sid = int(raw)
-    except (TypeError, ValueError):
-        return DEFAULT_TTS_SID
-    return sid if 0 <= sid < len(VOICE_NAMES) else DEFAULT_TTS_SID
+_edge_voice_list_cache: list[dict] | None = None
 
 
-def voice_name(sid: int) -> str:
-    try:
-        i = int(sid)
-    except (TypeError, ValueError):
-        return "unknown"
-    return VOICE_NAMES[i] if 0 <= i < len(VOICE_NAMES) else "unknown"
+def edge_voice_list(force: bool = False) -> list[dict]:
+    """微软 edge-tts 全量音色（约 500 个），进程内缓存。
+
+    前端「更多音色」面板用：列表静态、拉取一次即可；失败抛异常由调用方转 500。
+    """
+    global _edge_voice_list_cache
+    if _edge_voice_list_cache is not None and not force:
+        return _edge_voice_list_cache
+    import asyncio
+
+    import edge_tts
+
+    async def _fetch():
+        return await edge_tts.VoicesManager.create()
+
+    mgr = asyncio.run(_fetch())
+    out: list[dict] = []
+    for v in mgr.find():   # find() 返回 dict 列表（Name/ShortName/Locale/...）
+        out.append({"short": v.get("ShortName", ""),
+                    "locale": v.get("Locale", ""),
+                    "locale_name": v.get("LocaleName", ""),
+                    "gender": v.get("Gender", ""),
+                    "sample": v.get("ShortName", "").split("-")[-1]})
+    out.sort(key=lambda x: (x["locale"], x["short"]))
+    _edge_voice_list_cache = out
+    return out
 
 
 def voice_choices() -> list[dict]:
-    """当前引擎可选音色；单音色模型返回一项，避免展示无效的 Kokoro sid。"""
+    """当前引擎可选音色；本地引擎都是单音色模型，各返回一项。"""
     model = _local_model()
     if model == "matcha":
         return [{"sid": 0, "name": "matcha-zh-en",
                  "label": "Matcha · 中英混读女声（16kHz）"}]
-    if model == "melo":
-        return [{"sid": 0, "name": "melo-zh-en",
-                 "label": "MeloTTS · 中英混读女声（44.1kHz）"}]
-    return [{"sid": sid, "name": name, "label": label}
-            for sid, name, label in ZH_VOICES]
+    return [{"sid": 0, "name": "melo-zh-en",
+             "label": "MeloTTS · 中英混读女声（44.1kHz）"}]
 
 
 # --------------------------------------------------------------------------
@@ -329,64 +304,15 @@ def _get_asr():
     return _asr
 
 
-def _build_kokoro_tts(sherpa_onnx):
-    """构造 Kokoro TTS（int8 多语言 v1.0，24kHz，54 个音色）。
-
-    关键点：只挂 lexicon-zh.txt 时英文单词查不到发音，中英混读会含糊甚至
-    报错；中文数字 / 日期 / 电话号码靠 rule_fsts 归一化，否则会逐位念数字。
-    """
-    kdir = os.path.join(_voice_dir(), KOKORO_DIRNAME)
-    model = os.path.join(kdir, "model.int8.onnx")
-    if not os.path.isfile(model):
-        raise RuntimeError(f"Kokoro TTS 模型缺失：{model}")
-
-    kokoro = sherpa_onnx.OfflineTtsKokoroModelConfig()
-    kokoro.model = model
-    kokoro.voices = os.path.join(kdir, "voices.bin")
-    kokoro.tokens = os.path.join(kdir, "tokens.txt")
-    lexicons = [os.path.join(kdir, x) for x in
-                ("lexicon-zh.txt", "lexicon-us-en.txt", "lexicon-gb-en.txt")]
-    kokoro.lexicon = ",".join(p for p in lexicons if os.path.isfile(p)) or \
-        os.path.join(kdir, "lexicon-zh.txt")
-    espeak = os.path.join(kdir, "espeak-ng-data")
-    kokoro.data_dir = espeak if os.path.isdir(espeak) else kdir
-    dict_dir = os.path.join(kdir, "dict")
-    if os.path.isdir(dict_dir):
-        kokoro.dict_dir = dict_dir
-    kokoro.lang = "zh"
-
-    model_cfg = sherpa_onnx.OfflineTtsModelConfig()
-    model_cfg.kokoro = kokoro
-    model_cfg.num_threads = max(1, _cfg_int("tts_threads", 4))
-    tts_config = sherpa_onnx.OfflineTtsConfig()
-    tts_config.model = model_cfg
-    fsts = [os.path.join(kdir, x) for x in
-            ("date-zh.fst", "number-zh.fst", "phone-zh.fst")]
-    rule_fsts = ",".join(p for p in fsts if os.path.isfile(p))
-    if rule_fsts:
-        tts_config.rule_fsts = rule_fsts
-    tts_config.silence_scale = 0.2
-    # Kokoro 忽略 max_num_sentences != 1，显式设 1 免得每次合成刷一条 warning。
-    tts_config.max_num_sentences = 1
-
-    return sherpa_onnx.OfflineTts(tts_config)
-
-
 def _matcha_en_lexicon() -> str:
-    """Matcha 英文 IPA 词表的可用路径；两处都找不到时返回空串。
+    """Matcha 英文 IPA 词表的可用路径；找不到时返回空串。
 
     官方 matcha-icefall-zh-en 包不带英文词条，重新解压官方包很容易漏掉
-    手工补的那份，英文又会变回 OOV 被吞。Kokoro 包里同源的
-    lexicon-us-en.txt 可直接复用，所以先找 Matcha 目录、再回退 Kokoro
-    目录，让「修复版」不依赖一次性的手工复制。是否挂上由
+    手工补的那份，英文又会变回 OOV 被吞。是否挂上由
     ``status()['tts_en_lexicon']`` 暴露，便于部署后自检。
     """
-    for d in (os.path.join(_voice_dir(), MATCHA_DIRNAME),
-              os.path.join(_voice_dir(), KOKORO_DIRNAME)):
-        p = os.path.join(d, MATCHA_EN_LEXICON)
-        if os.path.isfile(p):
-            return p
-    return ""
+    p = os.path.join(_voice_dir(), MATCHA_DIRNAME, MATCHA_EN_LEXICON)
+    return p if os.path.isfile(p) else ""
 
 
 def _build_matcha_tts(sherpa_onnx):
@@ -403,7 +329,7 @@ def _build_matcha_tts(sherpa_onnx):
         raise RuntimeError(
             f"Matcha TTS 模型缺失：{model} / {vocoder}；请把 "
             "matcha-icefall-zh-en 解压到 models/voice/matcha-zh-en/，"
-            "或把 voice.tts_engine 改成 kokoro / auto / edge")
+            "或把 voice.tts_engine 改成 melo / auto / edge")
 
     m = sherpa_onnx.OfflineTtsMatchaModelConfig()
     m.acoustic_model = model
@@ -475,24 +401,14 @@ def _get_tts():
     if _tts is not None and _tts_model_key == model:
         return _tts
     import sherpa_onnx
-    if model == "matcha":
-        engine = _build_matcha_tts(sherpa_onnx)
-    elif model == "melo":
+    if model == "melo":
         engine = _build_melo_tts(sherpa_onnx)
     else:
-        engine = _build_kokoro_tts(sherpa_onnx)
+        engine = _build_matcha_tts(sherpa_onnx)
     _tts_sr = int(engine.sample_rate or _TTS_DEFAULT_SR)
     _tts = engine
     _tts_model_key = model
     return _tts
-
-
-def _effective_sid(sid: int | None) -> int:
-    """Matcha / Melo 是单音色模型，忽略配置里的 Kokoro sid，强制用 0。"""
-    if _local_model() != "kokoro":
-        return 0
-    return default_sid() if sid is None else \
-        max(0, min(int(sid), len(VOICE_NAMES) - 1))
 
 
 def _get_vad():
@@ -729,7 +645,7 @@ def _cn_digit_run(s: str) -> str:
 def normalize_local_digits(text: str) -> str:
     """Matcha / Melo 的数字日期 FST 覆盖不全，送引擎前把阿拉伯数字换成汉字读法。
 
-    Kokoro 自带 number/date FST 已能正确处理，保持原文不重复归一化。
+    edge 在线引擎自带数字 / 日期归一化，保持原文不重复归一化。
     英文单词、字母、标点原样保留，避免破坏技术术语。
     """
     out = _DIGIT_RUN_RE.sub(lambda m: _cn_digit_run(m.group(0)),
@@ -835,7 +751,7 @@ def tts_stream(text: str, sid: int | None = None,
     generate 的 callback 会在每句合成完时回调一次，把样本放进队列；本生成器
     边取边 yield，HTTP 层边写边 flush，前端边收边播。取消（用户点停止）时
     生成器被 close()，finally 里置 cancel 事件，callback 返回 0 让引擎提前收工。
-    WAV 头里的采样率取自当前引擎（Kokoro 24k / Matcha 16k / Melo 44.1k），
+    WAV 头里的采样率取自当前引擎（Matcha 16k / Melo 44.1k / edge 24k），
     前端 decodeAudioData 自适应，帧协议不变。
 
     ``incremental=True``（仅 HTTP ``stream=1`` 使用）让 edge-tts 路径把 MP3
@@ -843,19 +759,18 @@ def tts_stream(text: str, sid: int | None = None,
     流式，行为不变。非流式 ``tts()`` 保持整块合成，帧间停顿不受影响。
     """
     cleaned = clean_tts_text(text)
-    if _local_model() != "kokoro":
+    if _local_model() != "edge":
         cleaned = normalize_local_digits(cleaned)
     if not cleaned:
         raise RuntimeError("没有可朗读的文本")
     if len(cleaned) > max(100, _cfg_int("tts_max_chars", _MAX_TTS_CHARS)):
         cleaned = cleaned[:max(100, _cfg_int("tts_max_chars", _MAX_TTS_CHARS))]
-    sid = _effective_sid(sid)
     speed = max(0.5, min(float(speed), 2.0))
-    # 只有 edge 路径在增量模式下帧序列不同；Kokoro 路径帧完全一致，
+    # 只有 edge 路径在增量模式下帧序列不同；本地路径帧完全一致，
     # 不加变体维度，避免升级后白白 miss 一次历史缓存。
     engine = _tts_engine()
     variant = bool(incremental) and engine in ("edge", "auto")
-    key = (cleaned, sid, round(speed, 2), engine, _edge_voice(), variant)
+    key = (cleaned, round(speed, 2), engine, _edge_voice(), variant)
 
     cached = _cache_get(key)
     if cached is not None:
@@ -895,9 +810,9 @@ def tts_stream(text: str, sid: int | None = None,
                     except Exception as e:  # noqa: BLE001
                         if mode == "edge":
                             raise e
-                        print(f"[voice] edge-tts 失败，回退 Kokoro：{e}",
+                        print(f"[voice] edge-tts 失败，回退本地 Matcha：{e}",
                               flush=True)
-                        # 失败块交给 Kokoro 重读；增量路径可能已发出该块的
+                        # 失败块交给本地引擎重读；增量路径可能已发出该块的
                         # 部分帧，跳过它以免重复朗读同一段文字。
                         i = idx + 1 if incremental else idx
                         use_edge = False
@@ -916,7 +831,7 @@ def tts_stream(text: str, sid: int | None = None,
                             _q.put(np.asarray(samples, dtype=np.float32).copy())
                             return 1
 
-                        engine.generate(chunk, sid=sid, speed=speed,
+                        engine.generate(chunk, sid=0, speed=speed,
                                         callback=_on_sentence)
         except Exception as e:  # noqa: BLE001
             q.put(e)
@@ -933,7 +848,7 @@ def tts_stream(text: str, sid: int | None = None,
                 break
             if isinstance(item, Exception):
                 raise item
-            # edge 路径直接产 WAV 字节；Kokoro 路径产 float32 样本
+            # edge 路径直接产 WAV 字节；本地路径产 float32 样本
             wav = bytes(item) if isinstance(item, (bytes, bytearray)) \
                 else _samples_to_wav(item)
             if len(wav) > _MAX_TTS_FRAME:
@@ -1003,8 +918,6 @@ def status() -> dict:
         "vad_model": os.path.isfile(
             str(cfg.get("vad_model") or "").strip()
             or os.path.join(_voice_dir(), VAD_FILENAME)),
-        "tts_sid": default_sid(),
-        "tts_voice": voice_name(default_sid()),
         "tts_engine": _tts_engine(),
         "tts_model": _local_model(),
         "tts_sample_rate": _tts_sr if _tts is not None else 0,

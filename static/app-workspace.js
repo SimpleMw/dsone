@@ -952,6 +952,8 @@ async function resetContextConfig() {
 // ===================== 侧边栏（移动端抽屉） =====================
 function openSidebar() {
   document.getElementById("sidebar").classList.add("open");
+  // 横屏浮层是右侧抽屉、宽度固定，对话仍可读，不必再压一层遮罩
+  if (typeof isLandscape !== "undefined" && isLandscape.matches) return;
   document.getElementById("mask").classList.add("show");
 }
 function closeSidebar() {
@@ -1042,36 +1044,114 @@ async function loadVoice() {
       }
       sel.value = cur;
     }
-    const custom = document.getElementById("voiceEdgeVoiceCustom");
-    if (custom) custom.value = "";
-    const sid = document.getElementById("voiceSid");
-    if (sid) {
-      const s = String(v.tts_sid ?? 47);
-      if (![...sid.options].some(o => o.value === s)) sid.appendChild(new Option(s, s));
-      sid.value = s;
-    }
     const sp = document.getElementById("voiceSpeed");
     if (sp) sp.value = v.tts_speed ?? 1.0;
+    _voiceSyncEngineVisibility();
     _voiceLoaded = true;
   } catch (e) {
     _voiceStatus("✗ 加载失败：" + e.message, "bad");
   }
 }
 
+// ---- edge 音色「更多音色」：按需从微软拉全量音色列表（约 500 个），
+// 本地搜索后选中即写回主下拉。原来只有一个自由文本框，用户根本不知道能填什么。
+let _edgeVoicesCache = null;   // [{short, gender, locale, sample}, ...]
+let _edgeVoicesLoading = false;
+
+function _voiceEdgeMoreStatus(msg, cls) {
+  const el = document.getElementById("voiceEdgeMoreStatus");
+  if (el) { el.textContent = msg || ""; el.className = "hint" + (cls ? " " + cls : ""); }
+}
+
+async function _voiceLoadEdgeVoices() {
+  if (_edgeVoicesCache) return _edgeVoicesCache;
+  if (_edgeVoicesLoading) return null;
+  _edgeVoicesLoading = true;
+  _voiceEdgeMoreStatus("正在拉取音色列表…");
+  try {
+    const r = await fetch("/api/voice/edge_voices", { cache: "no-store" });
+    const d = await r.json();
+    if (!r.ok || !Array.isArray(d.voices)) throw new Error(d.error || ("HTTP " + r.status));
+    _edgeVoicesCache = d.voices;
+    return _edgeVoicesCache;
+  } catch (e) {
+    _voiceEdgeMoreStatus("✗ 拉取失败：" + e.message, "bad");
+    return null;
+  } finally {
+    _edgeVoicesLoading = false;
+  }
+}
+
+function _voiceRenderEdgeList() {
+  const sel = document.getElementById("voiceEdgeList");
+  const q = (document.getElementById("voiceEdgeSearch").value || "").trim().toLowerCase();
+  const cur = document.getElementById("voiceEdgeVoice").value;
+  const all = _edgeVoicesCache || [];
+  const hit = q ? all.filter(v =>
+    v.short.toLowerCase().indexOf(q) >= 0 ||
+    v.locale.toLowerCase().indexOf(q) >= 0 ||
+    (v.sample || "").toLowerCase().indexOf(q) >= 0) : all;
+  sel.innerHTML = "";
+  hit.slice(0, 300).forEach(v => {
+    const o = new Option(v.short + " · " + v.sample, v.short);
+    if (v.short === cur) o.selected = true;
+    sel.appendChild(o);
+  });
+  if (hit.length > 300) _voiceEdgeMoreStatus("匹配 " + hit.length + " 个，仅显示前 300，可再搜细一点");
+  else _voiceEdgeMoreStatus(hit.length ? ("匹配 " + hit.length + " 个") : "没有匹配项");
+}
+
+function _voiceInitEdgeMore() {
+  const btn = document.getElementById("voiceEdgeMore");
+  const box = document.getElementById("voiceEdgeMoreBox");
+  if (!btn || !box) return;
+  btn.addEventListener("click", async () => {
+    const show = box.classList.contains("hidden");
+    box.classList.toggle("hidden", !show);
+    if (!show) return;
+    const list = await _voiceLoadEdgeVoices();
+    if (list) _voiceRenderEdgeList();
+  });
+  document.getElementById("voiceEdgeSearch").addEventListener("input", () => {
+    if (_edgeVoicesCache) _voiceRenderEdgeList();
+  });
+  document.getElementById("voiceEdgePick").addEventListener("click", () => {
+    const sel = document.getElementById("voiceEdgeList");
+    const v = sel.value;
+    if (!v) { _voiceEdgeMoreStatus("先在列表里选一个音色", "bad"); return; }
+    const main = document.getElementById("voiceEdgeVoice");
+    if (![...main.options].some(o => o.value === v)) main.appendChild(new Option(v + "（更多）", v));
+    main.value = v;
+    _voiceEdgeMoreStatus("✓ 已选 " + v + "，点「保存」后生效", "ok");
+  });
+}
+
+// 按所选引擎显隐音色选项：edge 音色只在 auto/edge 有意义（matcha/melo
+// 是单音色模型，没有音色可选）。避免用户调了半天不生效的选项。
+function _voiceSyncEngineVisibility() {
+  const eng = document.getElementById("voiceEngine");
+  const val = eng ? eng.value : "auto";
+  document.querySelectorAll("#pane-voice .engine-only").forEach(el => {
+    const list = (el.dataset.engines || "").split(",");
+    el.classList.toggle("hidden", list.indexOf(val) < 0);
+  });
+}
+
 function _voiceCollect() {
   const eng = document.getElementById("voiceEngine").value;
-  const custom = (document.getElementById("voiceEdgeVoiceCustom").value || "").trim();
-  const edgeVoice = custom || document.getElementById("voiceEdgeVoice").value;
-  const sidRaw = document.getElementById("voiceSid").value;
-  const sid = parseInt(sidRaw, 10);
+  const edgeVoice = document.getElementById("voiceEdgeVoice").value;
   const speedRaw = document.getElementById("voiceSpeed").value;
   const speed = parseFloat(speedRaw);
-  if (!Number.isInteger(sid) || sid < 1 || sid > 256)
-    return { error: "Kokoro 音色 sid 必须是 1~256 的整数" };
   if (!(speed >= 0.5 && speed <= 2.0))
     return { error: "语速必须在 0.5 ~ 2.0 之间" };
   if (!edgeVoice) return { error: "edge 音色不能为空" };
-  return { values: { tts_engine: eng, tts_edge_voice: edgeVoice, tts_sid: sid, tts_speed: speed } };
+  const values = { tts_engine: eng, tts_edge_voice: edgeVoice, tts_speed: speed };
+  // matcha / melo 是单音色模型：不发送 edge 音色，避免保存后
+  // 面板里残留「看起来在用」的无效音色选择（用户切引擎时音色莫名变化的困惑来源）。
+  if (eng === "matcha" || eng === "melo") {
+    delete values.tts_edge_voice;
+  }
+  return { values };
 }
 
 function _voiceSave() {
@@ -1098,19 +1178,26 @@ function _voiceSave() {
     .finally(() => { btn.disabled = false; });
 }
 
+function _voicePreviewStatus(msg, cls) {
+  const el = document.getElementById("voicePreviewStatus");
+  if (!el) return;
+  el.textContent = msg;
+  el.className = "status" + (cls ? " " + cls : "");
+}
+
 function _voicePreview() {
   const btn = document.getElementById("voicePreview");
   const c = _voiceCollect();
-  if (c.error) { _voiceStatus("✗ " + c.error, "bad"); return; }
+  if (c.error) { _voicePreviewStatus("✗ " + c.error, "bad"); return; }
   const v = c.values;
   btn.disabled = true;
-  _voiceStatus("合成中…");
+  _voicePreviewStatus("合成中…");
   fetch("/api/tts", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({
       text: "你好，我是方块。这是按你当前设置合成的语音试听。",
-      sid: v.tts_sid, speed: v.tts_speed,
+      speed: v.tts_speed,
     }),
   })
     .then(async r => {
@@ -1122,9 +1209,9 @@ function _voicePreview() {
       const a = new Audio(URL.createObjectURL(blob));
       a.onended = () => URL.revokeObjectURL(a.src);
       await a.play();
-      _voiceStatus("✓ 试听完成", "ok");
+      _voicePreviewStatus("✓ 试听完成（未保存，点「保存」后生效）", "ok");
     })
-    .catch(e => _voiceStatus("✗ 试听失败：" + e.message, "bad"))
+    .catch(e => _voicePreviewStatus("✗ 试听失败：" + e.message, "bad"))
     .finally(() => { btn.disabled = false; });
 }
 
@@ -1253,6 +1340,11 @@ async function _notifySave() {
 document.querySelectorAll(".settings-tab").forEach(t => {
   t.addEventListener("click", () => switchSettingsPane(t.dataset.pane));
 });
+// 合成引擎切换时联动显隐音色选项
+{
+  const _engSel = document.getElementById("voiceEngine");
+  if (_engSel) _engSel.addEventListener("change", _voiceSyncEngineVisibility);
+}
 // 桌面端在侧栏底部（左下角），窄屏另有左下角圆形浮标
 ["settingsFab", "settingsFabMobile"].forEach(id => {
   const btn = document.getElementById(id);

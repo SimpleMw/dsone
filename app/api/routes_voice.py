@@ -136,7 +136,7 @@ def _handle_tts(self):
         return
     text = str(data.get("text") or "")
     try:
-        sid = int(data.get("sid", voice_mod.default_sid()))
+        sid = int(data.get("sid", 0))  # 本地引擎单音色固定 0；兼容旧调用方
         speed = float(data.get("speed", 1.0))
     except (TypeError, ValueError):
         self._json(400, {"ok": False, "error": "sid/speed 非法"})

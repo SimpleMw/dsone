@@ -857,6 +857,9 @@ textarea:focus { border-color: var(--accent); }
     transition: transform .2s ease; box-shadow: 0 10px 30px rgba(31,41,55,.2);
   }
   .sidebar.open { transform: translateX(0); }
+  /* 抽屉内必须能滚：flex 子项默认 min-height:auto 会拒绝收缩，内容被顶出屏幕 */
+  .sidebar { height: 100%; max-height: 100%; }
+  .sidebar-scroll { min-height: 0; overflow-y: auto; -webkit-overflow-scrolling: touch; }
   .sidebar-close { display: inline-block; }
   .sidebar-toggle { display: inline-block; }
   .mask.show { display: block; position: fixed; inset: 0; background: rgba(0,0,0,.25); z-index: 50; }
@@ -1039,6 +1042,13 @@ textarea:focus { border-color: var(--accent); }
 .settings-pane { display: none; }
 .settings-pane.active { display: block; }
 .pane-head { margin-bottom: 14px; padding-bottom: 10px; border-bottom: 1px solid var(--border); }
+/* 语音设置面板：分组小标题 + 按引擎显隐 */
+.pane-sub { display: flex; align-items: baseline; gap: 8px; font-size: 13px; font-weight: 600; color: var(--text); margin: 14px 0 2px; }
+.pane-sub:first-child { margin-top: 0; }
+.pane-sub-note { font-size: 11px; font-weight: 400; color: var(--muted); }
+.engine-only.hidden { display: none; }
+.hidden { display: none; }
+
 .pane-title { font-size: 15px; font-weight: 600; }
 .pane-desc { margin: 5px 0 0; font-size: 11.5px; color: var(--muted); line-height: 1.55; }
 .pane-desc code {
@@ -1685,6 +1695,161 @@ select.tool-param-input { cursor: pointer; }
 .send.send-pending { opacity: .55; }
 .send.send-pending:hover { opacity: .85; }
 
+
+
+/* ==========================================================================
+   横屏手机布局（landscape phone）
+   判定：可用高度 ≤560px 且当前是横屏（矮横屏，手机横屏高度普遍 360~430px）。
+   刻意不用 max-width 判定：手机横屏宽度差异极大（667 / 844 / 918 / 1024+），
+   用宽度会漏掉 760~1024px 这一段，导致落到桌面布局、侧栏被挤出屏幕。
+   竖屏手机（高度 >560px）完全不受影响；平板横屏（高度 >560px）走桌面布局。
+   设计要点：横屏高度只有 360~430px，纵向空间是第一稀缺资源，所以：
+     ① 顶栏 / 输入区压扁，消息区拿到更多可视行；
+     ② 会话列表、任务、日志、设置一律改成「右侧浮层」而不是全屏抽屉，
+        左侧对话始终可见（横屏下左右分栏比全屏切换更划算）；
+     ③ 设置弹框在矮横屏下恢复「左分类 / 右表单」双栏，表单区放宽成两列。
+   ========================================================================== */
+@media (max-height: 560px) and (orientation: landscape) {
+  :root { --land-rail: 268px; }
+
+  /* ---------- ① 会话列表：右侧浮层（不遮对话主体） ----------
+     横屏高度只有 360~430px，浮层必须自己滚：sidebar 是 flex 列，
+     sidebar-scroll 要 min-height:0 才肯收缩，否则整块被顶出屏幕外。 */
+  .sidebar {
+    position: fixed; top: 0; right: 0; bottom: 0; left: auto; z-index: 55;
+    width: var(--land-rail); flex: none;
+    height: 100%; max-height: 100%;
+    transform: translateX(100%); transition: transform .2s ease;
+    border-right: none; border-left: 1px solid var(--border);
+    box-shadow: -8px 0 28px rgba(31, 41, 55, .16);
+    padding-top: env(safe-area-inset-top);
+    padding-bottom: env(safe-area-inset-bottom);
+  }
+  .sidebar.open { transform: translateX(0); }
+  .sidebar-head { padding: 8px 12px; }
+  .sidebar-scroll {
+    padding: 4px 8px 10px;
+    flex: 1 1 auto; min-height: 0; overflow-y: auto;
+    -webkit-overflow-scrolling: touch;
+  }
+  .sidebar-foot { padding: 7px 10px; }
+  .sidebar-foot-note { display: none; }        /* 矮屏省地方，只留 ⚙ 设置 */
+  .sidebar-hint { display: none; }
+  /* 浮层浮在对话之上，给一个明确的关闭出口（顶栏被浮层盖住，点不到） */
+  .sidebar-close { display: inline-block; }
+  .sidebar-toggle { display: inline-block; }   /* ☰ 二次点击可收起浮层 */
+
+  /* ---------- ② 顶栏：一行压平，标题让位 ---------- */
+  .topbar {
+    padding: 6px 10px; gap: 7px;
+    padding-top: calc(6px + env(safe-area-inset-top));
+  }
+  .topbar .btn { padding: 5px 9px; font-size: 12px; min-height: 30px; }
+  .topbar .title { font-size: 13px; min-width: 0;
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .topbar .ctx-badge { max-width: 30%; font-size: 10.5px; }
+  /* 横屏宽度够，任务 / 日志 / 通知直接放顶栏，不必收进 ⋯ */
+  .topbar #taskToggleBtn, .topbar #logToggleBtn, .topbar #sysNotifyToggle { display: inline-block; }
+  .topbar #clearCtxBtn, .topbar #clearBtn { display: none; }   /* 低频操作留 ⋯ 菜单 */
+  .topbar .more-btn { display: inline-flex; min-width: 32px; justify-content: center; padding: 5px 8px; }
+
+  /* ---------- ③ 消息区：吃满高度，气泡放宽 ---------- */
+  #log { padding: 10px 30px 10px 12px; gap: 10px; }
+  .msg .col { max-width: 88%; }
+  .msg.assistant .col { min-width: 40%; }
+  .msg .bubble { font-size: 13.5px; padding: 8px 12px; }
+  .msg-img img { max-width: min(320px, 46vw); max-height: 40vh; }
+  .reasoning-body, .tool-out { max-height: 34vh; }
+  .tool-live { max-height: 22vh; }
+  .turn-rail { right: 6px; width: 16px; }
+  .jump-btn { right: 26px; width: 26px; height: 26px; font-size: 13px; }
+  .jump-top { bottom: 74px; } .jump-bottom { bottom: 44px; }
+
+  /* ---------- ④ 输入区：单行，按钮不折行 ---------- */
+  .composer {
+    flex-wrap: nowrap; align-items: flex-end; gap: 7px;
+    padding: 7px 10px calc(7px + env(safe-area-inset-bottom));
+  }
+  .composer textarea {
+    flex: 1 1 auto; min-width: 0; font-size: 13.5px;
+    padding: 7px 10px; max-height: 24vh;
+  }
+  .composer-main { flex: 1 1 auto; }
+  .send, .send.attach { min-height: 34px; padding: 7px 11px; font-size: 13px; }
+  .img-preview { width: 44px; height: 44px; }
+  .typing { height: 14px; font-size: 11px; }
+  .voice-hud { margin: 0 10px 5px; padding: 4px 9px; font-size: 11.5px; }
+  #toast { bottom: 56px; }
+
+  /* ---------- ⑤ 任务 / 日志抽屉：右侧浮层 ---------- */
+  .task-drawer, .log-drawer {
+    width: min(430px, 62vw); max-width: 62vw;
+    border-left: 1px solid var(--border);
+    padding-top: env(safe-area-inset-top);
+  }
+  .task-req { max-height: 46px; }
+  .task-list { padding: 8px 10px; }
+  .task-card { padding: 7px 9px; }
+  .log-tip { display: none; }                  /* 说明文字占两行，横屏不值 */
+  .log-list { padding: 8px 10px; gap: 8px; }
+
+  /* ---------- ⑥ 设置弹框：双栏 + 两列表单 ---------- */
+  .settings-overlay { padding: 8px; }
+  .settings-modal {
+    width: min(940px, 97vw); height: 96vh;
+    max-height: 96vh; border-radius: 12px;
+  }
+  .settings-head { padding: 8px 12px; }
+  .settings-sub { display: none; }
+  .settings-body { flex-direction: row; }
+  .settings-tabs {
+    flex: 0 0 142px; flex-direction: column; gap: 2px;
+    padding: 6px; overflow-x: hidden; overflow-y: auto;
+    border-right: 1px solid var(--border); border-bottom: none;
+  }
+  .settings-group-label { display: block; padding: 8px 8px 3px; }
+  .settings-tab { width: 100%; flex: none; padding: 6px 8px; font-size: 12px; }
+  .settings-panes { padding: 10px 16px 18px; }
+  /* 矮横屏下表单区放宽并转两列：标签在上、控件在下，一屏能看更多项 */
+  .settings-pane > .cfg-body {
+    max-width: none;
+    display: grid; grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 8px 16px; align-items: start;
+  }
+  .settings-pane > .cfg-body > .row,
+  .settings-pane > .cfg-body > label:has(textarea),
+  .settings-pane > .cfg-body > .hint,
+  .settings-pane > .cfg-body > .tool-card,
+  .settings-pane > .cfg-body > .pane-head-row { grid-column: 1 / -1; }
+  .settings-pane > .cfg-body > label { font-size: 11.5px; }
+  .settings-pane > .cfg-body input,
+  .settings-pane > .cfg-body select { font-size: 12.5px; padding: 5px 8px; }
+  /* 工具 / 技能 / MCP 卡片：横屏宽度够，参数键名列收窄 */
+  .tool-param-k { flex: 0 0 34%; }
+  .tool-out, .tool-cmd { font-size: 11.5px; }
+
+  /* ---------- ⑦ 子任务分栏：横屏保持并排 ---------- */
+  .tasks-group .task-split { flex-direction: row; }
+  .tasks-group .task-col { min-width: 240px; }
+  .lane-nodes > .task-card { flex: 1 1 180px; }
+
+  /* ---------- ⑧ 弹层 / 菜单 / 门页 ---------- */
+  .dlg { width: min(460px, 70vw); padding: 14px 16px 12px; }
+  .dlg-msg { max-height: 46vh; overflow: auto; }
+  .token-gate-box { max-width: 420px; }
+  .ctx-menu { max-height: 74vh; overflow-y: auto; }
+  .settings-fab-mobile { display: none; }
+}
+
+/* 极矮横屏（部分小屏手机横屏只有 ~320px 高）：再压一档 */
+@media (max-height: 420px) and (orientation: landscape) {
+  #log { padding: 8px 26px 8px 10px; gap: 8px; }
+  .msg .bubble { font-size: 13px; padding: 7px 10px; line-height: 1.5; }
+  .composer textarea { max-height: 20vh; }
+  .sidebar { width: 240px; }
+  .settings-modal { height: 98vh; max-height: 98vh; }
+  .task-drawer, .log-drawer { width: min(380px, 68vw); max-width: 68vw; }
+}
 
 /* 懒渲染：历史消息折叠条（「加载更早」） */
 .lazy-bar { display: flex; justify-content: center; padding: 6px 0 10px; }

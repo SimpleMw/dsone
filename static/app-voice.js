@@ -981,7 +981,7 @@ function splitSpeechChunks(buf, first) {
 // ---------- 语音纯函数结束 ----------
 
 const _voice = {
-  sid: 0, speed: 1.0, engine: "auto", edgeVoice: "",
+  speed: 1.0, engine: "auto", edgeVoice: "",
   ready: false, loading: false,
   recording: false, stream: null, ctx: null, srcNode: null, node: null, mute: null,
   startedAt: 0, hudTimer: null, level: 0,
@@ -993,6 +993,7 @@ const _voice = {
 // 三个语音开关的初始化必须等 _voice 初始化完成（const 的 TDZ，见上方开关区注释）。
 // app.js 在 body 末尾加载，此处 DOM 已就绪；loadVoiceState() 随后按 voice.enabled 控制显隐。
 initVoiceAutoToggles();
+if (typeof _voiceInitEdgeMore === "function") _voiceInitEdgeMore();
 window.__voiceEnabled = false;
 
 async function loadVoiceState(attempt) {
@@ -1003,7 +1004,6 @@ async function loadVoiceState(attempt) {
     window.__voiceEnabled = !!d.enabled;
     _voice.ready = !!d.ready;
     _voice.loading = !!d.loading;
-    if (Number.isFinite(Number(d.tts_sid))) _voice.sid = Number(d.tts_sid);
     if (Number.isFinite(Number(d.tts_speed))) _voice.speed = Number(d.tts_speed) || 1.0;
     _voice.engine = d.tts_engine || "auto";
     _voice.edgeVoice = d.tts_edge_voice || "";
@@ -1368,7 +1368,7 @@ async function speakBubble(btn, getTextFn) {
   const text = cleanSpeechText(raw);
   if (!text) { toast("没有可朗读的文本"); return; }
   const key = _voice.engine + "|" + _voice.edgeVoice + "|"
-    + _voice.sid + "|" + _voice.speed + "|" + text;
+    + _voice.speed + "|" + text;
   const play = {
     btn: btn, key: key, token: ++_voice.token,
     abort: new AbortController(), ctx: null, sources: [], frames: [],
@@ -1387,7 +1387,7 @@ async function speakBubble(btn, getTextFn) {
     const r = await fetch("/api/tts", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ text: text, sid: _voice.sid,
+      body: JSON.stringify({ text: text,
                              speed: _voice.speed, stream: 1 }),
       signal: play.abort.signal,
     });
@@ -1411,7 +1411,7 @@ async function speakBubble(btn, getTextFn) {
         const r2 = await fetch("/api/tts", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ text: text, sid: _voice.sid,
+          body: JSON.stringify({ text: text,
                                  speed: _voice.speed }),
           signal: play.abort.signal,
         });
@@ -1457,7 +1457,7 @@ async function _fetchLiveSentence(play, text) {
   const r = await fetch("/api/tts", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ text: body, sid: _voice.sid,
+    body: JSON.stringify({ text: body,
                            speed: _voice.speed, stream: 1 }),
     signal: play.abort.signal,
   });
