@@ -46,31 +46,33 @@ _active_bash_lock = threading.RLock()
 _active_bash: dict[str, dict] = {}
 
 
-def _drop_active(call_id: str | None) -> None:
+def _drop_active(call_id: str | None, workspace: str | None = None) -> None:
     """移除内存登记并同步落盘（调用方可能已持锁，故锁是 RLock）。"""
     if not call_id:
         return
     with _active_bash_lock:
         dict.pop(_active_bash, call_id, None)
-    sandbox.record_end(call_id)
+    sandbox.record_end(call_id, workspace)
 
 
 def register_bash(call_id: str, proc, req_id: str | None = None,
                   task_index: int | None = None, command: str | None = None,
-                  cwd: str | None = None) -> None:
+                  cwd: str | None = None, workspace: str | None = None) -> None:
     if not call_id:
         return
     with _active_bash_lock:
         _active_bash[call_id] = {"proc": proc, "killed": False,
                                  "req_id": req_id, "task_index": task_index,
-                                 "descendants": set(), "job": None}
+                                 "descendants": set(), "job": None,
+                                 "workspace": workspace or ""}
     # call_id→pid 落盘：服务重启后能列出上次遗留的后台进程（只列不杀）。
+    # workspace 决定登记写到哪个工作空间的持久化文件（会话隔离，2026-12-30）。
     sandbox.record_start(call_id, getattr(proc, "pid", 0) or 0,
-                         command or "", cwd, req_id)
+                         command or "", cwd, req_id, workspace)
 
 
-def unregister_bash(call_id: str) -> None:
-    _drop_active(call_id)
+def unregister_bash(call_id: str, workspace: str | None = None) -> None:
+    _drop_active(call_id, workspace)
 
 
 def is_bash_killed(call_id: str) -> bool:
@@ -141,7 +143,7 @@ def kill_bash(call_id: str) -> bool:
     # 收尾并自行反注册，这里不抢删以免打断它。
     if not proc_alive:
         with _active_bash_lock:
-            _drop_active(call_id)
+            _drop_active(call_id, entry.get("workspace"))
     return True
 
 
@@ -165,7 +167,7 @@ def kill_bash_by_request(req_id: str | None) -> int:
         proc_alive = proc.poll() is None if proc is not None else False
         if not proc_alive:
             with _active_bash_lock:
-                _drop_active(cid)
+                _drop_active(cid, entry.get("workspace"))
         killed += 1
     return killed
 
@@ -191,7 +193,7 @@ def kill_bash_by_task(req_id: str | None, task_index: int | None) -> int:
         proc_alive = proc.poll() is None if proc is not None else False
         if not proc_alive:
             with _active_bash_lock:
-                _drop_active(cid)
+                _drop_active(cid, entry.get("workspace"))
         killed += 1
     return killed
 
@@ -438,7 +440,7 @@ def _bash_monitor(call_id: str, proc) -> None:
             if not alive and not _win_job_pids(job):
                 _win_close_job(job)
                 with _active_bash_lock:
-                    _drop_active(call_id)
+                    _drop_active(call_id, entry.get("workspace"))
                 return
             time.sleep(1)
         elif os.name == "nt":
@@ -456,14 +458,14 @@ def _bash_monitor(call_id: str, proc) -> None:
                 stored = list(entry.get("descendants") or [])
                 if not any(_pid_alive(p) for p in stored):
                     with _active_bash_lock:
-                        _drop_active(call_id)
+                        _drop_active(call_id, entry.get("workspace"))
                     return
                 time.sleep(1)
         else:
             # POSIX：用进程组判断后代是否还活着
             if not alive and not _posix_group_alive(entry.get("pgid")):
                 with _active_bash_lock:
-                    _drop_active(call_id)
+                    _drop_active(call_id, entry.get("workspace"))
                 return
             time.sleep(1)
 

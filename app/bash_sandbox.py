@@ -25,6 +25,11 @@ import time
 import urllib.parse
 from typing import Any
 
+# diag 用于审计/登记路径的异常留痕（_read_records / _write_records / pid_alive /
+# audit_event 四处 except 分支）。缺这一行时，登记文件一旦损坏，异常分支自身
+# 抛 NameError，把「按空表处理」的兜底逻辑炸穿。
+from . import diag
+
 DATA_DIR_NAME = ".dsone"
 
 # ---------------------------------------------------------------- Job Object
@@ -331,15 +336,43 @@ def hard_deny_reason(command: str) -> str:
 
 
 # ---------------------------------------------------------------- 进程登记持久化
+# 登记文件按「工作空间」隔离（2026-12-30 会话隔离改造）：旧版是进程级全局单路径，
+# 多工作空间并发跑 bash 时互相看不见对方的进程。现在每条记录自带 workspace 字段，
+# 读写按工作空间过滤；未传 workspace 的旧记录视为默认工作空间遗留，首次访问时
+# 一次性迁移进新文件（旧文件保留不删）。
 _PERSIST_LOCK = threading.RLock()
-_PERSIST_PATH: str | None = None
+_PERSIST_PATH: str | None = None          # 默认路径（兼容旧调用 / 未传 ws 的记录）
+_PERSIST_BY_WS: dict[str, str] = {}       # 归一化 workspace -> 登记文件路径
+_PERSIST_MIGRATED: set[str] = set()       # 已做过旧格式迁移的工作空间
 
 
-def set_persist_path(path: str | None) -> None:
-    """设置 call_id→pid 持久化文件（服务启动时调用）。"""
+def default_ws() -> str:
+    """默认工作空间 = ~/.dsone（与 config.PROJECTS_ROOT 的缺省值一致）。
+
+    本模块刻意不 import config：config 依赖链较重，且这里只需要一个稳定、
+    与 server 启动时 set_persist_path 传入的路径同源的目录名。
+    """
+    return os.path.join(os.path.expanduser("~"), DATA_DIR_NAME)
+
+
+def _norm_ws(ws: str | None) -> str:
+    try:
+        return os.path.normcase(os.path.abspath(os.path.expanduser(str(ws or ""))))
+    except Exception:      # noqa: BLE001  # 路径非法时原样返回
+        return str(ws or "")
+
+
+def set_persist_path(path: str | None, workspace: str | None = None) -> None:
+    """设置 call_id→pid 持久化文件（服务启动时调用）。
+
+    workspace 缺省 = default_ws()。同一工作空间重复 set 会覆盖旧路径。
+    """
     global _PERSIST_PATH
     with _PERSIST_LOCK:
-        _PERSIST_PATH = path
+        ws = _norm_ws(workspace or default_ws())
+        _PERSIST_BY_WS[ws] = path or ""
+        if workspace is None or ws == _norm_ws(default_ws()):
+            _PERSIST_PATH = path
         if path:
             try:
                 os.makedirs(os.path.dirname(path), exist_ok=True)
@@ -347,12 +380,19 @@ def set_persist_path(path: str | None) -> None:
                 pass
 
 
-def get_persist_path() -> str | None:
+def get_persist_path(workspace: str | None = None) -> str | None:
+    ws = _norm_ws(workspace or default_ws())
+    if ws in _PERSIST_BY_WS:
+        return _PERSIST_BY_WS[ws] or None
     return _PERSIST_PATH
 
 
-def _read_records() -> list[dict[str, Any]]:
-    path = _PERSIST_PATH
+def _persist_path_for(ws: str | None) -> str | None:
+    """记录/读取用的路径：显式 set 过的优先，否则按默认路径回落。"""
+    return get_persist_path(ws) or get_persist_path()
+
+
+def _read_records(path: str | None = None) -> list[dict[str, Any]]:
     if not path or not os.path.isfile(path):
         return []
     try:
@@ -363,8 +403,7 @@ def _read_records() -> list[dict[str, Any]]:
         return []
 
 
-def _write_records(records: list[dict[str, Any]]) -> None:
-    path = _PERSIST_PATH
+def _write_records(records: list[dict[str, Any]], path: str | None = None) -> None:
     if not path:
         return
     try:
@@ -382,26 +421,57 @@ def _write_records(records: list[dict[str, Any]]) -> None:
         diag.warn_exc("sandbox", "清理临时文件失败", e)
 
 
+def _migrate_legacy_locked(path: str | None, ws: str) -> None:
+    """把旧版（无 workspace 字段）记录一次性迁移到按 ws 隔离的文件里。
+
+    只在目标文件尚不存在时做，避免重复追加；迁移后旧文件保留不删（只读兼容）。
+    """
+    if not path or ws in _PERSIST_MIGRATED:
+        return
+    _PERSIST_MIGRATED.add(ws)
+    if os.path.isfile(path):
+        return
+    legacy = _PERSIST_PATH
+    if not legacy or _norm_ws(legacy) == _norm_ws(path):
+        return
+    try:
+        legacy_recs = _read_records(legacy)
+    except Exception:      # noqa: BLE001
+        return
+    if not legacy_recs:
+        return
+    try:
+        _write_records(legacy_recs, path)
+    except Exception:      # noqa: BLE001
+        pass
+
+
 def record_start(call_id: str, pid: int, command: str, cwd: str | None,
-                 req_id: str | None) -> None:
+                 req_id: str | None, workspace: str | None = None) -> None:
     if not call_id:
         return
+    ws = _norm_ws(workspace or default_ws())
+    path = _persist_path_for(ws)
     with _PERSIST_LOCK:
-        records = [r for r in _read_records() if r.get("call_id") != call_id]
+        _migrate_legacy_locked(path, ws)
+        records = [r for r in _read_records(path) if r.get("call_id") != call_id]
         records.append({
             "call_id": call_id, "pid": int(pid or 0),
             "command": str(command or "")[:300], "cwd": str(cwd or ""),
             "req_id": str(req_id or ""), "started": round(time.time(), 3),
+            "workspace": workspace or "",
         })
-        _write_records(records[-200:])
+        _write_records(records[-200:], path)
 
 
-def record_end(call_id: str) -> None:
+def record_end(call_id: str, workspace: str | None = None) -> None:
     if not call_id:
         return
+    ws = _norm_ws(workspace or default_ws())
+    path = _persist_path_for(ws)
     with _PERSIST_LOCK:
-        records = [r for r in _read_records() if r.get("call_id") != call_id]
-        _write_records(records)
+        records = [r for r in _read_records(path) if r.get("call_id") != call_id]
+        _write_records(records, path)
 
 
 def pid_alive(pid: int) -> bool:
@@ -435,10 +505,16 @@ def pid_alive(pid: int) -> bool:
         return False
 
 
-def scan_orphans() -> list[dict[str, Any]]:
-    """服务重启后列出上次遗留的 bash 登记（只列不杀，PID 可能已被复用）。"""
+def scan_orphans(workspace: str | None = None) -> list[dict[str, Any]]:
+    """服务重启后列出上次遗留的 bash 登记（只列不杀，PID 可能已被复用）。
+
+    workspace 缺省 = 默认工作空间；显式传入时只列该工作空间的记录。
+    """
+    ws = _norm_ws(workspace or default_ws())
+    path = _persist_path_for(ws)
     with _PERSIST_LOCK:
-        records = _read_records()
+        _migrate_legacy_locked(path, ws)
+        records = _read_records(path)
     out = []
     for rec in records:
         item = dict(rec)

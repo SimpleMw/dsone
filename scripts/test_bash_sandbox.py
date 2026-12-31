@@ -200,6 +200,27 @@ S.record_end("c1")
 check("登记可移除", [r["call_id"] for r in S.scan_orphans()] == ["c2"])
 S.set_persist_path(old_path)
 
+# --- 工作空间隔离（2026-12-30 会话隔离改造）：两个工作空间各写各的登记 ---
+ws_a = os.path.normcase(os.path.abspath(tempfile.mkdtemp(prefix="dsone-ws-a-")))
+ws_b = os.path.normcase(os.path.abspath(tempfile.mkdtemp(prefix="dsone-ws-b-")))
+S.set_persist_path(os.path.join(ws_a, ".dsone", "active_bash.jsonl"), workspace=ws_a)
+S.set_persist_path(os.path.join(ws_b, ".dsone", "active_bash.jsonl"), workspace=ws_b)
+S.record_start("wa-1", os.getpid(), "echo a", CWD, "reqA", workspace=ws_a)
+S.record_start("wb-1", os.getpid(), "echo b", CWD, "reqB", workspace=ws_b)
+recs_a = S.scan_orphans(workspace=ws_a)
+recs_b = S.scan_orphans(workspace=ws_b)
+check("工作空间隔离：A 只见 A 的登记",
+      [r["call_id"] for r in recs_a] == ["wa-1"], str(recs_a))
+check("工作空间隔离：B 只见 B 的登记",
+      [r["call_id"] for r in recs_b] == ["wb-1"], str(recs_b))
+check("工作空间隔离：记录带 workspace 字段",
+      recs_a[0].get("workspace") == ws_a and recs_b[0].get("workspace") == ws_b,
+      str(recs_a) + str(recs_b))
+S.record_end("wa-1", workspace=ws_a)
+check("工作空间隔离：按 ws 移除不影响 B",
+      [r["call_id"] for r in S.scan_orphans(workspace=ws_a)] == []
+      and [r["call_id"] for r in S.scan_orphans(workspace=ws_b)] == ["wb-1"])
+
 # ---------------------------------------------------------------- 配置 / 接线静态断言
 schema = C._TOOL_FIELD_SCHEMA["bash"]
 for field in ("output_head_ratio", "live_output", "live_interval_seconds",
