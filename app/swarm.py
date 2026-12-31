@@ -553,7 +553,8 @@ def _run_member(group: dict, bb: Blackboard, name: str,
                         content=content)
             sse({"type": "swarm_member_done", "group": gid,
                  "agent": name, "task_id": task_id,
-                 "content": content[:2000]})
+                 "content": content[:2000],
+                 "kind": "speech" if debate else "result"})
         else:
             bb.upsert_task(task_id, status="error", error="无输出")
         return content

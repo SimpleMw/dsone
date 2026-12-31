@@ -429,7 +429,7 @@ function handleSwarmEvent(o) {
       break;
     case "swarm_member_done":
       setMemberBusy(o.agent, false);
-      pushMsg({ sender: o.agent, kind: "result", content: o.content });
+      pushMsg({ sender: o.agent, kind: o.kind || "result", content: o.content });
       refreshPanel();
       break;
     case "swarm_member_error":
@@ -522,7 +522,8 @@ function renderPanelFromGroup() {
   // 回退：黑板接口不可用时，从消息流提取成果
   const taskList = $("taskList");
   taskList.innerHTML = "";
-  const results = (currentGroup.messages || []).filter(m => m.kind === "result");
+  const results = (currentGroup.messages || []).filter(m =>
+    m.kind === "result" || (isDebateGroup(currentGroup) && m.kind === "speech"));
   if (!results.length) {
     taskList.appendChild(el("div", "empty-hint", "暂无成果"));
     return;
