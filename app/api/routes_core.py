@@ -167,9 +167,16 @@ def do_GET(self):
         # 外部 CLI 注册表（只读；保存走 POST）
         self._json(200, {"ok": True, "config": get_cli_config()})
     elif p.path == "/api/bash/orphans":
-        # 服务重启后遗留的后台命令登记（只列不杀；PID 可能已被系统复用）
-        self._json(200, {"ok": True, "orphans": sandbox.scan_orphans(),
-                         "persist_path": sandbox.get_persist_path() or ""})
+        # 服务重启后遗留的后台命令登记（只列不杀；PID 可能已被系统复用）。
+        # ?workspace=<folder> 只列该工作空间的记录；缺省列默认工作空间。
+        # 登记按工作空间隔离（2026-12-30），不带参数时看不到其它 ws 的遗留。
+        qs = parse_qs(p.query or "")
+        ws = (qs.get("workspace") or [None])[0]
+        if ws and not is_valid_workspace_root(ws):
+            self._json(400, {"ok": False, "error": "workspace 无效"})
+            return
+        self._json(200, {"ok": True, "orphans": sandbox.scan_orphans(ws),
+                         "persist_path": sandbox.get_persist_path(ws) or ""})
     elif p.path == "/api/skills":
         self._handle_skills_get(p)
     elif p.path == "/api/voice":
@@ -177,6 +184,14 @@ def do_GET(self):
         # 必须是 elif：独立 if 会把前面的 /api/* 分支再走一遍 404，
         # 造成一次请求发两个 HTTP 响应（连接池被脏字节污染）。
         self._json(200, {"ok": True, **voice_mod.status()})
+    elif p.path == "/api/voice/edge_voices":
+        # edge-tts 全量音色列表（前端「更多音色」面板）；失败 500 带原因
+        try:
+            voices = voice_mod.edge_voice_list()
+        except Exception as e:
+            self._json(500, {"error": f"拉取 edge 音色列表失败：{e}"})
+        else:
+            self._json(200, {"ok": True, "voices": voices})
     elif p.path == "/api/health":
         # 健康检查（无需 token）：前端重启自动重试 / watchdog 探活用
         self._json(200, {"ok": True, "pid": os.getpid(),

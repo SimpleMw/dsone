@@ -168,65 +168,89 @@ def _jobs_path(ws_root: str) -> str:
     return os.path.join(ws_root, ".dsone", JOBS_FILE)
 
 
+# jobs.json 的「读-改-写」并发保护（2026-12-30 会话隔离改造）：
+# 旧版 save_jobs 只靠 os.replace 保证单文件原子性，但「load→改→save」整段
+# 没有锁——agent 的 schedule_task 工具线程、调度器触发线程、面板请求线程
+# 同时改同一个工作空间的任务时会互相覆盖（丢任务 / 丢 last_run）。
+# 锁按工作空间分配，不同工作空间互不阻塞；RLock 允许同线程嵌套（如
+# _update_job 内部再调 save_jobs）。
+_jobs_locks: dict[str, threading.RLock] = {}
+_jobs_locks_guard = threading.Lock()
+
+
+def _jobs_lock(ws_root: str) -> threading.RLock:
+    key = os.path.normcase(os.path.abspath(str(ws_root or "")))
+    with _jobs_locks_guard:
+        lock = _jobs_locks.get(key)
+        if lock is None:
+            lock = threading.RLock()
+            _jobs_locks[key] = lock
+        return lock
+
+
 def load_jobs(ws_root: str) -> list[dict]:
-    try:
-        with open(_jobs_path(ws_root), "r", encoding="utf-8") as f:
-            obj = json.load(f)
-        jobs = obj.get("jobs") if isinstance(obj, dict) else None
-        if not isinstance(jobs, list):
+    with _jobs_lock(ws_root):
+        try:
+            with open(_jobs_path(ws_root), "r", encoding="utf-8") as f:
+                obj = json.load(f)
+            jobs = obj.get("jobs") if isinstance(obj, dict) else None
+            if not isinstance(jobs, list):
+                return []
+            return [j for j in jobs if isinstance(j, dict) and j.get("id")]
+        except (OSError, ValueError):
             return []
-        return [j for j in jobs if isinstance(j, dict) and j.get("id")]
-    except (OSError, ValueError):
-        return []
 
 
 def save_jobs(ws_root: str, jobs: list[dict]) -> None:
-    path = _jobs_path(ws_root)
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    # 顶层 notify = 工作空间默认通知（面板「工作空间默认通知」卡），任务增删时保留
-    ws_notify = load_ws_notify(ws_root)
-    tmp = path + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump({"version": 1,
-                   "updated_at": _now().isoformat(timespec="seconds"),
-                   "notify": ws_notify,
-                   "jobs": jobs}, f, ensure_ascii=False, indent=2)
-    os.replace(tmp, path)
+    with _jobs_lock(ws_root):
+        path = _jobs_path(ws_root)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        # 顶层 notify = 工作空间默认通知（面板「工作空间默认通知」卡），任务增删时保留
+        ws_notify = load_ws_notify(ws_root)
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump({"version": 1,
+                       "updated_at": _now().isoformat(timespec="seconds"),
+                       "notify": ws_notify,
+                       "jobs": jobs}, f, ensure_ascii=False, indent=2)
+        os.replace(tmp, path)
 
 
 def load_ws_notify(ws_root: str) -> dict:
     """读工作空间默认通知（jobs.json 顶层 notify）；无文件/无字段返回 {}。"""
-    try:
-        with open(_jobs_path(ws_root), "r", encoding="utf-8") as f:
-            obj = json.load(f)
-        if isinstance(obj, dict):
-            return normalize_notify_cfg(obj.get("notify"))
-    except (OSError, ValueError):
-        pass
-    return {}
+    with _jobs_lock(ws_root):
+        try:
+            with open(_jobs_path(ws_root), "r", encoding="utf-8") as f:
+                obj = json.load(f)
+            if isinstance(obj, dict):
+                return normalize_notify_cfg(obj.get("notify"))
+        except (OSError, ValueError):
+            pass
+        return {}
 
 
 def save_ws_notify(ws_root: str, notify: dict) -> dict:
     """写工作空间默认通知（jobs.json 顶层 notify），保留 jobs 段。"""
-    path = _jobs_path(ws_root)
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    obj = {"version": 1, "jobs": []}
-    try:
-        with open(path, "r", encoding="utf-8") as f:
-            loaded = json.load(f)
-        if isinstance(loaded, dict):
-            obj = loaded
-    except (OSError, ValueError):
-        pass
-    obj["notify"] = normalize_notify_cfg(notify)
-    if not isinstance(obj.get("jobs"), list):
-        obj["jobs"] = []
-    obj["updated_at"] = _now().isoformat(timespec="seconds")
-    tmp = path + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(obj, f, ensure_ascii=False, indent=2)
-    os.replace(tmp, path)
-    return obj["notify"]
+    with _jobs_lock(ws_root):
+        path = _jobs_path(ws_root)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        obj = {"version": 1, "jobs": []}
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                loaded = json.load(f)
+            if isinstance(loaded, dict):
+                obj = loaded
+        except (OSError, ValueError):
+            pass
+        obj["notify"] = normalize_notify_cfg(notify)
+        if not isinstance(obj.get("jobs"), list):
+            obj["jobs"] = []
+        obj["updated_at"] = _now().isoformat(timespec="seconds")
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(obj, f, ensure_ascii=False, indent=2)
+        os.replace(tmp, path)
+        return obj["notify"]
 
 
 def merge_notify_layers(*layers) -> dict:
@@ -248,25 +272,29 @@ def merge_notify_layers(*layers) -> dict:
 
 
 def _update_job(ws_root: str, job_id: str, **fields) -> dict | None:
-    jobs = load_jobs(ws_root)
-    hit = None
-    for j in jobs:
-        if j.get("id") == job_id:
-            j.update(fields)
-            hit = j
-    if hit is None:
-        return None
-    save_jobs(ws_root, jobs)
-    return hit
+    # 整段「读-改-写」持锁：避免与并发的 save_jobs / _remove_job 互相覆盖
+    # （调度器触发线程写 last_run/last_result 时，面板/agent 可能正在改任务）。
+    with _jobs_lock(ws_root):
+        jobs = load_jobs(ws_root)
+        hit = None
+        for j in jobs:
+            if j.get("id") == job_id:
+                j.update(fields)
+                hit = j
+        if hit is None:
+            return None
+        save_jobs(ws_root, jobs)
+        return hit
 
 
 def _remove_job(ws_root: str, job_id: str) -> bool:
-    jobs = load_jobs(ws_root)
-    kept = [j for j in jobs if j.get("id") != job_id]
-    if len(kept) == len(jobs):
-        return False
-    save_jobs(ws_root, kept)
-    return True
+    with _jobs_lock(ws_root):
+        jobs = load_jobs(ws_root)
+        kept = [j for j in jobs if j.get("id") != job_id]
+        if len(kept) == len(jobs):
+            return False
+        save_jobs(ws_root, kept)
+        return True
 
 
 # ----------------------- 调度器 -----------------------

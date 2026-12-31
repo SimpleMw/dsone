@@ -921,9 +921,30 @@ def run_server() -> None:
             if _cli_text:
                 print(_cli_text)
     # call_id→pid 持久化：重启后把上次遗留的后台命令列出来（只提示、不自动杀，
-    # 避免 PID 复用误杀）。前端/接口可用 GET /api/bash/orphans 复查。
+    # 避免 PID 复用误杀）。前端/接口可用 GET /api/bash/orphans?workspace=<folder> 复查。
+    # 登记按工作空间隔离（2026-12-30）：默认工作空间用 DATA_DIR_NAME 下的文件，
+    # 外部工作空间各自在 <ws>/.dsone/ 下；启动时逐个扫描，避免其它 ws 的
+    # 遗留进程只在首次跑 bash 时才被发现。
     sandbox.set_persist_path(os.path.join(
         os.path.expanduser("~"), sandbox.DATA_DIR_NAME, "active_bash.jsonl"))
+    try:
+        _orphan_ws_list = [p.get("path") for p in list_projects()]
+    except Exception:      # noqa: BLE001  # 登记表损坏等不阻塞启动
+        _orphan_ws_list = []
+    for _ows in _orphan_ws_list:
+        if not _ows or os.path.normcase(os.path.abspath(_ows)) == os.path.normcase(
+                os.path.abspath(sandbox.default_ws())):
+            continue       # 默认工作空间已在上面 set_persist_path，单独扫
+        _orphan_ws = os.path.join(_ows, sandbox.DATA_DIR_NAME, "active_bash.jsonl")
+        sandbox.set_persist_path(_orphan_ws, _ows)
+        _orphans_ws = sandbox.scan_orphans(_ows)
+        if _orphans_ws:
+            print(f"[bash] 工作空间 {_ows} 上次运行遗留 {len(_orphans_ws)} 条进程登记"
+                  "（只列不杀，PID 可能已被复用）：")
+            if _verbose:
+                for _rec in _orphans_ws[:5]:
+                    print(f"  - call_id={_rec.get('call_id')} pid={_rec.get('pid')} "
+                          f"alive={_rec.get('alive')} cmd={str(_rec.get('command'))[:80]!r}")
     _orphans = sandbox.scan_orphans()
     if _orphans:
         print(f"[bash] 上次运行遗留 {len(_orphans)} 条进程登记"
