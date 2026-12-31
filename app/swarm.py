@@ -428,10 +428,25 @@ def _member_context(group: dict, bb: Blackboard, name: str,
     agents = _agents_by_name(group)
     me = agents.get(name) or {}
     if is_debate(group):
+        # 从 note 里提取分边标记，注入 system prompt
+        note = str(me.get("note") or "")
+        side_hint = ""
+        m = re.search(r"[\[\uff08(]\s*(正方|反方)\s*[\]\uff09)]", note)
+        if m:
+            side_hint = "\n\n【你的立场】你是本场辩论的「" + m.group(1) + "」辩手，" \
+                        + "发言时必须站在该立场，针对对方观点做回应。"
+        else:
+            # 尝试认「正方/反方」字样
+            if "正方" in note:
+                side_hint = "\n\n【你的立场】你是本场辩论的「正方」辩手，" \
+                            + "发言时必须站在正方立场，针对对方观点做回应。"
+            elif "反方" in note:
+                side_hint = "\n\n【你的立场】你是本场辩论的「反方」辩手，" \
+                            + "发言时必须站在反方立场，针对对方观点做回应。"
         system_prompt = (
             "你是智能体辩论群「" + str(group.get("name") or "") + "」的辩手「"
             + name + "」。" + str(me.get("persona") or DEFAULT_AGENT_PERSONA)
-            + DEBATE_MEMBER_RULES)
+            + side_hint + DEBATE_MEMBER_RULES)
     else:
         system_prompt = (
             "你是智能体协同群「" + str(group.get("name") or "") + "」的成员「"
