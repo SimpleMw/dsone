@@ -130,6 +130,71 @@ supervisor 循环「读黑板 → 再规划 → 派 worker → 循环」，worke
 `max_workers` 设波次与单波并行上限。
 
 
+## 多智能体协同群聊（swarm）
+
+`orchestrate` 是「模型自主决定发起的一次性编排」；`swarm` 面向**用户主动发起、可长期存在的多智能体协同**：
+使用者在「协同作战室」页面（`/swarm.html`）建群、发布需求，多个**具名智能体**在聊天群里协同，
+以聊天群形式展现，成果沉淀在共享黑板。与 `run_tasks` / `orchestrate` 的本质区别：
+
+- **智能体是全局注册的一等实体**，不是一次性 worker——可手动编排身份（名字 / 人设 / 模型 / 颜色），
+  同一个智能体能被拉进多个群参与不同任务；
+- **协调者（coordinator）模式**：每个群有一个协调者智能体，循环「读群聊 + 黑板 → 决策（派活 / 插话 / 收尾）」，
+  成员智能体用真实工具集执行，结果写回黑板；
+- **聊天群展现**：消息按波次分组、@提及可视化、成员状态点（忙 / 闲 / 等待 / 出错）实时亮灭。
+
+### 数据模型
+
+```
+agents（全局注册表，~/.dsone/agents/）
+├── id、name、persona（人设提示词）、model_id、color
+└── 可被多个群引用
+
+groups（群，每群一个文件夹 ~/.dsone/swarm/groups/<gid>/）
+├── members：引用 agent id + 群内附加指令（可选）
+├── coordinator：协调者 agent id
+├── goal：群任务需求
+├── file_isolation：文件隔离开关（群级）
+└── messages：群消息流（落盘，刷新可回放）
+```
+
+### 关键机制（复用 orchestrate 的轮子）
+
+- **黑板**：直接复用 `orchestrator.Blackboard`（文件锁 + 原子写 + 延迟投递全套），落盘
+  `~/.dsone/orchestration/swarm-<gid>.json`；成果沉淀在 `tasks.<id>.result` 与 `blackboard` 键值，
+  后续智能体启动时上下文直接带黑板快照，**不重复计算**（省算力的核心）。
+- **智能体互发消息**：复用 `steering.SteeringMailbox`（轮边界注入），tid = `群id:成员名`；
+  消息以「群聊消息」形式同时落群消息流。目标未启动时排队到黑板 `pending_msgs`，启动时取走注入。
+- **每智能体单飞队列**：同一 agent 的消息串行处理（`_agent_locks`），跨 agent 并行——
+  本地模型并发抢显存的问题从根上避免。
+- **插话联动**：用户在群里插话（`join_group`）入待处理队列 `_pending_joins`，协调者每轮
+  `_drain_joins` 消费，运行中插入的插话**下一轮自动带进协调者上下文**。
+- **文件隔离**：群级 `file_isolation` 开关，开启时成员 bash 的 cwd 切到群专属目录
+  `~/.dsone/swarm/work/<gid>/`，多群成员互不踩文件；`_member_context` 注入隔离提示。
+- **专属工具钩子**：`swarm_plan`（协调者派活 / 插话 / 收尾）与 `swarm_mention`（成员 @ 其他智能体）
+  走 `_execute_tool` 的 `custom_handler` 钩子，不污染内置工具表。
+
+### 落盘结构
+
+```
+~/.dsone/
+├── agents/<agent_id>.json          # 智能体注册表
+├── swarm/groups/<gid>/group.json   # 群定义 + 消息流
+├── swarm/work/<gid>/               # 文件隔离时的群专属工作目录
+└── orchestration/swarm-<gid>.json  # 群黑板（复用 Blackboard）
+```
+
+### 前端
+
+独立页面 `static/swarm.html` + `app-swarm.js`（协同作战室）：左成员栏（状态点）、中时间线
+（波次分组 + @提及连线）、右成果面板（黑板键值 + 任务状态）、底部插话输入框。
+顶栏「🐝 协同群」按钮进入。SSE 沿用 `fetch stream + \n\n 切块` 模式，事件族 `swarm_start /
+swarm_dispatch / swarm_member_done / swarm_event / swarm_done`。
+
+### API
+
+见 [07 API 与语音](docs/07-api-voice.md) 的 `/api/swarm/*` 一览。
+
+
 ## Agent 工具（bash / code / run_tasks / orchestrate / websearch / webfetch / search_history / schedule_task / memory / load_skill / MCP）
 
 除了纯对话，Agent 还能**动手做事**：开启工具后，大模型自己决定何时调用、把结果用于后续

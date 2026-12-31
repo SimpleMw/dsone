@@ -22,6 +22,8 @@ python dsone_ctl.py selftest             # 自测统一入口（默认 unit 组�
 
 **记忆检索三层重构（2026-12-30）**：`_memory_search_hits` 从旧版 6 层（树路由→索引→子串→向量→重排→兜底）压缩为 3 层——① 召回（L1 索引路由 ∪ 向量语义检索，并行取并集）→ ② 精排（统一分数闸门 `score ≥ max(0.35, top×0.6)`）→ ③ 关联扩展（`_memory_link_expand`，命中行向量反查库补关联行，只增不删）。砍掉 L0 树路由（半残）、L2 子串路（命中率极低），L4 分词兜底升格为通用精排。新增经验卡系统（`~/.dsone/memory/experience.md`，`[经验 日期]` 格式 + tags + 关联词）。详见 [06 长期记忆](docs/06-memory.md)。
 
+**多智能体协同群聊（swarm，2026-12-31）**：在 `orchestrate`（模型自主发起的一次性编排）之外，新增用户主动发起、可长期存在的多智能体协同。智能体是**全局注册的一等实体**（手动编排身份 / 人设 / 模型，可被多群复用），每群一个协调者循环「读群聊 + 黑板 → 派活 / 插话 / 收尾」，成员用真实工具集执行、结果写回共享黑板（复用 `Blackboard`，成果沉淀不重复计算）。聊天群形式展现（波次分组 + @提及 + 成员状态点），支持运行中插话（下一轮自动生效）与群级文件隔离。独立页面 `/swarm.html`（协同作战室），顶栏「🐝 协同群」进入。详见 [04 Agent 与工具](docs/04-agent-tools.md) 的 swarm 章节与 [07 API](docs/07-api-voice.md) 的 `/api/swarm/*`。
+
 ## 项目结构速览
 
 ```
@@ -36,8 +38,9 @@ dsone/
 │   ├── memory_prefetch.py# 每轮预检索注入（指纹去重、缓存纪律）
 │   ├── memory_tree.py    # 软聚类树（派生视图，检索链路已不依赖）
 │   ├── memory_consolidate.py # 记忆固化（后台 daemon，6h 巡检）
+│   ├── swarm.py          # 多智能体协同群聊（智能体注册表 + 群 + 协调者循环）
 │   └── ...               # server.py / tools.py / agent_loop.py 等
-├── static/               # 自包含前端（无 CDN、无构建）
+├── static/               # 自包含前端（无 CDN、无构建；含 swarm.html 协同作战室）
 ├── scripts/              # 自测 / 示例 / 探针 / 基准脚本 + 静态断言聚合助手
 ├── tests/                # 测试分组清单 + 统一 runner（调度层）
 ├── docs/                 # 分主题文档
@@ -54,10 +57,10 @@ dsone/
 | [01 快速上手与项目结构](docs/01-getting-started.md) | 目录树、安装 / 启动、命令行示例、前端布局、重启与治理约定 |
 | [02 工作空间与系统配置](docs/02-workspace-config.md) | 工作空间 / 会话三层目录、`config.json` 全字段 |
 | [03 上下文管线与缓存](docs/03-context.md) | L0–L3 分层、工具结果跨轮历史、CacheProfile、命中统计、压缩提示条、Steering、逐条归档 |
-| [04 Agent 与工具](docs/04-agent-tools.md) | 任务拆分、run_tasks、多 Agent 编排、内置工具、文件权限、diff 卡片 |
+| [04 Agent 与工具](docs/04-agent-tools.md) | 任务拆分、run_tasks、多 Agent 编排、多智能体协同群聊（swarm）、内置工具、文件权限、diff 卡片 |
 | [05 MCP、Skills 与日志面板](docs/05-integrations.md) | 外部工具接入、技能按需加载、对话日志面板 |
 | [06 长期记忆与会话归档](docs/06-memory.md) | 向量库、三层检索架构、关联扩展、经验卡、记忆预检索、回填对账、固化与聚类树、归档与历史检索 |
-| [07 API 与语音](docs/07-api-voice.md) | API 一览、本地 ASR / TTS |
+| [07 API 与语音](docs/07-api-voice.md) | API 一览（含 `/api/swarm/*` 协同群聊）、本地 ASR / TTS |
 | [08 自测](docs/08-testing.md) | 分组、统一入口、运行条件与已知坑 |
 
 ### 原章节 → 新位置（保留旧锚点）
@@ -77,6 +80,7 @@ dsone/
 | <a id="拆分成任务执行plan-and-execute"></a>拆分成任务执行（plan-and-execute） | [Agent 与工具](docs/04-agent-tools.md) |
 | <a id="agent-自主拆分执行run_tasks"></a>Agent 自主拆分执行（run_tasks） | [Agent 与工具](docs/04-agent-tools.md) |
 | <a id="多-agent-编排orchestrate"></a>多 Agent 编排（orchestrate） | [Agent 与工具](docs/04-agent-tools.md) |
+| <a id="多智能体协同群聊swarm"></a>多智能体协同群聊（swarm） | [Agent 与工具](docs/04-agent-tools.md) |
 | <a id="agent-工具bash--code--run_tasks--orchestrate--websearch--webfetch--search_history--schedule_task--memory--load_skill--mcp"></a>Agent 工具（bash / code / run_tasks / orchestrate / websearch / webfetch / search_history / schedule_task / memory / load_skill / MCP） | [Agent 与工具](docs/04-agent-tools.md) |
 | <a id="mcp-服务器外部工具接入"></a>MCP 服务器（外部工具接入） | [MCP、Skills 与日志面板](docs/05-integrations.md) |
 | <a id="skills按需加载的专业技能"></a>Skills（按需加载的专业技能） | [MCP、Skills 与日志面板](docs/05-integrations.md) |

@@ -66,6 +66,17 @@
 | GET  | `/api/voice` | 语音能力状态（enabled / ready / loading / vad / 音色 / 语速 / 模型目录 / `tts_engine` / `tts_model` / `tts_sample_rate` / `tts_en_lexicon`） |
 | POST | `/api/asr` | body 为 16kHz 16bit 单声道裸 PCM → `{ok, text, segments, duration, vad, empty}` |
 | POST | `/api/tts` | `{"text","speed","stream":1}`（`sid` 已废弃，传入会被忽略）；stream=1 返回 `[u32长度][WAV帧]…` 分帧流，省略 stream 返回单个 WAV |
+| GET  | `/api/swarm/agents` | 智能体注册表（全局，`~/.dsone/agents/`） |
+| POST | `/api/swarm/agent/save` | 新增 / 更新智能体（`{id?, name, persona, model_id?, color?}`） |
+| POST | `/api/swarm/agent/delete` | 删除智能体 `{id}` |
+| GET  | `/api/swarm/groups` | 群列表 |
+| POST | `/api/swarm/group/create` | 建群 `{name, member_ids[], goal?, coordinator_id?, file_isolation?}` |
+| GET  | `/api/swarm/group?id=` | 群详情（定义 + 消息流，刷新回放） |
+| GET  | `/api/swarm/group/blackboard?id=` | 群黑板快照（tasks + blackboard 键值 + status，供成果面板） |
+| POST | `/api/swarm/group/delete` | 删群 `{id}` |
+| POST | `/api/swarm/group/run` | SSE 启动群协同（协调者循环 + 成员执行，事件族 `swarm_*`） |
+| POST | `/api/swarm/group/stop` | 停止群协同 `{id}` |
+| POST | `/api/swarm/group/join` | 用户插话 `{id, content}`（入待处理队列，协调者下一轮消费） |
 
 
 ## 语音输入与朗读（本地 ASR / 可配 TTS）
