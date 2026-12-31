@@ -1346,6 +1346,10 @@ document.getElementById("ctxSave").addEventListener("click", saveContextConfig);
 document.getElementById("ctxReset").addEventListener("click", resetContextConfig);
 // 移动端检测（≤760px，与 CSS 断点一致）：控制行为差异，样式仍由 CSS 负责
 const isMobile = window.matchMedia("(max-width: 760px)");
+// 横屏手机（与 CSS 的 landscape 断点一致）：会话列表 / 任务 / 日志都是右侧浮层
+// 横屏判定必须与 styles.css 的横屏 media 完全一致：按「高度矮 + 横向」判，
+// 不能按宽度——手机横屏宽度从 667 到 1024+ 都有，用宽度会漏掉中间一段。
+const isLandscape = window.matchMedia("(max-height: 560px) and (orientation: landscape)");
 
 // 手机顶栏「⋯ 更多」菜单：收纳任务 / 日志 / 设置 / 清空上下文 / 清空
 document.getElementById("moreBtn").addEventListener("click", (e) => {
@@ -1360,7 +1364,14 @@ document.getElementById("moreBtn").addEventListener("click", (e) => {
   ]);
 });
 
-document.getElementById("sidebarToggle").addEventListener("click", openSidebar);
+document.getElementById("sidebarToggle").addEventListener("click", () => {
+  // 横屏浮层是右侧抽屉：再次点击 ☰ 直接收起（竖屏抽屉没有这个手势）
+  if (isLandscape.matches && document.getElementById("sidebar").classList.contains("open")) {
+    closeSidebar();
+    return;
+  }
+  openSidebar();
+});
 document.getElementById("sidebarClose").addEventListener("click", closeSidebar);
 document.getElementById("mask").addEventListener("click", closeSidebar);
 

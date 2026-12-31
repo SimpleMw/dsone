@@ -632,15 +632,18 @@ def _session_meta_path(sf: str) -> str:
 
 
 def _read_session_meta(sf: str) -> dict | None:
-    p = _session_meta_path(sf)
-    if not os.path.isfile(p):
-        return None
-    try:
-        with open(p, encoding="utf-8") as f:
-            obj = json.load(f)
-        return obj if isinstance(obj, dict) else None
-    except Exception:      # noqa: BLE001
-        return None
+    # 持 folder 锁读：与 rename/archive/unarchive 的「读-改-写」共用同一把锁，
+    # 避免并发归档/重命名时读到写了一半的元信息（2026-12-30 会话隔离改造）。
+    with _folder_lock(sf):
+        p = _session_meta_path(sf)
+        if not os.path.isfile(p):
+            return None
+        try:
+            with open(p, encoding="utf-8") as f:
+                obj = json.load(f)
+            return obj if isinstance(obj, dict) else None
+        except Exception:      # noqa: BLE001
+            return None
 
 
 _SESSION_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.\-]*$")
@@ -927,16 +930,18 @@ def rename_session(project_folder: str, sid: str, name: str) -> bool:
     # .workspace.json，进而被 delete_session 当作合法会话递归删除。
     if not _is_session_dir(sf):
         return False
-    meta = _read_session_meta(sf) or {
-        "session_id": sid, "created_at": datetime.now().isoformat(timespec="seconds"),
-    }
-    meta["name"] = (name or "新会话").strip() or "新会话"
-    meta["session_id"] = sid
-    meta["updated_at"] = datetime.now().isoformat(timespec="seconds")
-    try:
-        _write_json(_session_meta_path(sf), meta)
-    except OSError:
-        return False
+    # 读-改-写整段持 folder 锁：并发重命名/归档时不会互相覆盖元信息。
+    with _folder_lock(sf):
+        meta = _read_session_meta(sf) or {
+            "session_id": sid, "created_at": datetime.now().isoformat(timespec="seconds"),
+        }
+        meta["name"] = (name or "新会话").strip() or "新会话"
+        meta["session_id"] = sid
+        meta["updated_at"] = datetime.now().isoformat(timespec="seconds")
+        try:
+            _write_json(_session_meta_path(sf), meta)
+        except OSError:
+            return False
     return True
 
 
@@ -1028,18 +1033,19 @@ def archive_session(project_folder: str, sid: str, summary: str | None = None) -
     sf = _session_folder(root, sid)
     if not _is_session_dir(sf):
         return False
-    meta = _read_session_meta(sf) or {
-        "session_id": sid, "created_at": datetime.now().isoformat(timespec="seconds"),
-    }
-    meta["archived"] = True
-    meta["archived_at"] = datetime.now().isoformat(timespec="seconds")
-    if summary is not None:
-        meta["summary"] = summary
-    meta["updated_at"] = datetime.now().isoformat(timespec="seconds")
-    try:
-        _write_json(_session_meta_path(sf), meta)
-    except OSError:
-        return False
+    with _folder_lock(sf):
+        meta = _read_session_meta(sf) or {
+            "session_id": sid, "created_at": datetime.now().isoformat(timespec="seconds"),
+        }
+        meta["archived"] = True
+        meta["archived_at"] = datetime.now().isoformat(timespec="seconds")
+        if summary is not None:
+            meta["summary"] = summary
+        meta["updated_at"] = datetime.now().isoformat(timespec="seconds")
+        try:
+            _write_json(_session_meta_path(sf), meta)
+        except OSError:
+            return False
     return True
 
 
@@ -1056,13 +1062,16 @@ def unarchive_session(project_folder: str, sid: str) -> bool:
         return False
     if "archived" not in meta and "archived_at" not in meta:
         return True    # 本就未归档，视为成功
-    meta.pop("archived", None)
-    meta.pop("archived_at", None)
-    meta["updated_at"] = datetime.now().isoformat(timespec="seconds")
-    try:
-        _write_json(_session_meta_path(sf), meta)
-    except OSError:
-        return False
+    with _folder_lock(sf):
+        # 锁内重读：避免用锁外读到的旧 meta 覆盖并发修改。
+        meta = _read_session_meta(sf) or meta
+        meta.pop("archived", None)
+        meta.pop("archived_at", None)
+        meta["updated_at"] = datetime.now().isoformat(timespec="seconds")
+        try:
+            _write_json(_session_meta_path(sf), meta)
+        except OSError:
+            return False
     return True
 
 

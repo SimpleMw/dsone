@@ -205,9 +205,14 @@ def run_bash(
     task_index: int | None = None,
     command_type: str | None = None,
     shell: str | None = None,
+    workspace: str | None = None,
 ) -> dict[str, Any]:
     """
     执行一条 shell 命令，返回结构化结果（可 JSON 序列化后喂回模型）。
+
+    workspace: 调用方所属工作空间根目录。用于把 call_id→pid 登记写进对应
+               工作空间的持久化文件（多工作空间并发时互不串扰）；缺省为默认
+               工作空间。由 server 注入调用点传入，不暴露给模型。
 
     参数:
         command:    要执行的命令（单行）。
@@ -325,7 +330,7 @@ def run_bash(
             err_fh.close()
         if call_id:
             register_bash(call_id, proc, req_id=req_id, task_index=task_index,
-                          command=command, cwd=cwd)
+                          command=command, cwd=cwd, workspace=workspace)
             # 进程组/作业追踪：Windows 优先用带保护标志的作业对象，
             # 作业不可用时退回“后代 PID 追踪”（POSIX 用进程组）。
             job = None
@@ -437,7 +442,9 @@ def run_bash(
             if not background:
                 if entry and entry.get("job") is not None:
                     _win_close_job(entry.get("job"))
-                unregister_bash(call_id)
+                # 必须带上登记时记录的 workspace：非默认工作空间的命令
+                # 正常结束时，record_end 要删对文件，否则该 ws 的登记残留。
+                unregister_bash(call_id, (entry or {}).get("workspace"))
             else:
                 base["background"] = True
                 with _active_bash_lock:
@@ -2053,6 +2060,21 @@ def run_schedule_task(args: dict, ctx: dict) -> dict:
     ws_root = str(ctx.get("ws_root") or "").strip()
     if not ws_root:
         return {"ok": False, "error": "缺少工作空间上下文"}
+    # 写操作（create/update/remove/ws_notify）必须在同一把 jobs 锁里完成
+    # 「读-改-写」：否则本线程 load 之后、save 之前，调度器触发线程的
+    # _update_job（写 last_run）或另一条 schedule_task 会把对方覆盖掉。
+    # 锁是 scheduler 模块的 per-workspace RLock，嵌套调用安全。
+    _jobs_ctx = sched._jobs_lock(ws_root)
+    _jobs_ctx.acquire()
+    try:
+        return _run_schedule_task_locked(action, args, ws_root, ctx)
+    finally:
+        _jobs_ctx.release()
+
+
+def _run_schedule_task_locked(action: str, args: dict, ws_root: str,
+                              ctx: dict) -> dict:
+    """run_schedule_task 的主体（已持有该工作空间的 jobs 锁）。"""
     jobs = sched.load_jobs(ws_root)
     by_id = {j.get("id"): j for j in jobs}
 

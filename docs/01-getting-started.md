@@ -57,7 +57,7 @@ dsone/
 │   ├── mcp.py            # MCP 客户端（stdio / http / sse，工具发现、调用、连接生命周期）
 │   ├── mcp_config.py     # 市面通用 mcpServers JSON ↔ 内部 servers 列表互转（纯函数）
 │   ├── skills.py         # Agent Skills（SKILL.md 解析 / 发现 / 安装 / 启停 / load_skill 工具）
-│   └── voice.py          # 本地语音（SenseVoice ASR + Silero VAD 断句 + TTS：edge 在线优先 / Kokoro 本地兜底）
+│   └── voice.py          # 本地语音（SenseVoice ASR + Silero VAD 断句 + TTS：Matcha 本地默认 / edge 在线）
 ├── static/
 │   ├── index.html        # 前端结构（左侧会话目录 + 右侧对话区 + 设置弹框 / 日志抽屉，无 CDN）
 │   ├── styles.css        # 前端样式（同上，无 CDN）

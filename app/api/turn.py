@@ -98,13 +98,20 @@ def _summary_state_path(folder: str) -> str:
 
 
 def load_summary_state(folder: str) -> dict:
-    """读取本会话的冻结摘要分叉状态；不存在/损坏时返回空 dict。"""
+    """读取本会话的冻结摘要分叉状态；不存在/损坏时返回空 dict。
+
+    注意：新会话首轮必然没有 context-summary.json，FileNotFoundError 是
+    正常路径，静默返回空 dict，不打 traceback（旧实现对每轮新会话都刷
+    一条误导性 WARNING「解析请求体失败」）。只有 JSON 损坏等真异常才留痕。
+    """
     try:
         with open(_summary_state_path(folder), encoding="utf-8") as f:
             data = json.load(f)
         return data if isinstance(data, dict) else {}
+    except FileNotFoundError:
+        return {}
     except Exception as e:
-        diag.warn_exc("turn", "解析请求体失败", e)
+        diag.warn_exc("turn", "读取冻结摘要状态失败", e)
         return {}
 
 
