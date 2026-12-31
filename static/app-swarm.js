@@ -90,7 +90,19 @@ function renderMemberCheckboxes() {
   const box = $("memberCheckboxes");
   box.innerHTML = "";
   if (!agentCache.length) {
-    box.appendChild(el("div", "empty-hint", "请先在「智能体管理」里创建智能体"));
+    const hint = el("div", "empty-hint",
+      "还没有智能体。先关闭本窗口，点「👥 智能体管理」创建至少一个智能体，再回来建群。");
+    const go = el("button", "btn mini", "去创建智能体");
+    go.style.marginTop = "8px";
+    go.onclick = () => {
+      $("groupModal").classList.remove("show");
+      $("agentsModal").classList.add("show");
+    };
+    const wrap = el("div");
+    wrap.appendChild(hint);
+    wrap.appendChild(document.createElement("br"));
+    wrap.appendChild(go);
+    box.appendChild(wrap);
     return;
   }
   agentCache.forEach(a => {
@@ -127,6 +139,10 @@ async function createGroup() {
   const goal = $("gGoal").value.trim();
   const ids = Array.from(document.querySelectorAll("#memberCheckboxes input:checked"))
     .map(x => x.value);
+  if (!agentCache.length) {
+    toast("还没有智能体：请先关闭本窗口，点「👥 智能体管理」创建至少一个智能体，再回来建群", "warn");
+    return;
+  }
   if (!ids.length) { toast("至少勾选一个成员", "warn"); return; }
   if (!goal) { toast("需求不能为空", "warn"); return; }
   const isolation = $("gIsolation") && $("gIsolation").checked;
