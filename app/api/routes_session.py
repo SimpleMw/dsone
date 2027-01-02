@@ -49,7 +49,7 @@ from ..tools import (bash_tool_schema, code_tool_schema, orchestrate_tool_schema
 from .. import scheduler as sched_mod
 from .. import event_bus
 from .. import notify
-from ..prompt import build_project_system_prompt
+from ..prompt import build_project_system_prompt, build_session_ref_block
 from ..workspace import (
     is_valid_workspace_root,
     load_workspace_settings,
@@ -75,6 +75,7 @@ from ..workspace import (
     build_archive_summary,
     resolve_session,
     persist_incoming_user,
+    find_session_by_ref,
 )
 
 from . import turn as api_turn
@@ -135,6 +136,25 @@ def _handle_session_get(self, parsed_path):
         self._json_error(404, "会话不存在")
         return
     self._json(200, {"ok": True, "session": obj})
+
+
+def _handle_session_ref(self, parsed_path):
+    """按引用串定位会话（前端「引用会话」与模型侧共用同一套解析规则）。
+
+    GET /api/session/ref?ref=@会话:工作空间名/会话id
+    命中返回 {ok, session}（含 folder / workspace / workspace_path，
+    以及重名时的 matches）；未命中返回 404，前端据此提示「未找到」。
+    """
+    qs = parse_qs(parsed_path.query or "")
+    ref = (qs.get("ref") or [None])[0]
+    if not ref:
+        self._json_error(400, "ref 必填")
+        return
+    hit = find_session_by_ref(ref)
+    if hit is None:
+        self._json_error(404, "未找到该会话引用")
+        return
+    self._json(200, {"ok": True, "session": hit})
 
 
 def _handle_project_create(self):

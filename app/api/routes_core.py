@@ -126,6 +126,9 @@ def do_GET(self):
         self._handle_sessions_list(p)
     elif p.path == "/api/session":
         self._handle_session_get(p)
+    elif p.path == "/api/session/ref":
+        # 会话引用解析：@会话:<工作空间名>/<会话id> -> 会话条目（跨会话定位用）
+        self._handle_session_ref(p)
     elif p.path == "/api/workspace_settings":
         self._handle_workspace_settings_get(p)
     elif p.path == "/api/config":

@@ -190,6 +190,48 @@ webfetch 用于**已知网址**时读取页面正文：把 HTML 转成纯文本�
 - 失败先看 error（超时 / HTTP 状态 / 类型不支持 / 内网被拒绝 / 重定向过多），按原因换 url 或改用 websearch，不要原样重跑。作答时给出来源链接，并说明哪些结论来自该页面。"""
 
 
+# 会话引用（跨会话定位）：随【本轮运行时信息】注入 system 末尾。
+# 引用串由前端右键菜单生成（`@会话:工作空间名/会话id`），模型据此用 run_bash
+# 直接读那个会话的落盘文件；工作空间名 → 路径的映射由服务端每轮解析后给出。
+SESSION_REF_PROMPT = """
+
+# 会话引用（跨会话定位历史对话）
+- 用户消息里出现 `@会话:<工作空间名>/<会话id>` 时，那是**另一个会话**的唯一标识，不是当前对话的内容。
+- 定位方式：会话数据都在 `<工作空间数据目录>/sessions/<会话id>/` 下 —— `context.json`（messages 全量消息）、`.workspace.json`（名称 / 归档 / 摘要等元信息）、`agent-history.json`（工具调用轨迹）。用 run_bash 读，别猜内容。
+- 工作空间数据目录：当前工作空间见下方「当前会话」一行；引用了别的工作空间的会话时，其地址在 `~/.dsone/registry.json` 的 workspaces 里按 name 查（默认工作空间就是 `~/.dsone` 本身）。
+- 只引用与问题相关的部分：先读 `.workspace.json` / 摘要确认是不是目标会话，再用 grep 在 `context.json` 里定位关键词，避免把整个会话灌进上下文。
+- 引用指向的会话不存在时如实说明「未找到该会话」，不要拿别的会话内容顶替。"""
+
+
+def build_session_ref_block(session: dict | None = None,
+                            project: dict | None = None) -> str:
+    """生成【会话引用】说明块；没有任何可引用信息时返回空串（不注入）。
+
+    session / project 来自 resolve_session 的返回值：
+      session = smeta（含 id / name），project = pmeta（含 path / name）。
+    """
+    sid = str((session or {}).get("id") or "").strip()
+    name = str((session or {}).get("name") or "").strip()
+    ws_path = str((project or {}).get("path") or "").strip()
+    ws_name = str((project or {}).get("name") or "").strip()
+    if not sid and not ws_path:
+        return ""
+    lines = [SESSION_REF_PROMPT.strip()]
+    cur = []
+    if sid:
+        cur.append(f"会话 id：{sid}")
+    if name and name != "新会话":
+        cur.append(f"会话名：{name}")
+    if ws_path:
+        cur.append(f"工作空间：{ws_name or '(未命名)'}（{ws_path}）")
+    if cur:
+        lines.append("当前会话：" + "；".join(cur) + "。")
+    lines.append(
+        "引用格式：`@会话:<工作空间名>/<会话id>`（例：`@会话:.dsone/2027-01-02_17-23-18`）。"
+        "用户可能只给会话 id，此时按上面的数据目录规则在已登记工作空间里找。")
+    return "\n".join(lines)
+
+
 def build_system_prompt(extra: str | None = None) -> str:
     """返回系统提示词；extra 用于在基础设定上追加额外要求（如临时切换角色/场景）。"""
     return f"{SYSTEM_PROMPT}\n{extra}".strip() if extra else SYSTEM_PROMPT

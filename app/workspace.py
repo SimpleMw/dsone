@@ -958,7 +958,13 @@ def delete_session(project_folder: str, sid: str) -> bool:
         return False
     if not _is_session_dir(sf):
         return False
+    # Windows 下文件被占用时 rmtree 会静默半途而废：先重试一次，
+    # 再校验目录是否真的消失，没删干净就如实返回 False（不谎报成功）。
     shutil.rmtree(sf, ignore_errors=True)
+    if os.path.isdir(sf):
+        shutil.rmtree(sf, ignore_errors=True)
+    if os.path.isdir(sf):
+        return False
     return True
 
 
@@ -1073,6 +1079,78 @@ def unarchive_session(project_folder: str, sid: str) -> bool:
         except OSError:
             return False
     return True
+
+
+# ---------- 会话引用：跨会话定位 ----------
+# 引用串格式固定为 `@会话:<工作空间名>/<会话id>`（会话 id 就是 sessions/ 下的
+# 目录名，全局唯一）。前端右键菜单负责生成 / 解析，模型侧靠系统提示里的
+# 【会话引用】段知道怎么读；两边共用本文件的 find_session_by_ref 做定位。
+REF_PREFIX = "@会话:"
+
+
+def _norm_ref_token(s: str) -> str:
+    """引用串归一化：去空白、去包裹的尖括号 / 引号，便于模型手写时容错。"""
+    t = str(s or "").strip()
+    t = re.sub(r"\s+", "", t)
+    return t.strip("<>「」【】\"'`")
+
+
+def session_ref(ws_name: str | None, sid: str) -> str:
+    """生成引用串：`@会话:<工作空间名>/<会话id>`。"""
+    return f"{REF_PREFIX}{(ws_name or '').strip()}/{sid}"
+
+
+def _ref_result(s: dict, pmeta: dict) -> dict:
+    """会话对象 + 引用定位所需的元信息（工作空间名 / 路径 / 文件夹）。"""
+    out = dict(s)
+    out["workspace"] = pmeta.get("name") or ""
+    out["workspace_path"] = pmeta.get("path") or ""
+    out["folder"] = s.get("folder") or ""
+    return out
+
+
+def find_session_by_ref(ref: str) -> dict | None:
+    """按引用串在所有已登记工作空间里定位会话，返回会话条目（含 folder）。
+
+    · 完整形式 `@会话:工作空间名/会话id` -> 只查那个工作空间；
+    · 只给 `@会话:会话id`               -> 按 id 在所有工作空间里找
+      （id 是时间戳目录名，重名概率极低；真撞上就返回第一个并附 matches）。
+
+    找不到返回 None；命中多个时结果里带 matches（其余候选的简要信息）。
+    """
+    t = _norm_ref_token(ref)
+    if not t:
+        return None
+    if t.startswith(REF_PREFIX):
+        t = t[len(REF_PREFIX):]
+    t = t.strip("/")
+    if not t:
+        return None
+    if "/" in t:
+        ws_name, _, sid = t.rpartition("/")
+        ws_name, sid = ws_name.strip(), sid.strip()
+        if not sid:
+            return None
+        for pmeta in list_projects():
+            if (pmeta.get("name") or "") != ws_name:
+                continue
+            s = get_session(pmeta["path"], sid)
+            if s is not None:
+                return _ref_result(s, pmeta)
+        return None
+    sid = t
+    hits = []
+    for pmeta in list_projects():
+        s = get_session(pmeta["path"], sid)
+        if s is not None:
+            hits.append(_ref_result(s, pmeta))
+    if not hits:
+        return None
+    if len(hits) > 1:
+        hits[0]["matches"] = [
+            {"workspace": h["workspace"], "name": h["name"]} for h in hits[1:]
+        ]
+    return hits[0]
 
 
 def resolve_session(project_folder: str | None, sid: str | None = None) -> tuple[dict, str, dict]:
