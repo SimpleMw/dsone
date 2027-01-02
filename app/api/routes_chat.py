@@ -49,7 +49,7 @@ from ..tools import (bash_tool_schema, code_tool_schema, orchestrate_tool_schema
 from .. import scheduler as sched_mod
 from .. import event_bus
 from .. import notify
-from ..prompt import build_project_system_prompt
+from ..prompt import build_project_system_prompt, build_session_ref_block
 from ..workspace import (
     is_valid_workspace_root,
     load_workspace_settings,
@@ -137,6 +137,8 @@ def _handle_tasks(self):
     meta = pmeta
     cur_session = smeta
     project_prompt_extra = build_project_system_prompt(None, pmeta)
+    # 【会话引用】：告诉模型当前会话标识 + 引用格式，用户@其它会话时它能自己定位
+    session_ref_block = build_session_ref_block(smeta, pmeta)
 
     # 登记本次请求，供 /api/cancel 触发中断
     req_id = self.headers.get("X-Request-Id") or str(uuid.uuid4())
@@ -552,6 +554,8 @@ def _handle_chat(self):
     meta = pmeta
     cur_session = smeta
     project_prompt_extra = build_project_system_prompt(None, pmeta)
+    # 【会话引用】：告诉模型当前会话标识 + 引用格式，用户@其它会话时它能自己定位
+    session_ref_block = build_session_ref_block(smeta, pmeta)
 
     # ---- 同会话对话互斥（前端已拦截，这里兜底多标签页 / 直接调 API）----
     # 必须在任何落盘之前判定：被拒绝的请求不能留下一条没有回复的 user 消息。
@@ -648,6 +652,7 @@ def _handle_chat(self):
         "config": config,
         "request_prompt": request_prompt,
         "project_prompt_extra": project_prompt_extra,
+        "session_ref_block": session_ref_block,
         "events": [],
         "ev_lock": threading.Lock(),
         "seq": [0],
@@ -673,6 +678,7 @@ def _handle_chat(self):
 def _handle_chat_status(self, parsed_path) -> None:
     """GET /api/chat/status?session=<sid>：该会话是否有在途回合。
 
+    不传 session 参数时返回所有在途会话列表（侧栏运行中标记用）。
     前端页面加载 / 切会话时调用：有在途回合就建气泡并带 from_seq
     重连 /api/chat/stream 回放已缓冲事件，实现"刷新后任务还在跑"。
     """
@@ -680,6 +686,24 @@ def _handle_chat_status(self, parsed_path) -> None:
     sid = (qs.get("session") or [""])[0]
     with _turn_lock:
         turns = list(_active_turns.values())
+
+    # 全局查询模式：不传 session 时返回所有在途会话
+    if not sid:
+        active_sessions = []
+        for turn in turns:
+            if turn.get("done"):
+                continue
+            cs = turn.get("cur_session") or {}
+            active_sessions.append({
+                "session_id": cs.get("id") or "",
+                "session_name": cs.get("name") or "",
+                "request_id": turn.get("req_id") or "",
+                "started_at": turn.get("started_at") or "",
+            })
+        self._json(200, {"ok": True, "active_sessions": active_sessions,
+                         "count": len(active_sessions)})
+        return
+
     for turn in turns:
         cs = turn.get("cur_session") or {}
         if cs.get("id") == sid and not turn.get("done"):

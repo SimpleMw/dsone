@@ -2813,8 +2813,68 @@ def run_memory(args: dict, cfg: dict) -> dict:
 # 都会让历史会话的 KV 前缀集体失效一次，故既有工具顺序一律不动。
 # **load_skill 恒为最后一个**：它由 skills_ctx 单独驱动（不在 TOOLS_CONFIG 里），
 # compute_identity 里也是最后 append 的，新内置工具必须插在它之前，否则
+
+# ---- session 工具：创建 / 列出会话 ----
+
+def session_tool_schema() -> dict:
+    return {
+        "type": "function",
+        "function": {
+            "name": "session",
+            "description": (
+                "管理会话：创建新会话或列出当前工作空间的会话。"
+                "创建后返回会话 ID 和引用格式 @会话:<workspace>/<sid>。"
+                "用户说「新建一个会话」「开个新对话」「列出所有会话」时使用。"),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "action": {"type": "string",
+                               "enum": ["create", "list"],
+                               "description": "create=创建新会话，list=列出所有会话"},
+                    "name": {"type": "string",
+                             "description": "新会话名称（仅 create 时可选，缺省自动生成）"},
+                },
+                "required": ["action"],
+            },
+        },
+    }
+
+
+def run_session(args: dict, ctx: dict) -> dict:
+    """管理会话。ctx 由 server 注入：ws_root / session / session_name。"""
+    from . import workspace as ws_mod
+    action = str(args.get("action") or "list").strip()
+    ws_root = str(ctx.get("ws_root") or "").strip()
+    if not ws_root:
+        return {"ok": False, "error": "缺少工作空间根目录（ws_root）"}
+    if action == "create":
+        name = str(args.get("name") or "").strip() or None
+        try:
+            info = ws_mod.create_session(ws_root, name)
+            sid = info["id"]
+            return {"ok": True, "action": "create",
+                    "session_id": sid, "name": info["name"],
+                    "ref": f"@会话:.dsone/{sid}",
+                    "created_at": info.get("created_at")}
+        except Exception as e:
+            return {"ok": False, "error": f"创建会话失败：{e}"}
+    if action == "list":
+        try:
+            items = ws_mod.list_sessions(ws_root)
+            result = [{"id": s["id"], "name": s.get("name") or "新会话",
+                       "created_at": s.get("created_at"),
+                       "updated_at": s.get("updated_at"),
+                       "archived": s.get("archived", False)}
+                      for s in items]
+            return {"ok": True, "action": "list", "sessions": result,
+                    "count": len(result)}
+        except Exception as e:
+            return {"ok": False, "error": f"列出会话失败：{e}"}
+    return {"ok": False, "error": f"未知操作：{action}（支持 create / list）"}
+
+
 # 「身份指纹的工具名顺序」会和「实际 tools= schema 顺序」错位。
 # 子任务 _build_sub_tools 的顺序与之保持一致；MCP 仍排在所有内置工具之后。
 _TOOL_ORDER: tuple[str, ...] = (
     "bash", "code", "run_tasks", "orchestrate", "websearch", "webfetch",
-    "search_history", "schedule_task", "memory", "load_skill")
+    "search_history", "schedule_task", "memory", "session", "load_skill")

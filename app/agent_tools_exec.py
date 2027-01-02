@@ -19,9 +19,10 @@ from .tools import (bash_tool_schema, code_tool_schema, run_bash, run_code,
                     run_tasks_tool_schema, webfetch_tool_schema,
                     websearch_tool_schema, get_shell_label,
                     search_history_tool_schema,
-                    schedule_task_tool_schema, memory_tool_schema)
+                    schedule_task_tool_schema, memory_tool_schema,
+                    session_tool_schema)
 from .tools import (run_webfetch, run_websearch, run_search_history,
-                    run_schedule_task, run_memory)
+                    run_schedule_task, run_memory, run_session)
 
 
 # 本轮模型调用的 KV 前缀缓存命中统计（线程局部：并行子任务各跑在自己线程里，
@@ -196,6 +197,7 @@ _TOOL_CFG_KEY = {
     "orchestrate": "orchestrate",
     "websearch": "websearch", "webfetch": "webfetch", "load_skill": "load_skill",
     "schedule_task": "schedule_task", "memory": "memory",
+    "session": "session",
 }
 
 
@@ -516,6 +518,10 @@ def _execute_tool(name: str, arguments: dict, bash_cfg: dict | None,
     if name == "memory":
         # 长期记忆：参数上限以服务端配置为准（tools.py 内做钳制）
         return run_memory(arguments, cfg=dict(TOOLS_CONFIG.get("memory") or {}))
+    if name == "session":
+        # 会话管理：工作空间根由 server 注入 bash_cfg
+        return run_session(arguments,
+                           ctx=bash_cfg.get("_session_ctx") or {})
     return {"ok": False, "error": f"未知工具：{name}", "env": get_shell_label(),
             "exit_code": None, "stdout": "", "stderr": f"未知工具：{name}",
             "truncated": False}

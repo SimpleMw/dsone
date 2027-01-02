@@ -21,7 +21,7 @@ from ..workspace import load_workspace_settings, save_agent_history, save_contex
 from ..agent_loop import run_agent_loop
 from ..agent_loop import TASK_MAX_CONTINUE
 from .. import memory_prefetch as _mp
-from ..tools import _TOOL_ORDER
+from ..tools import _TOOL_ORDER, session_tool_schema
 from .. import diag  # noqa: E402  诊断日志（吞异常留痕）
 
 # 语音模式（豆包式）L3 提示词：简短口语化、不输出代码/表格
@@ -730,6 +730,11 @@ def run_turn(h: "Handler", turn: dict) -> None:
         "max_jobs": int((TOOLS_CONFIG.get("schedule_task") or {})
                         .get("max_jobs_per_workspace") or 20),
     }
+    bash_cfg["_session_ctx"] = {
+        "ws_root": ws_root,
+        "session": cur_session.get("id") or "",
+        "session_name": cur_session.get("name") or "",
+    }
     # ---- Claude Code 风格文件权限：工作空间根 + 子树自动可写 ----
     # 旧实现把 cwd（会话目录）当成唯一隐式根，工作空间根及子目录反而不可写；
     # 且把命令里的只读引用也算成写目标，导致整条命令被连坐拒绝。
@@ -925,6 +930,7 @@ def run_turn(h: "Handler", turn: dict) -> None:
         "search_history": search_history_tool_schema,
         "schedule_task": schedule_task_tool_schema,
         "memory": memory_tool_schema,
+        "session": session_tool_schema,
     }
     code_cfg = TOOLS_CONFIG.get("code") or {}
     orch_cfg = TOOLS_CONFIG.get("orchestrate") or {}
@@ -934,7 +940,8 @@ def run_turn(h: "Handler", turn: dict) -> None:
                    "load_skill": {"enabled": bool(skills_ctx)},
                    "search_history": TOOLS_CONFIG.get("search_history") or {},
                    "schedule_task": TOOLS_CONFIG.get("schedule_task") or {},
-                   "memory": TOOLS_CONFIG.get("memory") or {}}
+                   "memory": TOOLS_CONFIG.get("memory") or {},
+                   "session": {"enabled": True}}
     # 有效挂载 = 服务端 config.json 总开关 && 前端本会话开关。
     # 两层都开才把 schema 交给模型；顺序仍严格按 _TOOL_ORDER，
     # 不因开关变化而重排（compute_identity 的计算身份需要稳定）。
@@ -973,6 +980,10 @@ def run_turn(h: "Handler", turn: dict) -> None:
     runtime_blocks = [str(b) for b in (ctx_info.get("runtime_blocks") or []) if b]
     if project_prompt_extra:
         runtime_blocks.append(str(project_prompt_extra).strip())
+    # 会话引用说明（当前会话 id + 引用格式）：内容固定，不影响前缀缓存
+    ref_block = str(turn.get("session_ref_block") or "").strip()
+    if ref_block:
+        runtime_blocks.append(ref_block)
     # 执行环境清单：平台 + 已登记运行时（属于环境，提前到能力之前）
     if agent_mode and (effective_tools.get("bash") or effective_tools.get("code")):
         runtime_blocks.append(describe_shell_env(

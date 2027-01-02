@@ -1390,9 +1390,127 @@ async function sendSteering(text, target) {
   }
 }
 
+
+// ===================== 斜杠命令系统 =====================
+// 输入以 / 开头时拦截，本地执行，不发给模型。
+const _slashCommands = [
+  { cmd: "/new",  desc: "新建会话",
+    handler: async (args) => {
+      const curSid = currentSession ? currentSession.id : null;
+      const inFlight = sessionLiveTasks(curSid);
+      if (inFlight.length > 0) {
+        if (!confirm("当前会话有在途回合，确定要新建会话吗？\n（旧回合会在后台继续）")) return;
+      }
+      const wsPath = currentProject ? currentProject.path : null;
+      if (!wsPath) { toast("请先选择工作空间"); return; }
+      await newSession(wsPath, args || undefined);
+    }},
+  { cmd: "/clear", desc: "清空当前会话显示",
+    handler: async () => {
+      const curSid = currentSession ? currentSession.id : null;
+      const inFlight = sessionLiveTasks(curSid);
+      if (inFlight.length > 0) {
+        if (!confirm("当前会话有在途回合，确定要清空显示吗？\n（后端历史不受影响）")) return;
+      }
+      messages = messages.filter(m => m.role === "system");
+      try {
+        const logEl = document.getElementById("log");
+        if (logEl) {
+          logEl.querySelectorAll(":scope > .msg").forEach(n => {
+            if (!n.dataset.mid || n.dataset.mid === SYSTEM_MSG_ID) return;
+            n.remove();
+          });
+        }
+      } catch (e) { /* ignore */ }
+      toast("已清空当前会话显示");
+    }},
+];
+
+function _matchSlashCommand(text) {
+  if (!text.startsWith("/")) return null;
+  const parts = text.slice(1).split(/\s+/);
+  const cmd = "/" + (parts[0] || "").toLowerCase();
+  const args = parts.slice(1).join(" ");
+  const found = _slashCommands.find(c => c.cmd === cmd);
+  return found ? { cmd: found, args } : null;
+}
+
+function _showSlashHint(text) {
+  let hint = document.getElementById("slashHint");
+  if (!text.startsWith("/") || text.includes(" ")) {
+    if (hint) hint.style.display = "none";
+    return;
+  }
+  const matches = _slashCommands.filter(c => c.cmd.startsWith(text.toLowerCase()));
+  if (matches.length === 0) {
+    if (hint) hint.style.display = "none";
+    return;
+  }
+  if (!hint) {
+    hint = document.createElement("div");
+    hint.id = "slashHint";
+    hint.className = "slash-hint";
+    const composer = document.querySelector(".composer");
+    if (composer) composer.style.position = "relative";
+    (composer || document.body).appendChild(hint);
+  }
+  hint.innerHTML = matches.map((c, i) =>
+    `<div class="slash-item${i === 0 ? " active" : ""}" data-cmd="${c.cmd}">` +
+    `<span class="slash-cmd">${c.cmd}</span><span class="slash-desc">${c.desc}</span></div>`
+  ).join("");
+  hint.style.display = "block";
+  hint.querySelectorAll(".slash-item").forEach(item => {
+    item.addEventListener("click", () => {
+      inputEl.value = item.dataset.cmd + " ";
+      inputEl.focus();
+      _showSlashHint(inputEl.value.trim());
+      autoGrow();
+    });
+  });
+}
+
+// 输入时显示/隐藏命令提示
+inputEl.addEventListener("input", () => {
+  _showSlashHint(inputEl.value.trim());
+});
+// 失焦时隐藏提示
+inputEl.addEventListener("blur", () => {
+  setTimeout(() => {
+    const hint = document.getElementById("slashHint");
+    if (hint) hint.style.display = "none";
+  }, 200);
+});
+// Tab 补全命令
+inputEl.addEventListener("keydown", (e) => {
+  if (e.key === "Tab" && inputEl.value.trim().startsWith("/")) {
+    const text = inputEl.value.trim();
+    const matches = _slashCommands.filter(c => c.cmd.startsWith(text.toLowerCase()));
+    if (matches.length > 0) {
+      e.preventDefault();
+      inputEl.value = matches[0].cmd + " ";
+      _showSlashHint(inputEl.value.trim());
+      autoGrow();
+    }
+  }
+});
+// ===================== 斜杠命令系统 END =====================
+
 async function send() {
   const text = inputEl.value.trim();
   if (!text) return;
+  // ---- 斜杠命令拦截 ----
+  if (text.startsWith("/")) {
+    const match = _matchSlashCommand(text);
+    if (match) {
+      inputEl.value = "";
+      autoGrow();
+      const hint = document.getElementById("slashHint");
+      if (hint) hint.style.display = "none";
+      await match.cmd.handler(match.args);
+      return;
+    }
+  }
+  // ---- 斜杠命令拦截 END ----
   // 同一会话一次只跑一条对话：两条同会话流会基于同一份历史各自生成、各自
   // finally 落盘，导致 user 消息与工具轨迹交错、前缀缓存分叉。run_tasks 的
   // 并行子任务是在**单条请求内部**跑的，不受这里影响。

@@ -217,7 +217,13 @@ function renderSessionRow(ws, s, archived) {
   const name = el("span", "sess-name", s.name || "新会话");
   name.title = s.name || "新会话";
   line1.appendChild(name);
-  line1.appendChild(el("span", "sess-dot", "●"));
+  const dot = el("span", "sess-dot", "●");
+  // 运行中标记：全局在途会话集合里有这个会话就加 .running
+  if (window._runningSessions && window._runningSessions.has(s.id)) {
+    dot.classList.add("running");
+    dot.title = "有回合正在运行";
+  }
+  line1.appendChild(dot);
   line1.appendChild(el("span", "sess-time", relTime(s.updated_at || s.created_at)));
   item.appendChild(line1);
   if (archived && s.summary) {
@@ -243,6 +249,9 @@ function renderSessionRow(ws, s, archived) {
     e.preventDefault(); e.stopPropagation();
     if (batchMode) return;   // 批量模式下屏蔽单会话右键菜单
     showCtxMenu(e.clientX, e.clientY, [
+      { icon: "🔗", label: "复制会话引用", onClick: () => copySessionRef(ws, s) },
+      { icon: "📋", label: "复制引用并插入输入框",
+        onClick: () => copySessionRef(ws, s, true) },
       { icon: "📂", label: "打开文件位置", onClick: () => revealPath(ws.path, s.id) },
       { icon: "✎", label: "重命名", onClick: () => renameSession(ws.path, s.id) },
       { icon: archived ? "↩" : "📦", label: archived ? "取消归档" : "归档",
@@ -251,6 +260,36 @@ function renderSessionRow(ws, s, archived) {
     ]);
   });
   return item;
+}
+
+// ---- 会话引用：跨会话定位（右键复制 -> 在别的会话里粘贴给模型） ----
+// 引用串格式与后端 app/workspace.py 的 REF_PREFIX / find_session_by_ref 一致：
+//   @会话:<工作空间名>/<会话id>
+// 模型收到后按 <工作空间数据目录>/sessions/<会话id>/ 读 context.json 等文件。
+const SESSION_REF_PREFIX = "@会话:";
+
+function sessionRefOf(ws, s) {
+  return SESSION_REF_PREFIX + (ws.name || "") + "/" + s.id;
+}
+
+async function copySessionRef(ws, s, insert) {
+  const ref = sessionRefOf(ws, s);
+  if (insert) insertRefToInput(ref + " ");
+  await copyText(ref);
+  toast("已复制会话引用：" + ref, "ok");
+}
+
+// 把引用插到输入框末尾（不覆盖已有内容，方便「引用 A + 追问 B」一起发）
+function insertRefToInput(text) {
+  const box = (typeof inputEl !== "undefined" && inputEl) || document.getElementById("input");
+  if (!box) return;
+  const cur = box.value || "";
+  const gap = cur && !/\s$/.test(cur) ? " " : "";
+  box.value = cur + gap + text;
+  box.focus();
+  const n = box.value.length;
+  try { box.setSelectionRange(n, n); } catch (e) {}
+  box.dispatchEvent(new Event("input", { bubbles: true }));
 }
 
 // 归档 / 取消归档：只改 .workspace.json 的标记，后端不移动、不删除任何会话文件。
@@ -492,12 +531,14 @@ async function selectSession(wsPath, sid) {
 }
 
 // 在指定工作空间新建会话（时间命名的文件夹），并切换过去
-async function newSession(wsPath) {
+async function newSession(wsPath, name) {
   const p = wsPath || (currentProject ? currentProject.path : null);
   if (!p) { toast("请先选择或新建工作空间"); return; }
+  const body = { project: p };
+  if (name) body.name = name;
   const data = await (await fetch("/api/sessions", {
     method: "POST", headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ project: p }),
+    body: JSON.stringify(body),
   })).json();
   if (data.error) { toast(data.error); return; }
   await refreshTree();
@@ -550,6 +591,7 @@ async function batchDelete(wsPath, liveHit, archHit) {
   if (!(await uiConfirm("删除所选 " + keys.length + " 个会话（含各自全部消息与产物文件）？此操作不可恢复。\n" + preview,
       { title: "批量删除会话", danger: true }))) return;
   let okCnt = 0, failCnt = 0;
+  const failedKeys = [];
   const curDeleted = currentSession && currentProject && currentProject.path === wsPath;
   for (const k of keys) {
     const sid = k.slice(wsPath.length + 1);
@@ -559,13 +601,25 @@ async function batchDelete(wsPath, liveHit, archHit) {
         method: "POST", headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ project: wsPath, id: sid }),
       })).json();
-      if (data.ok) okCnt++; else failCnt++;
-    } catch (e) { failCnt++; }
+      if (data.ok) okCnt++; else { failCnt++; failedKeys.push(k); }
+    } catch (e) { failCnt++; failedKeys.push(k); }
     batchSel.delete(k);
   }
-  toast(failCnt ? ("批量删除完成：成功 " + okCnt + " 个，失败 " + failCnt + " 个")
-                : ("已删除 " + okCnt + " 个会话"));
   await loadTree();   // 统一刷新（当前会话可能已被删，需要重新选择）
+  // 刷新后核对磁盘真实状态：接口报成功但目录仍在的（文件被占用等），
+  // 计入失败并保留勾选，方便直接重试。
+  const remain = new Set();
+  for (const ws of treeData) {
+    if (ws.path !== wsPath) continue;
+    for (const s of (ws.sessions || [])) remain.add(batchKey(wsPath, s.id));
+  }
+  const ghost = failedKeys.filter((k) => !remain.has(k));
+  const stillThere = failedKeys.filter((k) => remain.has(k));
+  for (const k of stillThere) batchSel.add(k);   // 没删掉的保留勾选，便于重试
+  let msg = failCnt ? ("批量删除完成：成功 " + okCnt + " 个，失败 " + failCnt + " 个")
+                    : ("已删除 " + okCnt + " 个会话");
+  if (ghost.length) msg += "；其中 " + ghost.length + " 个报成功但实际未删除（文件可能被占用），请关闭相关窗口后重试";
+  toast(msg);
 }
 
 // ---- 工作空间设置面板（容器 = 文件夹地址；重命名 / 删除 / 指定地址打开） ----
@@ -1364,3 +1418,54 @@ document.addEventListener("keydown", (e) => {
   if (e.key === "Escape" && ov && ov.classList.contains("open")) closeSettings();
 });
 
+
+
+// ===================== 全局在途会话轮询 =====================
+// 每 5 秒查一次 /api/chat/status（不带 session），更新侧栏运行中标记。
+// 无在途会话时降频到 15 秒，减少无效请求。
+let _runningPollTimer = null;
+let _runningPollInterval = 5000;
+
+function _updateRunningDots() {
+  // 重渲染侧栏以刷新运行中标记
+  try { if (typeof renderTree === "function") renderTree(); } catch (e) { /* ignore */ }
+}
+
+async function _pollRunningSessions() {
+  try {
+    const resp = await fetch("/api/chat/status", { cache: "no-store" });
+    const data = await resp.json();
+    const sessions = data.active_sessions || [];
+    const newSet = new Set(sessions.map(s => s.session_id).filter(Boolean));
+    const prev = window._runningSessions || new Set();
+    // 只在集合变化时更新，避免无谓重渲染
+    if (newSet.size !== prev.size || [...newSet].some(x => !prev.has(x))) {
+      window._runningSessions = newSet;
+      _updateRunningDots();
+    }
+    // 动态调频：有在途时 5 秒，无在途时 15 秒
+    const newInterval = newSet.size > 0 ? 5000 : 15000;
+    if (newInterval !== _runningPollInterval) {
+      _runningPollInterval = newInterval;
+      if (_runningPollTimer) clearInterval(_runningPollTimer);
+      _runningPollTimer = setInterval(_pollRunningSessions, _runningPollInterval);
+    }
+  } catch (e) {
+    // 网络错误时静默，下次重试
+  }
+}
+
+function _startRunningPoll() {
+  if (_runningPollTimer) return;
+  window._runningSessions = window._runningSessions || new Set();
+  _pollRunningSessions();
+  _runningPollTimer = setInterval(_pollRunningSessions, _runningPollInterval);
+}
+
+// 页面加载后启动轮询
+if (document.readyState === "loading") {
+  document.addEventListener("DOMContentLoaded", _startRunningPoll);
+} else {
+  _startRunningPoll();
+}
+// ===================== 全局在途会话轮询 END =====================

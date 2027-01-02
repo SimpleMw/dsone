@@ -89,7 +89,8 @@ from .tools import (bash_tool_schema, code_tool_schema, orchestrate_tool_schema,
                     resolved_shell_paths, discover_env_paths,
                     platform_profile_for_api,
                     kill_bash, kill_bash_by_request, kill_bash_by_task,
-                    schedule_task_tool_schema, memory_tool_schema)
+                    schedule_task_tool_schema, memory_tool_schema,
+                    session_tool_schema)
 from . import scheduler as sched_mod
 from . import event_bus
 from . import notify
@@ -716,6 +717,11 @@ def run_job(ws_root: str, job: dict) -> dict:
         "max_jobs": int((TOOLS_CONFIG.get("schedule_task") or {})
                         .get("max_jobs_per_workspace") or 20),
     }
+    bash_cfg["_session_ctx"] = {
+        "ws_root": ws_root,
+        "session": smeta.get("id") or "",
+        "session_name": smeta.get("name") or "",
+    }
     # 文件权限快照（与 chat 一致：全局 + 工作空间 additionalDirectories/allowed_roots）
     ws_settings = load_workspace_settings(ws_root)
     perm_cfg = get_permissions_config()
@@ -747,6 +753,7 @@ def run_job(ws_root: str, job: dict) -> dict:
         "search_history": search_history_tool_schema,
         "schedule_task": schedule_task_tool_schema,
         "memory": memory_tool_schema,
+        "session": session_tool_schema,
     }
     orch_cfg = TOOLS_CONFIG.get("orchestrate") or {}
     cfg_by_name = {"bash": bash_cfg, "code": code_cfg,
@@ -755,7 +762,8 @@ def run_job(ws_root: str, job: dict) -> dict:
                    "load_skill": {"enabled": bool(skills_ctx)},
                    "search_history": TOOLS_CONFIG.get("search_history") or {},
                    "schedule_task": TOOLS_CONFIG.get("schedule_task") or {},
-                   "memory": TOOLS_CONFIG.get("memory") or {}}
+                   "memory": TOOLS_CONFIG.get("memory") or {},
+                   "session": {"enabled": True}}
     effective_tools = {
         name: bool(cfg_by_name[name].get("enabled"))
         for name in _TOOL_ORDER
@@ -775,6 +783,9 @@ def run_job(ws_root: str, job: dict) -> dict:
     project_prompt_extra = build_project_system_prompt(None, pmeta)
     if project_prompt_extra:
         runtime_blocks.append(str(project_prompt_extra).strip())
+    ref_block = build_session_ref_block(smeta, pmeta)
+    if ref_block:
+        runtime_blocks.append(ref_block)
     if agent_mode and (effective_tools.get("bash") or effective_tools.get("code")):
         runtime_blocks.append(describe_shell_env(
             bash_path=bash_cfg.get("bash_path"),
