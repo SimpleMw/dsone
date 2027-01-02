@@ -41,6 +41,7 @@ def run_subtasks(
     sub_tools: list[dict] | None = None,
     request_id: str | None = None,
     split_records: list[dict] | None = None,
+    split_seq: int = 0,          # 本次拆分调用的序号（落盘 _seq，回放定位用）
     need_summary: bool = True,
     full_results: list[dict] | None = None,
     sub_max_rounds: int | None = None,
@@ -62,8 +63,12 @@ def run_subtasks(
       - 不同 group 按序号先后执行（后一批能看到前一批产出的累积上下文——
         这里简化为各自独立上下文 + 结果汇总，依赖编排由模型在指令里描述）。
 
+    split_seq：本次拆分调用的序号，写进每条 split_record 的 seq 字段。
     split_records（可选）：调用方传入的列表，每执行完一个子任务追加一条
-      {"user_msg_id", "msg_id", "title", "instruction", "group", "content", "stopped"}
+      {"user_msg_id", "msg_id", "title", "instruction", "group", "seq",
+       "content", "stopped"}
+      ——seq 为本次拆分调用序号，落盘时参与排序并写进消息的 _seq，
+      前端回放据此把明细切块挂回各自轮次位置。
       ——服务端据此把子任务消息按同一批 id 落盘 context.json（前端事后 persist
       时按 id 合并去重，两边不会重复）。
     """
@@ -82,7 +87,10 @@ def run_subtasks(
          "tasks": [{"title": t["title"], "instruction": t["instruction"],
                     "group": t["group"]} for t in tasks],
          "prompt": request_prompt or "",
-         "request_id": request_id or ""})
+         "request_id": request_id or "",
+         # 本次拆分调用的序号：与 split_record.seq / 落盘 _seq 同源，
+         # 前端据此给明细容器打 dataset.seq，回放时按它切块归位
+         "seq": split_seq})
 
     # 按 group 分组（同组并行、异组按序）
     group_map: dict[int, list[int]] = {}
@@ -277,7 +285,7 @@ def run_subtasks(
             if split_records is not None:
                 with rlock:
                     split_records.append({
-                        "index": i,
+                        "index": i, "seq": split_seq,
                         "user_msg_id": sub_user_id, "msg_id": sub_msg_id,
                         "title": t["title"], "instruction": t["instruction"],
                         "group": t["group"], "content": content,
@@ -305,7 +313,7 @@ def run_subtasks(
             if split_records is not None:
                 with rlock:
                     split_records.append({
-                        "index": i,
+                        "index": i, "seq": split_seq,
                         "user_msg_id": sub_user_id, "msg_id": sub_msg_id,
                         "title": t["title"], "instruction": t["instruction"],
                         "group": t["group"], "content": "",

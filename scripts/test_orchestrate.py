@@ -104,7 +104,7 @@ def _worker_stub(log, *, fail_ids=(), delay=0.0, set_global_stop=None):
     def stub(bb, task, task_index, *, base_messages, model, config,
              temperature, max_tokens, stop_event, task_stops, sse, bash_cfg,
              cwd, skills_ctx, history_folder, sub_tools, request_id, goal,
-             split_records):
+             split_records, split_seq=0):
         tid = task["id"]
         with lock:
             log.append({"tid": tid, "index": task_index,

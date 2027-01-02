@@ -532,6 +532,16 @@ textarea:focus { border-color: var(--accent); }
   padding: 8px 10px; background: #eef1f7; border-bottom: 1px solid var(--border);
 }
 .tasks-group .task-col-title { font-weight: 600; font-size: 13px; }
+/* 列头折叠箭头 + 详情按钮：点列头=折叠整列，点「详情」=弹层看全文 */
+.tasks-group .task-col-caret { flex: none; width: 12px; font-size: 10px;
+  color: var(--muted); text-align: center; }
+.tasks-group .task-col-detail { flex: none; padding: 1px 7px; font-size: 11px; }
+/* 整列折叠：只留列头一行（标题 + 状态 + 详情/停止） */
+.tasks-group .task-col.col-collapsed { flex: 0 1 auto; }
+.tasks-group .task-col.col-collapsed .task-col-head { border-bottom: none; }
+.tasks-group .task-col.col-collapsed > *:not(.task-col-head) { display: none; }
+.tasks-group .task-col.col-collapsed .task-col-title {
+  max-width: 42vw; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .tasks-group .task-col-status { margin-left: auto; font-size: 11.5px; color: var(--muted); }
 .tasks-group .task-col-status.running { color: var(--accent); }
 .tasks-group .task-col-status.done { color: #2faa6a; }
@@ -588,8 +598,16 @@ textarea:focus { border-color: var(--accent); }
 .task-modal-body { flex: 1; overflow-y: auto; padding: 14px 16px; display: flex;
   flex-direction: column; gap: 12px; }
 .task-modal-sec { min-width: 0; }
-.task-modal-sec-label { font-size: 11px; font-weight: 600; color: var(--muted);
-  margin-bottom: 4px; }
+/* 分块可折叠：summary 一行（名称 + 字数），点开看正文 */
+.task-modal-sec > .task-modal-sec-label { cursor: pointer; list-style: none;
+  display: flex; align-items: center; gap: 6px; margin-bottom: 4px; }
+.task-modal-sec > .task-modal-sec-label::-webkit-details-marker { display: none; }
+.task-modal-sec > .task-modal-sec-label::before { content: "▸"; color: var(--muted);
+  font-size: 10px; width: 10px; text-align: center; flex: none; }
+.task-modal-sec[open] > .task-modal-sec-label::before { content: "▾"; }
+.task-modal-sec > .task-modal-sec-label:hover .task-modal-sec-name { color: var(--text); }
+.task-modal-sec-name { font-size: 11px; font-weight: 600; color: var(--muted); }
+.task-modal-sec-meta { font-size: 10.5px; color: var(--muted); opacity: .8; }
 .task-modal-sec-body { font-size: 12.5px; line-height: 1.6; white-space: pre-wrap;
   word-break: break-word; background: #f8f9fc; border: 1px solid var(--border);
   border-radius: 8px; padding: 10px 12px; max-height: 46vh; overflow-y: auto; }

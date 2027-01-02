@@ -207,6 +207,9 @@ def run_agent_loop(
     request_prompt: str | None = None,
     history_folder: str | None = None,
     split_records: list[dict] | None = None,
+    # 本轮第几次拆分调用（run_tasks / orchestrate 共用一个计数器）：随每条
+    # split_record 落盘为 seq，前端回放时据此把明细切块挂到各自轮次位置。
+    split_seq: list[int] | None = None,
     request_id: str | None = None,
     result_meta: dict | None = None,
     task_index: int | None = None,
@@ -230,6 +233,8 @@ def run_agent_loop(
         request_prompt:  用户原始需求（用于 tasks_plan 事件回显与子任务上下文裁剪）；
         history_folder:  工作空间目录——子任务的思考/工具痕迹按子消息 id 落盘，
                          供刷新后回放；
+        split_seq:       单元素列表 [起始序号]，每次拆分调用自增；子任务记录
+                         带 seq 落盘，前端回放按 seq 把明细切块归到各自轮次。
         split_records:   可选列表——run_tasks 每执行完一个子任务追加一条记录，
                          服务端据此把子任务消息按同一批 id 落盘 context.json；
         request_id:      本次请求 id——随 tasks_plan 下发给前端，供分栏列的
@@ -835,6 +840,13 @@ def run_agent_loop(
         rt_full: list[dict] = []
         for tc, arguments, _command, call_id in rt_calls:
             started = time.monotonic()
+            # 本次拆分调用的序号：同一次调用产生的所有子任务共享同一个 seq。
+            # 序号在**每次派发前**自增（不是每个子任务各加一个），所以一轮里
+            # 连续调两次 run_tasks 会得到 0 和 1 两个批次，落盘排序与前端切块
+            # 都按它分组。split_seq=None（不传）时恒为 0，退化成单批次。
+            _seq = (split_seq[0] if split_seq is not None else 0)
+            if split_seq is not None:
+                split_seq[0] += 1
             bad = (_parse_error_result(arguments)
                    or _placeholder_arguments_result(tc["name"], arguments)
                    or _disabled_tool_result(tc["name"], bash_cfg))
@@ -873,6 +885,7 @@ def run_agent_loop(
                     sub_tools=_build_sub_tools(bash_cfg, skills_ctx, mcp_discovery),
                     request_id=request_id,
                     split_records=split_records,
+                    split_seq=_seq,
                     need_summary=need_summary,
                     full_results=rt_full,
                     sub_max_rounds=max_rounds,
@@ -898,6 +911,9 @@ def run_agent_loop(
         # 主线程按序跑；一次请求只允许编排一次（orch_executed），防止整组 worker 重跑。
         for tc, arguments, _command, call_id in orch_calls:
             started = time.monotonic()
+            _seq = (split_seq[0] if split_seq is not None else 0)
+            if split_seq is not None:
+                split_seq[0] += 1
             bad = (_parse_error_result(arguments)
                    or _placeholder_arguments_result(tc["name"], arguments)
                    or _disabled_tool_result(tc["name"], bash_cfg))
@@ -937,6 +953,7 @@ def run_agent_loop(
                     sub_tools=orch_sub_tools,
                     request_id=request_id,
                     split_records=split_records,
+                    split_seq=_seq,
                     max_waves=int(arguments.get("max_waves") or 5),
                     max_workers=int(arguments.get("max_workers") or 4),
                 )

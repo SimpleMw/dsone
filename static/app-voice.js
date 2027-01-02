@@ -588,6 +588,8 @@ function placeOrchPanel(panel, bubble) {
   if (holder) {
     holder.insertBefore(panel, holder.firstChild);
   } else {
+    // 无明细容器（异常路径）：面板自己带上 seq，回放时才能与子任务明细同口径切块
+    if (panel._seq != null) panel.dataset.seq = panel._seq;
     const col = bubble && bubble.parentElement;
     const parentRow = bubble && bubble.closest(".msg");
     if (col) {
@@ -686,16 +688,24 @@ function openTaskModal(opts) {
   head.appendChild(x);
   box.appendChild(head);
   const body = el("div", "task-modal-body");
-  const mk = (label, text, cls) => {
+  // 每块都是可折叠的 <details>：默认只展开「执行结果」（用户主要看它），
+  // 指令 / 依赖收起成一行标题，点开再看 —— 旧实现三块全平铺，长结果时
+  // 弹框一屏塞满、找不到重点（用户反馈）。
+  const mk = (label, text, cls, open) => {
     if (!text) return;
-    const sec = el("div", "task-modal-sec" + (cls ? " " + cls : ""));
-    sec.appendChild(el("div", "task-modal-sec-label", label));
+    const sec = el("details", "task-modal-sec" + (cls ? " " + cls : ""));
+    if (open) sec.open = true;
+    const sum = el("summary", "task-modal-sec-label");
+    sum.appendChild(el("span", "task-modal-sec-name", label));
+    const meta = el("span", "task-modal-sec-meta", text.length + " 字");
+    sum.appendChild(meta);
+    sec.appendChild(sum);
     sec.appendChild(el("div", "task-modal-sec-body", text));
     body.appendChild(sec);
   };
-  mk("📋 指令", opts.instruction || "");
-  if (opts.deps && opts.deps.length) mk("🔗 依赖", opts.deps.join(", "));
-  mk("📄 执行结果", opts.content || "");
+  mk("📋 指令", opts.instruction || "", "", false);
+  if (opts.deps && opts.deps.length) mk("🔗 依赖", opts.deps.join(", "), "", false);
+  mk("📄 执行结果", opts.content || "", "", true);
   if (body.children.length === 0) body.appendChild(el("div", "task-modal-empty", "暂无详情"));
   const acts = el("div", "task-modal-actions");
   if (opts.content) {
@@ -719,6 +729,7 @@ function handleOrchStart(obj, bubble) {
   orchPanel = null;
   orchTidByIndex = {};
   orchPanel = buildOrchPanel(obj);
+  orchPanel._seq = (typeof obj.seq === "number") ? obj.seq : null;
   placeOrchPanel(orchPanel, bubble);
   // 用户手动开合过卡片后，不再自动开合（尊重手动状态）
   const card = orchPanel.querySelector(".orch-card");

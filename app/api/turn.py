@@ -429,6 +429,10 @@ def run_turn(h: "Handler", turn: dict) -> None:
     # 最终把「用户指令 + 子任务回答」按同一批消息 id 落盘 context.json，
     # 与前端事后 persist 的内容按 id 合并去重，两边不会重复。
     split_records: list[dict] = []
+    # 拆分调用序号计数器（单元素列表当可变引用用）：run_tasks / orchestrate
+    # 每次派发前自增，本次产生的所有子任务记录共享同一个 seq。落盘时 seq 参与
+    # 排序并写进消息的 _seq，前端回放据此把明细切块挂回各自轮次位置。
+    split_seq = [0]
     # 本轮真实工具轨迹：agent_loop 按发生顺序回填标准的
     # assistant(tool_calls) / role=tool 消息，finally 里紧凑化后写回存盘历史，
     # 让下一轮模型能看见真实 stdout（而不是只看见上一段文字结论）。
@@ -1081,6 +1085,7 @@ def run_turn(h: "Handler", turn: dict) -> None:
                 request_prompt=request_prompt,  # 原始需求（回显 + 子任务上下文裁剪）
                 history_folder=folder,          # 子任务痕迹落盘目录
                 split_records=split_records,    # 子任务消息落盘记录
+                split_seq=split_seq,            # 拆分调用序号（回放定位明细位置）
                 request_id=req_id,              # 随 tasks_plan 下发（单任务取消用）
                 # 回填"最终答案是否仍被 max_tokens 截断 / 自动续写几轮"：
                 # done 事件带 truncated（前端主气泡给可见提示；agent_end 事件也带）
@@ -1210,24 +1215,34 @@ def run_turn(h: "Handler", turn: dict) -> None:
         full = list(messages)
         if mem_block_msg is not None:
             _mp.append_for_persist(full, mem_block_msg)
-        # run_tasks 拆分执行的子任务消息（并行批次结束顺序不固定，按
-        # (group, index) 排序，保持「原始需求 → 各子任务 Q&A → 综合回答」
-        # 的可读顺序）。id 与前端渲染/持久化用的同一批（task_start 下发的
-        # msg_id/user_msg_id），前端随后 persist 时按 id 合并，不会重复。
+        # run_tasks 拆分执行的子任务消息。排序键 = (seq, group, index)：
+        # seq 是本轮第几次拆分调用（agent_loop 派发时登记），必须排在最前——
+        # 一轮里模型可能连续调两次 run_tasks（先跑第 1 批 → 中间还有别的回答 →
+        # 再跑第 2 批），只按 (group, index) 排会把两批混在一起、且整块挤到
+        # 本轮末尾，回放时明细就脱离了它所在的轮次（用户反馈的问题）。
+        # 组内仍按 (group, index)：并行批次结束顺序不固定，排序保证
+        # 「原始需求 → 各子任务 Q&A → 综合回答」的可读顺序。
+        # 旧数据无 seq 时统一为 0，退化成原有单块行为。
+        # id 与前端渲染/持久化用的同一批（task_start 下发的 msg_id/user_msg_id），
+        # 前端随后 persist 时按 id 合并，不会重复。
         for rec in sorted(split_records,
-                          key=lambda r: (r.get("group", 1), r.get("index", 0))):
+                          key=lambda r: (r.get("seq", 0), r.get("group", 1),
+                                         r.get("index", 0))):
+            grp = rec.get("group", 1)
             full.append({
                 "id": rec["user_msg_id"], "role": "user",
                 "content": rec.get("instruction") or "",
                 "include_in_context": True,
-                "_group": rec.get("group", 1),
+                "_group": grp,
+                "_seq": rec.get("seq", 0),
             })
             full.append({
                 "id": rec["msg_id"], "role": "assistant",
                 "content": rec.get("content")
                 or "（该子任务未产生内容，可能已被停止）",
                 "include_in_context": True,
-                "_group": rec.get("group", 1),
+                "_group": grp,
+                "_seq": rec.get("seq", 0),
                 "_title": rec.get("title") or "",
             })
         # 本轮真实工具轨迹：标准 assistant(tool_calls) / role=tool 消息，

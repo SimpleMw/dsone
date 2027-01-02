@@ -705,7 +705,8 @@ def _run_worker(bb: Blackboard, task: dict, task_index: int, *,
                 bash_cfg: dict | None, cwd: str | None,
                 skills_ctx: dict | None, history_folder: str | None,
                 sub_tools: list[dict] | None, request_id: str | None,
-                goal: str, split_records: list | None) -> str:
+                goal: str, split_records: list | None,
+                split_seq: int = 0) -> str:
     """跑一个 worker（独立 agent loop + 真实工具集），结果写回黑板。返回最终文本。"""
     tid = task["id"]
     te = threading.Event()
@@ -969,7 +970,8 @@ def _run_worker(bb: Blackboard, task: dict, task_index: int, *,
 
     if split_records is not None:
         split_records.append({
-            "index": task_index, "user_msg_id": sub_user_id, "msg_id": sub_msg_id,
+            "index": task_index, "seq": split_seq,
+            "user_msg_id": sub_user_id, "msg_id": sub_msg_id,
             "title": task.get("title") or tid, "instruction": task.get("instruction", ""),
             "group": 0, "content": content, "stopped": stopped,
             "status": ("aborted" if stopped else
@@ -995,6 +997,7 @@ def run_orchestration(
     skills_ctx: dict | None = None, history_folder: str | None = None,
     sub_tools: list[dict] | None = None, request_id: str | None = None,
     split_records: list[dict] | None = None,
+    split_seq: int = 0,          # 本次编排调用的序号（落盘 _seq，回放定位用）
     max_waves: int = 5, max_workers: int = 4,
 ) -> dict:
     """Supervisor-Worker 编排主循环。返回回喂父级模型的工具结果 dict。
@@ -1019,7 +1022,10 @@ def run_orchestration(
         "type": "orch_event", "agent": a, "kind": k, "detail": d}))
 
     sse({"type": "orch_start", "goal": goal, "max_waves": max_waves,
-         "max_workers": max_workers, "bb_path": bb_path})
+         "max_workers": max_workers, "bb_path": bb_path,
+         # 本次编排调用的序号（与 split_record.seq / 落盘 _seq 同源）：
+         # 前端给黑板面板打 dataset.seq，回放时与 run_tasks 明细同口径切块
+         "seq": split_seq})
     # 断点续跑：旧黑板的 status/summary 可能停在上一轮的 done/exhausted，
     # 开跑即重置，避免「返回 exhausted、磁盘却写 done」的语义失真。
     bb.set_status("running", "")
@@ -1157,7 +1163,7 @@ def run_orchestration(
                         cwd=cwd, skills_ctx=skills_ctx,
                         history_folder=history_folder, sub_tools=sub_tools,
                         request_id=request_id, goal=goal,
-                        split_records=split_records)
+                        split_records=split_records, split_seq=split_seq)
 
         threads = []
         # 先把本波所有 worker 的邮箱登记好再启动线程：否则 t1 可能在

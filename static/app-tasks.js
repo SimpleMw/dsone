@@ -370,31 +370,54 @@ function renderTaskList(tasks) {
 // 构造一个“并行任务分栏列”：标题 + 状态 + 用户指令 + AI 回答 + 操作（保存 / 带入上下文）。
 // opts: { title, status, statusClass, stop }
 // 返回 column DOM，并挂 col._body（AI 回答气泡）/ col._status（状态徽标）便于后续更新。
+// 整列可折叠：点列头 = 收起/展开（只留一行标题+状态），点「详情」按钮 = 弹层看全文。
 function buildTaskCol(instruction, aMsg, opts = {}) {
   const col = el("div", "task-col");
   const head = el("div", "task-col-head");
+  // 折叠箭头：整列收起时只剩这一行，箭头指示当前状态
+  const caret = el("span", "task-col-caret", "▾");
+  caret.setAttribute("aria-hidden", "true");
+  head.appendChild(caret);
   head.appendChild(el("span", "task-col-title", opts.title || "任务"));
   const status = el("span", "task-col-status", opts.status || "");
   if (opts.statusClass) status.className = "task-col-status " + opts.statusClass;
   head.appendChild(status);
-  if (opts.stop) {
-    const sb = el("button", "mini stop-task", "⏹ 停止");
-    sb.addEventListener("click", opts.stop);
-    head.appendChild(sb);
-  }
-  // 列头可点：打开任务详情弹层（指令全文 + 结果 + 操作），列表区保持紧凑
-  head.style.cursor = "pointer";
-  head.title = "点击查看任务详情";
-  head.addEventListener("click", (e) => {
-    if (e.target.closest("button")) return;  // 停止按钮不触发弹层
+  // 详情按钮：与「点列头折叠」分开两个手势，避免想看全文时误触折叠
+  const detailBtn = el("button", "mini task-col-detail", "详情 ⧉");
+  detailBtn.type = "button";
+  detailBtn.title = "查看该任务的指令全文与执行结果";
+  const openDetail = (e) => {
+    if (e) e.stopPropagation();
     openTaskModal({
       title: opts.title || "任务",
       status: (col._status ? col._status.textContent : "") || (opts.status || ""),
       instruction: instruction || "",
       content: (col._body && col._body._msg && col._body._msg.content) || "",
     });
+  };
+  detailBtn.addEventListener("click", openDetail);
+  head.appendChild(detailBtn);
+  if (opts.stop) {
+    const sb = el("button", "mini stop-task", "⏹ 停止");
+    sb.addEventListener("click", opts.stop);
+    head.appendChild(sb);
+  }
+  // 列头可点：折叠/展开整列（指令、结果、操作全部隐藏，只留标题行）
+  head.style.cursor = "pointer";
+  head.title = "点击折叠 / 展开该任务";
+  const setColCollapsed = (collapsed) => {
+    col.classList.toggle("col-collapsed", collapsed);
+    caret.textContent = collapsed ? "▸" : "▾";
+    head.title = collapsed ? "点击展开该任务" : "点击折叠该任务";
+  };
+  head.addEventListener("click", (e) => {
+    if (e.target.closest("button")) return;  // 停止 / 详情按钮不触发折叠
+    // 只在用户**手动展开**时记录意图：手动折叠的不干预，任务完成后仍自动收起
+    col._userOpened = !col.classList.contains("col-collapsed");
+    setColCollapsed(!col.classList.contains("col-collapsed"));
   });
   col.appendChild(head);
+  col._setCollapsed = setColCollapsed;
   // 指令默认折叠成一行「📋 指令 · N 字」，全文进弹层；需要时点开看
   if (instruction) {
     const iw = el("details", "task-col-instr-wrap");
@@ -453,9 +476,25 @@ function buildSubtaskHolder(taskCount) {
   bar.addEventListener("click", () => {
     const collapsed = holder.classList.toggle("collapsed");
     btn.textContent = collapsed ? "展开 ▾" : "收起 ▴";
+    holder._userToggled = true;   // 用户开合过，后续不再自动收起
   });
   holder.appendChild(bar);
   return holder;
+}
+
+// 整块明细全部进入终态后自动收起：跑完就不再占会话流的高度，
+// 标题条上的「N/N」计数仍能看出这批任务的结果。用户手动展开过则不干预。
+function collapseSubtaskHolderIfDone() {
+  const holder = taskGroupHolder;
+  if (!holder) return;
+  if (holder._userToggled) return;
+  if (holder.dataset.replay === "1") return;   // 回放产物：不自动开合
+  const t = taskRunStats;
+  if (!t.total || (t.done + t.stopped + t.failed) < t.total) return;
+  if (holder.classList.contains("collapsed")) return;   // 已收起，无需重复
+  holder.classList.add("collapsed");
+  const btn = holder.querySelector(".tasks-holder-toggle");
+  if (btn) btn.textContent = "展开 ▾";
 }
 
 // 刷新标题条右侧计数（完成 / 停止 / 失败都算进入终态），与抽屉状态行同源
@@ -506,6 +545,9 @@ function handleTasksPlan(obj, bubble, acc) {
   // 旧做法是把容器 append 到 logEl 顶层、再把父行整体挪到它之后 —— 明细区因此
   // 排在 run_tasks 卡片**上方**（用户反馈的顺序问题），已修正。
   const holder = buildSubtaskHolder(tasks.length);
+  // 本次拆分调用的序号（后端 tasks_plan 下发）：与落盘消息的 _seq 同源，
+  // 刷新回放时据此把明细切块挂回各自轮次位置
+  holder.dataset.seq = (typeof obj.seq === "number") ? obj.seq : 0;
   taskGroupHolder = holder;
   const parentRow = bubble && bubble.closest(".msg");
   const col = bubble && bubble.parentElement;
@@ -640,6 +682,9 @@ function handleTaskChunk(obj) {
     if (col._resultWrap) {  // 执行中展开结果区，实时跟随流式输出
       col._resultWrap.classList.remove("collapsed");
       col._resultBtn.textContent = "收起 ▴";
+      // 整列同样展开（能看到流式输出）。task_start 时 _userOpened 必为空
+      // （taskCols 在 handleTasksPlan 里已重置），无需判断手动意图。
+      if (col._setCollapsed) col._setCollapsed(false);
     }
     scrollToBottom();
   } else if (obj.type === "delta") {
@@ -733,6 +778,9 @@ function handleTaskChunk(obj) {
         col._resultWrap.classList.add("collapsed");
         if (col._resultBtn) col._resultBtn.textContent = "展开 ▾";
       }
+      // 跑完自动收起整列：会话流只留一行「标题 + ✓ 完成」，长会话不被刷屏。
+      // 用户手动展开过（_userOpened）则保持他的选择。
+      if (col._setCollapsed && !col._userOpened) col._setCollapsed(true);
       // 被 max_tokens 截断：给列内加一条可见提示，避免用户误以为输出完整。
       // 服务端默认不做自动续写，由用户发送「继续」显式接续。
       if (truncated && !col.querySelector(".task-trunc-note")) {
@@ -746,6 +794,7 @@ function handleTaskChunk(obj) {
     // 状态行统计（两条路径共用）：完成 / 停止 / 失败 / 截断分类计数
     countTaskFinish(i, stopped ? "stopped" : abnormal ? "failed" : "done",
                     obj.truncated === true);
+    collapseSubtaskHolderIfDone();   // 全部跑完 → 整块明细自动收起
   } else if (obj.type === "task_continue") {
     // 默认关闭自动续写，正常不会收到；仅服务端把 TASK_MAX_CONTINUE 改回 >0 时生效。
     // 列状态改为“续写中”，让用户知道还在继续

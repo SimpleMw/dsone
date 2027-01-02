@@ -1309,26 +1309,34 @@ function renderMessagesFull(list, traceByMsg) {
   // steering_applied 事件单独处理，这里必须与之同口径，否则切会话/刷新后会把
   // 引导消息渲染成普通用户气泡（renderMessages 的 vis 过滤了，旧版全量路径没过滤）。
   list = (list || []).filter((m) => !(m && String(m.id || "").indexOf(":steer:") >= 0));
-  // 并行任务（带 _group）按组归并到同一个分栏块；其余消息按常规单行渲染。
+  // 并行任务（带 _group）按「拆分批次 seq + group」归并到同一个分栏块；
+  // 其余消息按常规单行渲染。
+  let pendingSeq = null;       // 当前正在累积的拆分批次（后端落盘的 _seq）
   let pendingGroup = null;     // 当前正在累积的 group 编号
   let pendingCols = [];        // [{ user, assistant }]
   // 历史回放同样包进「过程区」容器：与实时渲染保持一致的顺序与折叠条。
   // 后端 messages 里子任务项排在父汇总之前，容器先建好，等渲染到父汇总消息时
   // 再挂进那一行的 .col（run_tasks 卡片之后、汇总气泡之前），顺序与实时一致。
+  // 一轮里模型可能连续调多次 run_tasks，每次拆分是**独立一块明细**（seq 不同），
+  // 各自挂到自己那次调用的汇总气泡之前 —— 旧实现整轮只建一个 holder，
+  // 第二批明细只能挤到更后面，回放时脱离所在轮次（用户反馈的问题）。
   let pendingHolder = null;
   let orphanHolder = null;   // 明细区已 flush、还没遇到汇总行时暂存
   const ensureHolder = (n) => {
     if (pendingHolder) return pendingHolder;
     pendingHolder = buildSubtaskHolder(n);
+    pendingHolder.dataset.replay = "1";   // 回放产物：不参与实时路径的自动开合
     logEl.appendChild(pendingHolder);
     const cnt = pendingHolder.querySelector(".tasks-holder-count");
     const bar = pendingHolder.querySelector(".tasks-holder-bar");
     if (cnt) cnt.textContent = n + "/" + n;   // 历史任务都已结束，直接标记为完成
     if (bar) bar.classList.add("all-done");
+    // 历史明细默认收起：buildSubtaskHolder 建出来就是 collapsed，这里不用
+    // 再动。与实时路径「跑完自动收起」的终态一致，切会话回放不刷屏。
     return pendingHolder;
   };
   const flushGroup = () => {
-    if (!pendingGroup) return;
+    if (pendingGroup == null) return;
     if (pendingCols.length === 1) {
       // 单任务：仍按普通行渲染，保持简洁，但加宽到整行（与多任务分栏块对齐）
       const { user, assistant } = pendingCols[0];
@@ -1344,6 +1352,7 @@ function renderMessagesFull(list, traceByMsg) {
       // 多任务并行：分栏并排（无停止按钮、无“执行中”态，纯展示）
       const block = el("div", "msg tasks-group");
       block.dataset.group = pendingGroup;
+      if (pendingSeq) block.dataset.seq = pendingSeq;   // 回放定位：批次序号
       block.appendChild(el("div", "avatar", "⚡"));
       const colWrap = el("div", "col"); colWrap.style.flex = "1";
       const split = el("div", "task-split");
@@ -1365,7 +1374,7 @@ function renderMessagesFull(list, traceByMsg) {
         if (tr) restoreOrchPanelsInCol(split.children[k], tr);
       }
     }
-    pendingGroup = null; pendingCols = [];
+    pendingSeq = null; pendingGroup = null; pendingCols = [];
   };
   for (const m of list || []) {
     // 工具轨迹（assistant(tool_calls) / role=tool）只服务于「发给模型的历史协议」，
@@ -1384,7 +1393,19 @@ function renderMessagesFull(list, traceByMsg) {
     }
     const g = m._group;
     if (g != null) {
-      if (g !== pendingGroup) { flushGroup(); pendingGroup = g; }
+      const sq = (typeof m._seq === "number") ? m._seq : 0;
+      // 换批次（seq 变）或换组（group 变）都要先把上一块收口，于是
+      // 「批次 A 明细 → 批次 A 汇总 → 批次 B 明细 → 批次 B 汇总」各自成块。
+      // 注意 group 只在**批次内**唯一（orchestrate 全部 worker 都是 group=0），
+      // 所以必须 seq 优先比较，否则跨批次同 group 会被并成一块。
+      if (sq !== pendingSeq || g !== pendingGroup) {
+        // 先收口上一批明细并暂存容器引用：等本批的汇总气泡渲染出来再安置，
+        // 否则多批拆分时前一批的明细会滞留在 logEl 末尾、脱离所在轮次。
+        flushGroup();
+        if (pendingHolder) orphanHolder = pendingHolder;
+        pendingHolder = null;
+        pendingSeq = sq; pendingGroup = g;
+      }
       if (m.role === "user") pendingCols.push({ user: m, assistant: null });
       else if (m.role === "assistant") {
         // 同一 group 内按出现顺序成对：关联到最近一个尚未配对的 user
