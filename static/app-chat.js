@@ -1393,17 +1393,14 @@ async function sendSteering(text, target) {
 async function send() {
   const text = inputEl.value.trim();
   if (!text) return;
-  // 同一会话一次只跑一条对话。之前刻意放开并发「支持并行发送多个任务」，
-  // 但两条流会基于同一份历史各自生成、各自 finally 落盘：user 消息与工具
-  // 轨迹交错、前缀缓存分叉，且后完成的会把对方的顺序打乱。run_tasks 的
+  // 同一会话一次只跑一条对话：两条同会话流会基于同一份历史各自生成、各自
+  // finally 落盘，导致 user 消息与工具轨迹交错、前缀缓存分叉。run_tasks 的
   // 并行子任务是在**单条请求内部**跑的，不受这里影响。
-  // 判定按**会话维度**：tasks / taskBusy 是全局的（切会话时刻意挂起保活，
-  // 见 suspendActiveStreams），若只看全局非空，会把「新会话的首条消息」
-  // 误当成旧会话在途回合的引导投出去（历史 bug：新会话发消息=补充）。
+  // **不同会话可以并行**：切会话时 suspendActiveStreams 只挂起 UI、保活连接，
+  // 后端按 session_folder 互斥；因此发送的可阻塞性必须按会话维度判定，
+  // 不能用全局 tasks / taskBusy 拦住其它会话（历史 bug：A 会话回答时 B 会话发不出）。
   const curSid = currentSession ? currentSession.id : null;
-  const liveEntries = () => Array.from(tasks.values())
-    .filter((t) => t.acc && !t.acc.completed && !t.acc.stopped && !t.acc.errored);
-  const inFlight = liveEntries().filter((t) => t.acc._sessionId === curSid);
+  const inFlight = sessionLiveTasks(curSid);
   if (inFlight.length > 0) {
     // 回合内引导：当前会话有在途 /api/chat 时，输入不再被丢弃，也不新建请求
     // （服务端同会话互斥会 409，且新建请求会让历史分叉、打废 KV 前缀）。
@@ -1411,10 +1408,9 @@ async function send() {
     await sendSteering(text, inFlight[inFlight.length - 1]);
     return;
   }
-  if (taskBusy || liveEntries().length > 0) {
-    // 任务执行 / 规划中（含其它会话的在途流，挂起保活中）：输入不丢弃，
-    // 保留在输入框里，空闲后再发送即可。
-    toast("上一条正在执行，内容已保留，完成后再点发送即可", "warn");
+  if (isSessionTaskBusy(curSid)) {
+    // 本会话正处于任务执行 / 规划中：输入不丢弃，保留在输入框里，空闲后再发送即可。
+    toast("本会话上一条正在执行，内容已保留，完成后再点发送即可", "warn");
     return;
   }
   inputEl.value = "";
@@ -1603,7 +1599,7 @@ async function send() {
     // Agent 自动拆分（run_tasks）收尾：清理分栏执行态，并把含子任务消息 +
     // 父任务综合回答的完整上下文持久化一次（merge=true 按 id 合并，防并行任务互相覆盖）
     if (acc._split) {
-      taskBusy = false;
+      setTaskBusy(acc._sessionId, false);
       agentSplitReqId = null;
       Object.values(taskStopBtns).forEach(b => { if (b) b.remove(); });
       taskStopBtns = {};
@@ -1818,7 +1814,8 @@ async function renderPendingApprovals(sessId, root) {
 }
 
 async function reconnectActiveTurn(sessId) {
-  if (!sessId || tasks.size > 0) return;   // 本页面已有在途流，无需重连
+  // 仅当该会话本身已有在途流时无需重连；其它会话的在途流不应挡住本会话
+  if (!sessId || sessionLiveTasks(sessId).length > 0) return;
   let st = null;
   try {
     const resp = await fetch("/api/chat/status?session=" + encodeURIComponent(sessId));
@@ -1902,7 +1899,7 @@ function handleChunk(obj, bubble, acc) {
   if (obj.type === "llm_log") { applyLlmLogEntry(obj.entry, obj.task_index); return; }
   // Agent 自动拆分（run_tasks）：先初始化抽屉任务链 + 分栏执行环境
   if (obj.type === "tasks_plan") {
-    handleTasksPlan(obj, bubble);
+    handleTasksPlan(obj, bubble, acc);
     // 标记“本轮对话发生了拆分”（按请求归属，两条并发对话都拆时互不误判）；
     // request_id 缺失（旧服务端）时也标记，功能不因此丢失
     if (!acc._split && (!obj.request_id || obj.request_id === acc.reqId)) {
@@ -2067,7 +2064,9 @@ function handleChunk(obj, bubble, acc) {
         const _nxt = _voice.autoQueue.shift();
         setTimeout(() => {
           const _inp = document.getElementById("input");
-          if (_inp && !_voice.recording && tasks.size === 0 && !taskBusy) {
+          const _sid = currentSession ? currentSession.id : null;
+          if (_inp && !_voice.recording &&
+              sessionLiveTasks(_sid).length === 0 && !isSessionTaskBusy(_sid)) {
             _inp.value = _nxt;
             // 排队出队的这条同样来自语音识别：补置一次性标记，否则排队消息
             // 会丢掉同音纠错指引（入队时置的标记已被上一轮 send() 复位）
@@ -2291,16 +2290,19 @@ function renderLiveStatus() {
 // 之后都会调用它，不用在多处手工开关。
 function syncSendBtn() {
   if (!sendBtn) return;
-  const locked = tasks.size > 0 || taskBusy;
+  // 发送态 / 补充引导都按当前会话判定：其它会话在途保活时，本会话仍可正常发送
+  const curSid = currentSession ? currentSession.id : null;
+  const live = sessionLiveTasks(curSid);
+  const locked = live.length > 0 || isSessionTaskBusy(curSid);
   // 忙时不禁用发送按钮：Agent 回合点击会走补充引导（steer），任务/规划回合
   // 点击则保留输入并提示等待。禁用只会让用户误以为输入被丢弃。
   sendBtn.disabled = false;
   sendBtn.classList.toggle("send-pending", locked);
-  sendBtn.title = locked ? "上一条对话正在执行：Agent 回合可点补充引导；任务执行中请等完成后再发送" : "";
+  sendBtn.title = locked ? "本会话上一条对话正在执行：Agent 回合可点补充引导；任务执行中请等完成后再发送" : "";
   if (steerBtn) {
-    // 补充按钮：仅在有在途 Agent 回合时出现（chat 模式无轮边界，服务端不注册邮箱）
-    steerBtn.style.display = tasks.size > 0 ? "inline-block" : "none";
-    const t = Array.from(tasks.values()).pop();
+    // 补充按钮：仅在当前会话有在途 Agent 回合时出现（chat 模式无轮边界，服务端不注册邮箱）
+    steerBtn.style.display = live.length > 0 ? "inline-block" : "none";
+    const t = live[live.length - 1];
     const canSteer = !!(t && t.acc && t.acc.reqId);
     steerBtn.disabled = !canSteer || inputEl.value.trim() === "";
     steerBtn.title = !canSteer
@@ -2313,8 +2315,12 @@ function syncSendBtn() {
 function updateGlobalStatus() {
   syncSendBtn();
   finishLiveIfIdle();
-  if (tasks.size > 0 || taskBusy) { renderLiveStatus(); return; }
+  const curSid = currentSession ? currentSession.id : null;
+  const live = sessionLiveTasks(curSid);
+  if (live.length > 0 || isSessionTaskBusy(curSid)) { renderLiveStatus(); return; }
   let s = "✓ 就绪";
+  const otherLive = sessionLiveTasks(null).length - live.length;
+  if (otherLive > 0) s += " · 其它会话 " + otherLive + " 个任务进行中";
   if (lastUsage && lastUsage.input_tokens != null) {
     s += " · 输入 " + lastUsage.input_tokens +
       " · 输出 " + (lastUsage.output_tokens ?? 0) + " tokens";

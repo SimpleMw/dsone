@@ -474,7 +474,7 @@ function updateSubtaskBar() {
 // Agent 自动拆分（run_tasks 工具）：模型判断需求可拆成多个子任务后，
 // 后端先下发本事件——前端据此在抽屉里画任务链、在会话里准备分栏执行环境，
 // 随后的 task_start/delta/task_done 等事件即按 task_index 分栏渲染。
-function handleTasksPlan(obj, bubble) {
+function handleTasksPlan(obj, bubble, acc) {
   const tasks = (obj.tasks || []).map(t => ({
     title: t.title || "任务",
     instruction: t.instruction || "",
@@ -493,7 +493,9 @@ function handleTasksPlan(obj, bubble) {
   showTaskDrawer();
   resetTaskRunStats(tasks.length);
   setTaskStatus("Agent 已拆分 " + tasks.length + " 个子任务，执行中…");
-  taskBusy = true;               // 标记子任务执行中
+  // 子任务执行态归属到发起拆分的会话：会话 A 跑 run_tasks 时会话 B 仍可发送
+  setTaskBusy(acc && acc._sessionId !== undefined ? acc._sessionId
+    : (currentSession ? currentSession.id : null), true);
   agentSplitReqId = obj.request_id || null;  // 分栏列单任务停止用
 
   // —— 会话流里的顺序定位（在这一刻一次性定死，后续不再移动）——
@@ -1313,8 +1315,10 @@ sendBtn.addEventListener("click", send);
 stopBtn.addEventListener("click", stopGeneration);
 steerBtn.addEventListener("click", () => {
   const text = inputEl.value.trim();
-  if (!text || tasks.size === 0) return;
-  const t = Array.from(tasks.values()).pop();
+  const curSid = currentSession ? currentSession.id : null;
+  const live = sessionLiveTasks(curSid);
+  if (!text || live.length === 0) return;
+  const t = live[live.length - 1];
   if (!t || !t.acc || !t.acc.reqId) { toast("当前回合不支持补充"); return; }
   // 先清空输入框，sendSteering 成功回执会再清一次（幂等）；
   // 失败时 sendSteering 不动输入框，用户可再点发送或补充重试

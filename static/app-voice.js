@@ -1199,7 +1199,8 @@ async function asrSegment(buffer) {
       // 语音来源标记：随本轮请求携带 voice_from_voice，服务端据此注入
       // 「同音错别字按上下文纠正」指引（⚡ 自动发送不降级 Agent 模式）
       _voice.lastFromVoice = true;
-      if (tasks.size > 0 || taskBusy) {
+      const _sid = typeof currentSession !== "undefined" && currentSession ? currentSession.id : null;
+      if (sessionLiveTasks(_sid).length > 0 || isSessionTaskBusy(_sid)) {
         _voice.autoQueue.push(txt);
         toast("处理中，已排队：" + txt);
       } else if (input) {

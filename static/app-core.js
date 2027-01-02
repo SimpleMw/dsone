@@ -119,6 +119,7 @@ function abortActiveStreams() {
   } catch (e) { /* ignore */ }
   try { if (controller) controller.abort(); } catch (e) { /* ignore */ }
   controller = null;
+  taskBusySessions.clear();
   taskBusy = false;
   try { stopLiveTimer(); } catch (e) { /* ignore */ }
   try { resetLive(); } catch (e) { /* ignore */ }
@@ -130,7 +131,8 @@ function abortActiveStreams() {
 // 后端继续生成并照常落盘到原会话，切回去时读到的是完整回答。
 function suspendActiveStreams() {
   generationToken++;
-  taskBusy = false;
+  // 只软挂起 UI：不清 tasks / 不 abort 连接，也不清其它会话的子任务执行态
+  // （taskBusySessions 按会话记录，切走后原会话仍在后台跑）
   try { stopLiveTimer(); } catch (e) { /* ignore */ }
   try { syncSendBtn(); } catch (e) { /* ignore */ }
   // 注意：tasks 不 clear、controller 不 abort——流在后台保活
@@ -157,7 +159,23 @@ let currentExecTasks = [];   // 本次执行的任务清单（前端自己的分
 // 旧版把容器 append 到会话流顶层再挪动父行，导致明细区跑到 run_tasks 卡片上面；
 // 直接 append 分栏块到父气泡之下则会出现“汇总在上、明细在下”的倒序（另一个历史 bug）。
 let taskGroupHolder = null;
-let taskBusy = false;        // 是否正在执行子任务（run_tasks 自动拆分路径）
+let taskBusy = false;        // 是否有会话在执行子任务（run_tasks 自动拆分路径）；聚合展示用
+// 子任务执行态按会话维度记录：会话 A 跑 run_tasks 时，会话 B 仍可正常发送
+const taskBusySessions = new Set();
+function setTaskBusy(sid, busy) {
+  if (busy) taskBusySessions.add(sid);
+  else taskBusySessions.delete(sid);
+  taskBusy = taskBusySessions.size > 0;
+}
+function isSessionTaskBusy(sid) {
+  return sid != null ? taskBusySessions.has(sid) : taskBusySessions.size > 0;
+}
+// 取指定会话的在途流；sid == null 时返回全部在途流（全局视图用）
+function sessionLiveTasks(sid) {
+  return Array.from(tasks.values()).filter((t) =>
+    t && t.acc && !t.acc.completed && !t.acc.stopped && !t.acc.errored &&
+    (sid == null || t.acc._sessionId === sid));
+}
 let agentSplitReqId = null;   // 本次拆分的请求 id（tasks_plan 下发）：分栏列「停止」按钮单任务取消用
 // 多 Agent 编排（orchestrate）黑板面板状态：
 // orchPanel = 面板 DOM（未创建为 null）；orchTidByIndex = task_index → 黑板任务 id
